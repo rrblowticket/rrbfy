@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
-import { Search, ShoppingCart } from "lucide-react";
+import { Suspense } from "react";
+import { ShoppingCart } from "lucide-react";
 import { PageHeader } from "@/components/ui/page-header";
 import { Card, Badge } from "@/components/ui/card";
 import { DataTable, type Column } from "@/components/ui/data-table";
 import { EmptyState } from "@/components/ui/empty-state";
-import { FilterBar, SelectField } from "@/components/dashboard/filter-bar";
+import { createClient } from "@/lib/supabase/server";
+import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { formatCurrency } from "@/lib/utils";
 
 export const metadata: Metadata = {
@@ -12,11 +14,12 @@ export const metadata: Metadata = {
   description: "Todos os pedidos recebidos com status e atribuição de campanha.",
 };
 
-type OrderStatus = "approved" | "pending" | "refunded" | "chargeback";
-type Order = {
+type OrderStatus = "approved" | "pending" | "refunded" | "chargeback" | "refused";
+type OrderRow = {
   id: string;
   date: string;
-  customer: string;
+  externalId: string;
+  platform: string;
   product: string;
   payment: string;
   status: OrderStatus;
@@ -25,65 +28,118 @@ type Order = {
   amount: number;
 };
 
-const STATUS: Record<OrderStatus, { label: string; tone: "positive" | "warning" | "negative" | "lilac" }> = {
+const STATUS: Record<
+  OrderStatus,
+  { label: string; tone: "positive" | "warning" | "negative" | "lilac" | "neutral" }
+> = {
   approved: { label: "Aprovado", tone: "positive" },
   pending: { label: "Pendente", tone: "warning" },
   refunded: { label: "Reembolsado", tone: "lilac" },
   chargeback: { label: "Chargeback", tone: "negative" },
+  refused: { label: "Recusado", tone: "neutral" },
 };
 
-const columns: Column<Order>[] = [
+const PAYMENT_LABEL: Record<string, string> = {
+  pix: "Pix",
+  credit_card: "Cartão",
+  debit_card: "Débito",
+  boleto: "Boleto",
+  other: "Outro",
+};
+
+const columns: Column<OrderRow>[] = [
   { key: "date", header: "Data" },
-  { key: "id", header: "Pedido", render: (r) => <span className="metric font-mono text-xs">{r.id}</span> },
-  { key: "customer", header: "Cliente" },
+  {
+    key: "externalId",
+    header: "Pedido",
+    render: (r) => <span className="metric font-mono text-xs">{r.externalId}</span>,
+  },
+  {
+    key: "platform",
+    header: "Plataforma",
+    render: (r) => <span className="uppercase text-xs text-muted">{r.platform}</span>,
+  },
   { key: "product", header: "Produto" },
   { key: "payment", header: "Pagamento" },
-  { key: "status", header: "Status", render: (r) => <Badge tone={STATUS[r.status].tone}>{STATUS[r.status].label}</Badge> },
+  {
+    key: "status",
+    header: "Status",
+    render: (r) => (
+      <Badge tone={STATUS[r.status]?.tone ?? "neutral"}>
+        {STATUS[r.status]?.label ?? r.status}
+      </Badge>
+    ),
+  },
   { key: "utmSource", header: "Origem" },
   { key: "campaign", header: "Campanha" },
-  { key: "amount", header: "Valor", numeric: true, render: (r) => formatCurrency(r.amount) },
+  {
+    key: "amount",
+    header: "Valor Líq.",
+    numeric: true,
+    render: (r) => formatCurrency(r.amount),
+  },
 ];
 
+async function PedidosList() {
+  let rows: OrderRow[] = [];
+  if (isSupabaseConfigured) {
+    const supabase = await createClient();
+    const { data } = await supabase
+      .from("sales_orders")
+      .select(
+        "id,external_order_id,platform,product_name,status,payment_method,net_amount,utm_source,utm_campaign,created_at",
+      )
+      .order("created_at", { ascending: false })
+      .limit(100);
+
+    rows = (data ?? []).map((o) => ({
+      id: o.id,
+      date: new Intl.DateTimeFormat("pt-BR", {
+        timeZone: "America/Sao_Paulo",
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(new Date(o.created_at)),
+      externalId: o.external_order_id,
+      platform: o.platform,
+      product: o.product_name,
+      payment: PAYMENT_LABEL[o.payment_method] ?? o.payment_method,
+      status: o.status as OrderStatus,
+      utmSource: o.utm_source ?? "—",
+      campaign: o.utm_campaign ?? "—",
+      amount: Number(o.net_amount ?? 0),
+    }));
+  }
+
+  return (
+    <Card className="overflow-hidden">
+      <DataTable
+        columns={columns}
+        rows={rows}
+        minWidth={1050}
+        empty={
+          <EmptyState
+            icon={ShoppingCart}
+            title="Nenhum pedido recebido"
+            description="Conecte um webhook em Integrações para começar a receber pedidos em tempo real."
+          />
+        }
+      />
+    </Card>
+  );
+}
+
 export default function PedidosPage() {
-  const rows: Order[] = [];
   return (
     <>
-      <PageHeader title="Pedidos" description="Pedidos recebidos dos seus checkouts, já atribuídos à origem do tráfego." />
-      <FilterBar>
-        <SelectField
-          id="orders-status"
-          label="Status"
-          options={[
-            { value: "all", label: "Todos os status" },
-            ...Object.entries(STATUS).map(([value, s]) => ({ value, label: s.label })),
-          ]}
-        />
-        <SelectField
-          id="orders-payment"
-          label="Pagamento"
-          options={[
-            { value: "all", label: "Todos os pagamentos" },
-            { value: "pix", label: "Pix" },
-            { value: "card", label: "Cartão" },
-            { value: "boleto", label: "Boleto" },
-          ]}
-        />
-      </FilterBar>
-      <Card className="overflow-hidden">
-        <div className="border-b border-line p-3">
-          <label className="relative block sm:w-80">
-            <span className="sr-only">Buscar pedido</span>
-            <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted" />
-            <input id="orders-search" placeholder="Buscar por pedido, cliente ou e-mail" className="input h-8 pl-9 text-xs" />
-          </label>
-        </div>
-        <DataTable
-          columns={columns}
-          rows={rows}
-          minWidth={1100}
-          empty={<EmptyState icon={ShoppingCart} title="Nenhum pedido recebido" description="Conecte um checkout em Integrações para começar a receber pedidos via webhook." />}
-        />
-      </Card>
+      <PageHeader
+        title="Pedidos"
+        description="Pedidos recebidos dos seus checkouts (Hotmart, Kiwify, Cakto, Kirvano, Mercado Pago), já atribuídos às UTMs."
+      />
+      <Suspense fallback={<div className="h-72 animate-pulse rounded-xl border border-line bg-surface" />}>
+        <PedidosList />
+      </Suspense>
     </>
   );
 }

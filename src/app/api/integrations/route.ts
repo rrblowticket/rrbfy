@@ -1,0 +1,288 @@
+import { NextResponse } from "next/server";
+import { createClient } from "@/lib/supabase/server";
+import { isSupabaseConfigured } from "@/lib/supabase/env";
+
+function maskSecret(val: string | null | undefined): string | null {
+  if (!val) return null;
+  if (val.length <= 4) return "••••";
+  return `••••••••${val.slice(-4)}`;
+}
+
+export async function GET() {
+  if (!isSupabaseConfigured) {
+    return NextResponse.json({ ok: false, error: "Supabase não configurado." }, { status: 400 });
+  }
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
+
+  const [accountsRes, webhooksRes, pixelsRes, dashboardsRes] = await Promise.all([
+    supabase
+      .from("ad_accounts")
+      .select("id,platform,account_id,name,status,last_sync_at,profile_name,selected,dashboard_id,access_token")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: true }),
+    supabase
+      .from("webhooks_config")
+      .select("id,platform,name,secret_token,status,created_at,client_id,client_secret,hottok,dashboard_id")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false }),
+    supabase
+      .from("pixels_config")
+      .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code,delivery_method,domain_verified,dashboard_id")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false }),
+    supabase
+      .from("dashboards")
+      .select("id,name,wizard_step,ad_platforms,strategies,scripts_installed,utms_confirmed,diagnostic_status")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: true }),
+  ]);
+
+  // Never send raw secrets (access_token, client_secret, hottok) to the client
+  const accounts = (accountsRes.data ?? []).map((a) => ({
+    id: a.id,
+    platform: a.platform,
+    account_id: a.account_id,
+    name: a.name,
+    status: a.status,
+    last_sync_at: a.last_sync_at,
+    profile_name: a.profile_name,
+    selected: Boolean(a.selected),
+    dashboard_id: a.dashboard_id,
+    has_token: Boolean(a.access_token),
+  }));
+
+  const webhooks = (webhooksRes.data ?? []).map((w) => ({
+    id: w.id,
+    platform: w.platform,
+    name: w.name,
+    secret_token: w.secret_token,
+    status: w.status,
+    created_at: w.created_at,
+    client_id: w.client_id,
+    has_client_secret: Boolean(w.client_secret),
+    client_secret_masked: maskSecret(w.client_secret),
+    has_hottok: Boolean(w.hottok),
+    hottok_masked: maskSecret(w.hottok),
+    dashboard_id: w.dashboard_id,
+  }));
+
+  const pixels = (pixelsRes.data ?? []).map((p) => ({
+    id: p.id,
+    name: p.name,
+    pixel_id: p.pixel_id,
+    platform: p.platform,
+    product_name: p.product_name,
+    status: p.status,
+    has_access_token: Boolean(p.access_token),
+    access_token_masked: maskSecret(p.access_token),
+    test_event_code: p.test_event_code,
+    delivery_method: p.delivery_method ?? "both",
+    domain_verified: Boolean(p.domain_verified),
+    dashboard_id: p.dashboard_id,
+  }));
+
+  return NextResponse.json({
+    ok: true,
+    accounts,
+    webhooks,
+    pixels,
+    dashboards: dashboardsRes.data ?? [],
+  });
+}
+
+export async function POST(request: Request) {
+  if (!isSupabaseConfigured) {
+    return NextResponse.json({ ok: false, error: "Supabase não configurado." }, { status: 400 });
+  }
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
+
+  const body = (await request.json()) as Record<string, unknown>;
+  const action = String(body.action ?? "");
+
+  if (action === "update_wizard") {
+    const dashboardId = String(body.dashboard_id ?? "");
+    if (!dashboardId) {
+      return NextResponse.json({ ok: false, error: "Dashboard não informado." }, { status: 400 });
+    }
+    const patch: Record<string, unknown> = {};
+    if (typeof body.wizard_step === "number") patch.wizard_step = body.wizard_step;
+    if (Array.isArray(body.ad_platforms)) patch.ad_platforms = body.ad_platforms;
+    if (Array.isArray(body.strategies)) patch.strategies = body.strategies;
+    if (typeof body.scripts_installed === "boolean") patch.scripts_installed = body.scripts_installed;
+    if (typeof body.utms_confirmed === "boolean") patch.utms_confirmed = body.utms_confirmed;
+    if (typeof body.diagnostic_status === "string") patch.diagnostic_status = body.diagnostic_status;
+
+    const { error } = await supabase
+      .from("dashboards")
+      .update(patch)
+      .eq("id", dashboardId)
+      .eq("user_id", user.id);
+
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true });
+  }
+
+  if (action === "create_ad_account") {
+    const accountId = String(body.account_id ?? "").trim().replace(/^act_/, "");
+    const name = String(body.name ?? "").trim();
+    const accessToken = String(body.access_token ?? "").trim();
+    const profileName = String(body.profile_name ?? "").trim() || null;
+    const dashboardId = body.dashboard_id ? String(body.dashboard_id) : null;
+
+    if (!accountId || !name) {
+      return NextResponse.json({ ok: false, error: "Informe o ID e o nome da conta." }, { status: 400 });
+    }
+
+    const { data, error } = await supabase
+      .from("ad_accounts")
+      .upsert(
+        {
+          user_id: user.id,
+          platform: "meta",
+          account_id: accountId,
+          name,
+          access_token: accessToken || null,
+          profile_name: profileName,
+          dashboard_id: dashboardId,
+          selected: true,
+          status: "active",
+        },
+        { onConflict: "user_id,platform,account_id" },
+      )
+      .select("id,name,account_id")
+      .single();
+
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true, account: data });
+  }
+
+  if (action === "select_ad_account") {
+    const id = String(body.id ?? "");
+    const selected = Boolean(body.selected);
+    const { error } = await supabase
+      .from("ad_accounts")
+      .update({ selected })
+      .eq("id", id)
+      .eq("user_id", user.id);
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true });
+  }
+
+  if (action === "create_webhook") {
+    const platform = String(body.platform ?? "hotmart").toLowerCase();
+    const name = String(body.name ?? "").trim();
+    const clientId = String(body.client_id ?? "").trim() || null;
+    const clientSecret = String(body.client_secret ?? "").trim() || null;
+    const hottok = String(body.hottok ?? "").trim() || null;
+    const dashboardId = body.dashboard_id ? String(body.dashboard_id) : null;
+
+    if (!name) {
+      return NextResponse.json({ ok: false, error: "Informe o nome do webhook." }, { status: 400 });
+    }
+    if (platform === "hotmart" && (!clientId || !clientSecret || !hottok)) {
+      return NextResponse.json(
+        { ok: false, error: "Para Hotmart, Client ID, Client Secret e Token (Hottok) são obrigatórios." },
+        { status: 400 },
+      );
+    }
+
+    const secretToken = `wh_${crypto.randomUUID().replace(/-/g, "")}`;
+    const { data, error } = await supabase
+      .from("webhooks_config")
+      .insert({
+        user_id: user.id,
+        platform,
+        name,
+        secret_token: secretToken,
+        client_id: clientId,
+        client_secret: clientSecret,
+        hottok,
+        dashboard_id: dashboardId,
+        status: "active",
+      })
+      .select("id,platform,name,secret_token,status,created_at,client_id")
+      .single();
+
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true, webhook: data });
+  }
+
+  if (action === "create_pixel") {
+    const name = String(body.name ?? "").trim();
+    const pixelId = String(body.pixel_id ?? "").trim();
+    const accessToken = String(body.access_token ?? "").trim() || null;
+    const productName = String(body.product_name ?? "").trim() || null;
+    const testEventCode = String(body.test_event_code ?? "").trim() || null;
+    const deliveryMethod = String(body.delivery_method ?? "both");
+    const domainVerified = Boolean(body.domain_verified);
+    const dashboardId = body.dashboard_id ? String(body.dashboard_id) : null;
+
+    if (!name || !pixelId) {
+      return NextResponse.json({ ok: false, error: "Informe o nome e o Pixel ID." }, { status: 400 });
+    }
+
+    const { data, error } = await supabase
+      .from("pixels_config")
+      .insert({
+        user_id: user.id,
+        platform: "meta",
+        name,
+        pixel_id: pixelId,
+        access_token: accessToken,
+        product_name: productName,
+        test_event_code: testEventCode,
+        delivery_method: deliveryMethod,
+        domain_verified: domainVerified,
+        dashboard_id: dashboardId,
+        status: "active",
+      })
+      .select("id,name,pixel_id,platform,product_name,status")
+      .single();
+
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true, pixel: data });
+  }
+
+  return NextResponse.json({ ok: false, error: "Ação inválida." }, { status: 400 });
+}
+
+export async function DELETE(request: Request) {
+  if (!isSupabaseConfigured) {
+    return NextResponse.json({ ok: false, error: "Supabase não configurado." }, { status: 400 });
+  }
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
+
+  const url = new URL(request.url);
+  const type = url.searchParams.get("type");
+  const id = url.searchParams.get("id");
+  if (!type || !id) {
+    return NextResponse.json({ ok: false, error: "Parâmetros inválidos." }, { status: 400 });
+  }
+
+  const table =
+    type === "webhook"
+      ? "webhooks_config"
+      : type === "pixel"
+        ? "pixels_config"
+        : type === "account"
+          ? "ad_accounts"
+          : null;
+
+  if (!table) return NextResponse.json({ ok: false, error: "Tipo inválido." }, { status: 400 });
+
+  const { error } = await supabase.from(table).delete().eq("id", id).eq("user_id", user.id);
+  if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  return NextResponse.json({ ok: true });
+}

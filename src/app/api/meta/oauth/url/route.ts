@@ -1,0 +1,44 @@
+import { NextResponse } from "next/server";
+import { createClient } from "@/lib/supabase/server";
+import { isSupabaseConfigured } from "@/lib/supabase/env";
+
+/**
+ * Generates the official Facebook OAuth URL so it can be opened directly
+ * or copied to a multi-login browser (e.g. Dolphin Anty).
+ */
+export async function GET(request: Request) {
+  if (!isSupabaseConfigured) {
+    return NextResponse.json({ ok: false, error: "Supabase não configurado." }, { status: 400 });
+  }
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
+
+  const appId = process.env.META_APP_ID ?? "";
+  if (!appId) {
+    return NextResponse.json({
+      ok: false,
+      configured: false,
+      error: "META_APP_ID não configurado na Vercel. Você pode conectar usando um Token de Sistema ou configurar META_APP_ID e META_APP_SECRET.",
+    });
+  }
+
+  const reqUrl = new URL(request.url);
+  const dashboardId = reqUrl.searchParams.get("dashboardId") ?? "";
+  const origin = reqUrl.origin;
+  const redirectUri = `${origin}/api/meta/oauth/callback`;
+  const state = Buffer.from(
+    JSON.stringify({ uid: user.id, dashboardId, ts: Date.now() }),
+  ).toString("base64url");
+
+  const oauthUrl = new URL("https://www.facebook.com/v21.0/dialog/oauth");
+  oauthUrl.searchParams.set("client_id", appId);
+  oauthUrl.searchParams.set("redirect_uri", redirectUri);
+  oauthUrl.searchParams.set("state", state);
+  oauthUrl.searchParams.set("scope", "ads_read,ads_management,business_management");
+  oauthUrl.searchParams.set("response_type", "code");
+
+  return NextResponse.json({ ok: true, configured: true, url: oauthUrl.toString() });
+}
