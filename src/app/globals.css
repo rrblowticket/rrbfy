@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+/*
+ * rrbfy design tokens — dark theme only.
+ * Every color used by the app is declared here so components stay consistent.
+ */
+@theme {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+
+  /* Surfaces */
+  --color-app: #0b0f19;
+  --color-surface: #111827;
+  --color-elevated: #1f2937;
+  --color-line: #2a3441;
+
+  /* Brand */
+  --color-primary: #2563eb;
+  --color-primary-hover: #1d4ed8;
+
+  /* Semantic */
+  --color-positive: #10b981;
+  --color-positive-bright: #21ffa2;
+  --color-negative: #ef4444;
+  --color-chart-lilac: #9896dc;
+  --color-chart-amber: #f59e0b;
+
+  /* Text */
+  --color-fg: #f9fafb;
+  --color-muted: #9ca3af;
+
+  --animate-fade-in: fade-in 180ms ease-out;
+  --animate-pop-in: pop-in 160ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background-color: var(--color-app);
+  color: var(--color-fg);
+}
+
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--color-primary) 45%, transparent);
+}
+
+/* Thin, theme-aware scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line) transparent;
+}
+
+@layer components {
+  /* Card surface: subtle top highlight + soft shadow gives depth on dark backgrounds */
+  .card {
+    @apply rounded-xl border border-line bg-surface;
+    background-image: linear-gradient(
+      180deg,
+      rgb(255 255 255 / 0.025) 0%,
+      rgb(255 255 255 / 0) 40%
+    );
+    box-shadow:
+      0 1px 0 0 rgb(255 255 255 / 0.03) inset,
+      0 8px 24px -12px rgb(0 0 0 / 0.6);
+  }
+
+  .input {
+    @apply h-10 w-full rounded-lg border border-line bg-elevated px-3 text-sm text-fg placeholder:text-muted/70 transition-colors outline-none focus:border-primary focus:ring-2 focus:ring-primary/30 disabled:cursor-not-allowed disabled:opacity-60;
+  }
+
+  .label {
+    @apply mb-1.5 block text-xs font-medium text-muted;
+  }
+
+  /* All metrics use tabular numbers so columns line up */
+  .metric {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+}
