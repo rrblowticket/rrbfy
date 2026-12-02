@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { useDashboards } from "@/components/providers/dashboard-provider";
+import { LogoMark } from "@/components/brand/logo";
 import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -160,6 +161,8 @@ export function IntegrationsWizard() {
   const [metaModalOpen, setMetaModalOpen] = useState(false);
   const [oauthUrl, setOauthUrl] = useState<string | null>(null);
   const [oauthError, setOauthError] = useState<string | null>(null);
+  const [oauthCopied, setOauthCopied] = useState(false);
+  const [showManualToken, setShowManualToken] = useState(false);
   const [manualAccId, setManualAccId] = useState("");
   const [manualAccName, setManualAccName] = useState("");
   const [manualAccToken, setManualAccToken] = useState("");
@@ -1139,105 +1142,164 @@ export function IntegrationsWizard() {
         </Card>
       )}
 
-      {/* MODAL: Conectar Meta Ads (Multi-login / OAuth / Token) */}
+      {/* MODAL: Conectar Meta Ads (Idêntico ao fluxo Multi-login / Navegador atual) */}
       {metaModalOpen && (
         <div
           role="dialog"
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
         >
-          <div className="card w-full max-w-lg animate-pop-in overflow-hidden">
-            <div className="flex items-center justify-between border-b border-line px-5 py-4">
-              <h2 className="text-base font-semibold text-fg">Conectar Meta Ads</h2>
+          <div className="card relative w-full max-w-md animate-pop-in overflow-hidden p-6">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-2 text-sm font-semibold text-fg">
+                <LogoMark className="size-6" />
+                rrbfy
+              </span>
               <button
                 type="button"
                 onClick={() => setMetaModalOpen(false)}
+                aria-label="Fechar"
                 className="grid size-8 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
               >
                 <X className="size-4" />
               </button>
             </div>
 
-            <div className="space-y-5 p-5">
-              {/* OAuth oficial + Copiar link multi-login (Dolphin Anty) */}
-              <div className="rounded-xl border border-line bg-elevated/40 p-4">
-                <p className="text-sm font-medium text-fg">
-                  OAuth Oficial do Facebook (Multi-login / Dolphin Anty)
+            <div className="mt-5 text-center">
+              <h2 className="text-xl font-semibold text-fg">Conectar Meta Ads</h2>
+              <p className="mt-1.5 text-xs text-muted">
+                Escolha como deseja conectar sua conta Meta Ads
+              </p>
+            </div>
+
+            <div className="mt-6 space-y-4">
+              {/* Botão 1: Continuar neste navegador */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (oauthUrl) {
+                      window.open(oauthUrl, "_blank", "noopener,noreferrer");
+                    } else {
+                      setOauthError(
+                        "Para gerar o link OAuth do Facebook, configure META_APP_ID e META_APP_SECRET na Vercel (ou use a conexão manual abaixo).",
+                      );
+                    }
+                  }}
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-medium text-white transition-colors hover:bg-primary-hover"
+                >
+                  <ExternalLink className="size-4" />
+                  Continuar neste navegador
+                </button>
+                <p className="mt-1.5 text-center text-[11px] text-muted">
+                  Conecte sua conta Meta Ads diretamente neste navegador
                 </p>
-                <p className="mt-1 text-xs text-muted">
-                  Copie o link abaixo para abrir em um navegador/perfil separado já autenticado no Facebook, ou abra diretamente.
-                </p>
-                {oauthUrl ? (
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <CopyBtn text={oauthUrl} label="Copiar link para navegador multi-login" />
-                    <a
-                      href={oauthUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-white hover:bg-primary-hover"
-                    >
-                      <ExternalLink className="size-3.5" /> Abrir OAuth
-                    </a>
-                  </div>
-                ) : (
-                  <p className="mt-2 text-xs text-chart-amber">
-                    {oauthError ?? "Carregando link OAuth..."}
-                  </p>
-                )}
               </div>
 
-              {/* Conexão manual com Token de Sistema */}
-              <div className="space-y-3 border-t border-line pt-4">
-                <p className="text-xs font-semibold tracking-wide text-muted uppercase">
-                  Ou conectar via Token do Sistema (Business Manager)
+              {/* Botão 2: Copiar link para navegador multilogin */}
+              <div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (oauthUrl) {
+                      await navigator.clipboard.writeText(oauthUrl);
+                      setOauthCopied(true);
+                      setTimeout(() => setOauthCopied(false), 2000);
+                    } else {
+                      setOauthError(
+                        "Para gerar o link OAuth do Facebook, configure META_APP_ID e META_APP_SECRET na Vercel (ou use a conexão manual abaixo).",
+                      );
+                    }
+                  }}
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-lg border border-line bg-[#080B12] px-4 text-sm font-medium text-fg transition-colors hover:bg-elevated"
+                >
+                  {oauthCopied ? (
+                    <Check className="size-4 text-positive" />
+                  ) : (
+                    <Copy className="size-4" />
+                  )}
+                  {oauthCopied
+                    ? "Link copiado!"
+                    : "Copiar link para navegador multilogin"}
+                </button>
+                <p className="mt-1.5 text-center text-[11px] text-muted">
+                  Gere um link para conectar em outro navegador ou compartilhar com colaboradores
                 </p>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="label">Nome da Conta</label>
-                    <input
-                      className="input"
-                      placeholder="Ex.: ALICATE AMPERÍMETRO"
-                      value={manualAccName}
-                      onChange={(e) => setManualAccName(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label className="label">ID da Conta (sem act_)</label>
-                    <input
-                      className="input metric"
-                      placeholder="Ex.: 1234567890"
-                      value={manualAccId}
-                      onChange={(e) => setManualAccId(e.target.value)}
-                    />
-                  </div>
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="label">Nome do Perfil (opcional)</label>
-                    <input
-                      className="input"
-                      placeholder="Ex.: Thierry Serafim"
-                      value={manualAccProfile}
-                      onChange={(e) => setManualAccProfile(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label className="label">Token de Acesso (ads_read)</label>
-                    <input
-                      type="password"
-                      className="input"
-                      placeholder="Cole o token"
-                      value={manualAccToken}
-                      onChange={(e) => setManualAccToken(e.target.value)}
-                    />
-                  </div>
-                </div>
-                <div className="flex justify-end">
-                  <Button onClick={saveManualAccount} disabled={saving}>
-                    Salvar Conta Meta
-                  </Button>
-                </div>
               </div>
+
+              <p className="text-center text-[11px] text-muted">
+                Este link ficará disponível por 30 minutos
+              </p>
+
+              {oauthError && (
+                <div className="rounded-lg border border-chart-amber/30 bg-chart-amber/10 px-3 py-2.5 text-xs text-chart-amber">
+                  {oauthError}
+                </div>
+              )}
+
+              {/* Conexão manual alternativa */}
+              <div className="border-t border-line pt-3 text-center">
+                <button
+                  type="button"
+                  onClick={() => setShowManualToken((v) => !v)}
+                  className="text-xs text-muted underline-offset-4 hover:text-fg hover:underline"
+                >
+                  {showManualToken
+                    ? "Ocultar conexão manual"
+                    : "Ou conectar manualmente via Token do Sistema"}
+                </button>
+              </div>
+
+              {showManualToken && (
+                <div className="space-y-3 rounded-xl border border-line bg-app/70 p-4">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="label">Nome da Conta</label>
+                      <input
+                        className="input"
+                        placeholder="Ex.: ALICATE AMPERÍMETRO"
+                        value={manualAccName}
+                        onChange={(e) => setManualAccName(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label className="label">ID da Conta (sem act_)</label>
+                      <input
+                        className="input metric"
+                        placeholder="Ex.: 1234567890"
+                        value={manualAccId}
+                        onChange={(e) => setManualAccId(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="label">Nome do Perfil (opcional)</label>
+                      <input
+                        className="input"
+                        placeholder="Ex.: Thierry Serafim"
+                        value={manualAccProfile}
+                        onChange={(e) => setManualAccProfile(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label className="label">Token de Acesso (ads_read)</label>
+                      <input
+                        type="password"
+                        className="input"
+                        placeholder="Cole o token"
+                        value={manualAccToken}
+                        onChange={(e) => setManualAccToken(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <Button onClick={saveManualAccount} disabled={saving}>
+                      Salvar Conta Meta
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -38,17 +38,26 @@ export async function GET(request: Request) {
 
   let uid = "";
   let dashboardId: string | null = null;
+  let ts = 0;
   try {
     const parsed = JSON.parse(
       Buffer.from(stateRaw, "base64url").toString("utf-8"),
-    ) as { uid?: string; dashboardId?: string };
+    ) as { uid?: string; dashboardId?: string; ts?: number };
     uid = parsed.uid ?? "";
     dashboardId = parsed.dashboardId || null;
+    ts = Number(parsed.ts ?? 0);
   } catch {
     return htmlPage("Estado inválido", "Não foi possível validar o retorno OAuth.", false);
   }
 
   if (!uid) return htmlPage("Usuário inválido", "Sessão OAuth inválida.", false);
+  if (!ts || Date.now() - ts > 30 * 60 * 1000) {
+    return htmlPage(
+      "Link expirado",
+      "Este link de conexão expirou (limite de 30 minutos). Gere um novo link no rrbfy.",
+      false,
+    );
+  }
 
   const redirectUri = `${url.origin}/api/meta/oauth/callback`;
   const tokenUrl = new URL("https://graph.facebook.com/v21.0/oauth/access_token");
