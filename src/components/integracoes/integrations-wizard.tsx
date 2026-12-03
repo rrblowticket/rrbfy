@@ -26,6 +26,7 @@ import { useDashboards } from "@/components/providers/dashboard-provider";
 import { LogoMark } from "@/components/brand/logo";
 import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 
 type AdAccountItem = {
@@ -343,6 +344,9 @@ export function IntegrationsWizard() {
   }
 
   async function toggleSelectAccount(acc: AdAccountItem) {
+    setAccounts((prev) =>
+      prev.map((a) => (a.id === acc.id ? { ...a, selected: !acc.selected } : a)),
+    );
     await fetch("/api/integrations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -352,7 +356,22 @@ export function IntegrationsWizard() {
         selected: !acc.selected,
       }),
     });
-    await loadAll();
+  }
+
+  async function toggleAllAccounts(groupAccounts: AdAccountItem[], selected: boolean) {
+    const ids = groupAccounts.map((a) => a.id);
+    setAccounts((prev) =>
+      prev.map((a) => (ids.includes(a.id) ? { ...a, selected } : a)),
+    );
+    await fetch("/api/integrations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "select_all_accounts",
+        ids,
+        selected,
+      }),
+    });
   }
 
   async function saveWebhook() {
@@ -665,52 +684,90 @@ export function IntegrationsWizard() {
                 </p>
               </div>
             ) : (
-              <div>
-                <p className="mb-2.5 text-xs font-medium text-muted">
-                  Contas de Anúncio (Meta) — selecione explicitamente a conta desejada:
+              <div className="space-y-4">
+                <p className="text-xs font-medium text-muted">
+                  Escolha suas contas de anúncio da Meta:
                 </p>
-                <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
-                  {accounts.map((acc) => (
+                {Object.entries(
+                  accounts.reduce<Record<string, AdAccountItem[]>>((acc, item) => {
+                    const group = item.profile_name || "Perfil Meta Conectado";
+                    if (!acc[group]) acc[group] = [];
+                    acc[group].push(item);
+                    return acc;
+                  }, {}),
+                ).map(([profileName, groupAccounts]) => {
+                  const allSelected =
+                    groupAccounts.length > 0 &&
+                    groupAccounts.every((a) => a.selected);
+                  return (
                     <div
-                      key={acc.id}
-                      className="flex flex-wrap items-center justify-between gap-3 bg-elevated/30 px-4 py-3"
+                      key={profileName}
+                      className="overflow-hidden rounded-xl border border-line bg-elevated/25"
                     >
-                      <label className="flex cursor-pointer items-center gap-3">
-                        <input
-                          type="checkbox"
-                          checked={acc.selected}
-                          onChange={() => toggleSelectAccount(acc)}
-                          className="size-4 accent-primary"
-                        />
-                        <div>
-                          <p className="text-sm font-medium text-fg">
-                            {acc.name}{" "}
-                            <span className="metric text-xs text-muted">
-                              (ID {acc.account_id})
-                            </span>
-                          </p>
-                          <p className="text-xs text-muted">
-                            {acc.profile_name ? `Perfil: ${acc.profile_name} · ` : ""}
-                            {acc.has_token ? "Token configurado" : "Sem token"}
-                          </p>
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-elevated/50 px-4 py-3">
+                        <span className="text-sm font-semibold text-fg">
+                          {profileName}{" "}
+                          <span className="metric text-xs font-normal text-muted">
+                            ({groupAccounts.length})
+                          </span>
+                        </span>
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-xs text-muted">Ativar todas:</span>
+                          <Switch
+                            label={`Ativar todas as contas de ${profileName}`}
+                            checked={allSelected}
+                            onCheckedChange={(checked) =>
+                              toggleAllAccounts(groupAccounts, checked)
+                            }
+                          />
                         </div>
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <Badge tone={acc.status === "active" ? "positive" : "warning"}>
-                          {acc.status === "active" ? "Conectado" : acc.status}
-                        </Badge>
-                        <button
-                          type="button"
-                          onClick={() => deleteItem("account", acc.id)}
-                          aria-label={`Remover ${acc.name}`}
-                          className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
-                        >
-                          <Trash2 className="size-4" />
-                        </button>
+                      </div>
+
+                      <div className="divide-y divide-line">
+                        {groupAccounts.map((acc) => (
+                          <div
+                            key={acc.id}
+                            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-elevated/30"
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-medium text-fg">
+                                {acc.name}
+                              </p>
+                              <p className="metric mt-0.5 text-xs text-muted">
+                                status:{" "}
+                                <span
+                                  className={
+                                    acc.status === "active"
+                                      ? "text-positive"
+                                      : "text-chart-amber"
+                                  }
+                                >
+                                  {acc.status === "active" ? "Ativa" : "Pausada"}
+                                </span>{" "}
+                                · ID {acc.account_id}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-3">
+                              <Switch
+                                label={`Selecionar conta ${acc.name}`}
+                                checked={acc.selected}
+                                onCheckedChange={() => toggleSelectAccount(acc)}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => deleteItem("account", acc.id)}
+                                aria-label={`Remover ${acc.name}`}
+                                className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
+                              >
+                                <Trash2 className="size-4" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     </div>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
             )}
 

@@ -188,6 +188,20 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
+  if (action === "select_all_accounts") {
+    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+    const selected = Boolean(body.selected);
+    if (ids.length > 0) {
+      const { error } = await supabase
+        .from("ad_accounts")
+        .update({ selected })
+        .in("id", ids)
+        .eq("user_id", user.id);
+      if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+    return NextResponse.json({ ok: true });
+  }
+
   if (action === "create_webhook") {
     const platform = String(body.platform ?? "hotmart").toLowerCase();
     const name = String(body.name ?? "").trim();
