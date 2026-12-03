@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
+import { createClient } from "@/lib/supabase/server";
 
 function htmlPage(title: string, message: string, ok: boolean) {
   return new NextResponse(
@@ -97,47 +98,71 @@ export async function GET(request: Request) {
   };
 
   const admin = createAdminClient();
+  const sessionClient = await createClient();
+  const {
+    data: { user: sessionUser },
+  } = await sessionClient.auth.getUser();
+
   const list = accountsJson.data ?? [];
   let savedCount = 0;
   let lastDbError: string | null = null;
 
-  for (const acc of list) {
-    const extId = String(acc.account_id || acc.id || "").replace(/^act_/, "");
-    if (!extId) continue;
-
-    const { error: upErr } = await admin.from("ad_accounts").upsert(
+  const trySaveWith = async (
+    db: ReturnType<typeof createAdminClient>,
+    extId: string,
+    name: string,
+    status: string,
+  ) => {
+    const { error: upErr } = await db.from("ad_accounts").upsert(
       {
         user_id: uid,
         platform: "meta",
         account_id: extId,
-        name: acc.name || `Conta ${extId}`,
+        name,
         access_token: accessToken,
         profile_name: me.name ?? null,
         dashboard_id: dashboardId,
         token_expires_at: expiresAt,
         selected: false,
-        status: acc.account_status === 1 ? "active" : "paused",
+        status,
       },
       { onConflict: "user_id,platform,account_id" },
     );
+    if (!upErr) return null;
 
-    if (upErr) {
-      // Fallback if migration 003 columns are not applied yet
-      const { error: fallbackErr } = await admin.from("ad_accounts").upsert(
-        {
-          user_id: uid,
-          platform: "meta",
-          account_id: extId,
-          name: acc.name || `Conta ${extId}`,
-          access_token: accessToken,
-          status: acc.account_status === 1 ? "active" : "paused",
-        },
-        { onConflict: "user_id,platform,account_id" },
+    const { error: fallbackErr } = await db.from("ad_accounts").upsert(
+      {
+        user_id: uid,
+        platform: "meta",
+        account_id: extId,
+        name,
+        access_token: accessToken,
+        status,
+      },
+      { onConflict: "user_id,platform,account_id" },
+    );
+    return fallbackErr?.message ?? null;
+  };
+
+  for (const acc of list) {
+    const extId = String(acc.account_id || acc.id || "").replace(/^act_/, "");
+    if (!extId) continue;
+    const accName = acc.name || `Conta ${extId}`;
+    const accStatus = acc.account_status === 1 ? "active" : "paused";
+
+    let err = await trySaveWith(admin, extId, accName, accStatus);
+    if (err && sessionUser && sessionUser.id === uid) {
+      err = await trySaveWith(
+        sessionClient as unknown as ReturnType<typeof createAdminClient>,
+        extId,
+        accName,
+        accStatus,
       );
-      if (fallbackErr) {
-        lastDbError = fallbackErr.message;
-        continue;
-      }
+    }
+
+    if (err) {
+      lastDbError = err;
+      continue;
     }
     savedCount += 1;
   }
@@ -145,7 +170,7 @@ export async function GET(request: Request) {
   if (list.length > 0 && savedCount === 0) {
     return htmlPage(
       "Erro ao salvar contas no banco",
-      `O Facebook autorizou ${list.length} conta(s), mas não foi possível salvar no Supabase: ${lastDbError ?? "erro desconhecido"}.`,
+      `O Facebook autorizou ${list.length} conta(s), mas não foi possível salvar no Supabase (${lastDbError ?? "erro desconhecido"}). Confira se a variável SUPABASE_SERVICE_ROLE_KEY na Vercel está com a Secret/service_role key do Supabase.`,
       false,
     );
   }
