@@ -26,8 +26,8 @@ export async function GET(request: Request) {
     return htmlPage("Parâmetros inválidos", "Código OAuth ausente.", false);
   }
 
-  const appId = process.env.META_APP_ID ?? "";
-  const appSecret = process.env.META_APP_SECRET ?? "";
+  const appId = (process.env.META_APP_ID ?? "").trim();
+  const appSecret = (process.env.META_APP_SECRET ?? "").trim();
   if (!appId || !appSecret || !isAdminConfigured) {
     return htmlPage(
       "Configuração incompleta",

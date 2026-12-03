@@ -16,7 +16,7 @@ export async function GET(request: Request) {
   } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
 
-  const appId = process.env.META_APP_ID ?? "";
+  const appId = (process.env.META_APP_ID ?? "").trim();
   if (!appId) {
     return NextResponse.json({
       ok: false,
