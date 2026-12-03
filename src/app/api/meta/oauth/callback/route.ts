@@ -98,29 +98,61 @@ export async function GET(request: Request) {
 
   const admin = createAdminClient();
   const list = accountsJson.data ?? [];
+  let savedCount = 0;
+  let lastDbError: string | null = null;
 
   for (const acc of list) {
-    await admin.from("ad_accounts").upsert(
+    const extId = String(acc.account_id || acc.id || "").replace(/^act_/, "");
+    if (!extId) continue;
+
+    const { error: upErr } = await admin.from("ad_accounts").upsert(
       {
         user_id: uid,
         platform: "meta",
-        account_id: acc.account_id,
-        name: acc.name || `Conta ${acc.account_id}`,
+        account_id: extId,
+        name: acc.name || `Conta ${extId}`,
         access_token: accessToken,
         profile_name: me.name ?? null,
         dashboard_id: dashboardId,
         token_expires_at: expiresAt,
-        // Never auto-select another account automatically; operator chooses explicitly
         selected: false,
         status: acc.account_status === 1 ? "active" : "paused",
       },
       { onConflict: "user_id,platform,account_id" },
     );
+
+    if (upErr) {
+      // Fallback if migration 003 columns are not applied yet
+      const { error: fallbackErr } = await admin.from("ad_accounts").upsert(
+        {
+          user_id: uid,
+          platform: "meta",
+          account_id: extId,
+          name: acc.name || `Conta ${extId}`,
+          access_token: accessToken,
+          status: acc.account_status === 1 ? "active" : "paused",
+        },
+        { onConflict: "user_id,platform,account_id" },
+      );
+      if (fallbackErr) {
+        lastDbError = fallbackErr.message;
+        continue;
+      }
+    }
+    savedCount += 1;
+  }
+
+  if (list.length > 0 && savedCount === 0) {
+    return htmlPage(
+      "Erro ao salvar contas no banco",
+      `O Facebook autorizou ${list.length} conta(s), mas não foi possível salvar no Supabase: ${lastDbError ?? "erro desconhecido"}.`,
+      false,
+    );
   }
 
   return htmlPage(
     "Conectado com sucesso!",
-    `Perfil ${me.name ?? "Meta"} autorizado com ${list.length} conta(s) de anúncio listada(s). Você já pode fechar esta aba e voltar para o rrbfy.`,
+    `Perfil ${me.name ?? "Meta"} autorizado com ${savedCount} conta(s) de anúncio salva(s). Você já pode fechar esta aba e voltar para o rrbfy.`,
     true,
   );
 }

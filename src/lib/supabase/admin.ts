@@ -3,7 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { SUPABASE_URL } from "./env";
 
 export const SUPABASE_SERVICE_ROLE_KEY =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ?? "";
+  (process.env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
 
 export const isAdminConfigured = Boolean(
   SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY,

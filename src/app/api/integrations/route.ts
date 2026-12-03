@@ -41,17 +41,29 @@ export async function GET() {
       .order("created_at", { ascending: true }),
   ]);
 
+  let accountsData: Record<string, unknown>[] = [];
+  if (accountsRes.error) {
+    const fallbackAcc = await supabase
+      .from("ad_accounts")
+      .select("id,platform,account_id,name,status,last_sync_at,access_token")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: true });
+    accountsData = (fallbackAcc.data ?? []) as Record<string, unknown>[];
+  } else {
+    accountsData = (accountsRes.data ?? []) as Record<string, unknown>[];
+  }
+
   // Never send raw secrets (access_token, client_secret, hottok) to the client
-  const accounts = (accountsRes.data ?? []).map((a) => ({
-    id: a.id,
-    platform: a.platform,
-    account_id: a.account_id,
-    name: a.name,
-    status: a.status,
-    last_sync_at: a.last_sync_at,
-    profile_name: a.profile_name,
+  const accounts = accountsData.map((a) => ({
+    id: String(a.id),
+    platform: String(a.platform),
+    account_id: String(a.account_id),
+    name: String(a.name),
+    status: String(a.status),
+    last_sync_at: (a.last_sync_at as string | null) ?? null,
+    profile_name: (a.profile_name as string | null) ?? null,
     selected: Boolean(a.selected),
-    dashboard_id: a.dashboard_id,
+    dashboard_id: (a.dashboard_id as string | null) ?? null,
     has_token: Boolean(a.access_token),
   }));
 

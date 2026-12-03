@@ -271,10 +271,16 @@ export function IntegrationsWizard() {
       .catch(() => {
         if (!cancelled) setLoading(false);
       });
+    const onFocus = () => {
+      void loadAll();
+    };
+    window.addEventListener("focus", onFocus);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("focus", onFocus);
     };
-  }, [current?.id]);
+  }, [current?.id, loadAll]);
 
   async function persistWizard(patch: Record<string, unknown>) {
     if (!current?.id) return;
