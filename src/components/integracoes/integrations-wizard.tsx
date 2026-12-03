@@ -160,6 +160,7 @@ export function IntegrationsWizard() {
 
   // Modal Meta OAuth / Multi-login
   const [metaModalOpen, setMetaModalOpen] = useState(false);
+  const [oauthLoading, setOauthLoading] = useState(false);
   const [oauthUrl, setOauthUrl] = useState<string | null>(null);
   const [oauthError, setOauthError] = useState<string | null>(null);
   const [oauthCopied, setOauthCopied] = useState(false);
@@ -305,14 +306,19 @@ export function IntegrationsWizard() {
 
   async function openMetaModal() {
     setMetaModalOpen(true);
+    setOauthLoading(true);
     setOauthError(null);
     setOauthUrl(null);
-    const res = await fetch(
-      `/api/meta/oauth/url?dashboardId=${encodeURIComponent(current?.id ?? "")}`,
-    );
-    const json = (await res.json()) as { ok?: boolean; url?: string; error?: string };
-    if (json.ok && json.url) setOauthUrl(json.url);
-    else setOauthError(json.error ?? null);
+    try {
+      const res = await fetch(
+        `/api/meta/oauth/url?dashboardId=${encodeURIComponent(current?.id ?? "")}`,
+      );
+      const json = (await res.json()) as { ok?: boolean; url?: string; error?: string };
+      if (json.ok && json.url) setOauthUrl(json.url);
+      else setOauthError(json.error ?? null);
+    } finally {
+      setOauthLoading(false);
+    }
   }
 
   async function saveManualAccount() {
@@ -1240,6 +1246,7 @@ export function IntegrationsWizard() {
               <div>
                 <button
                   type="button"
+                  disabled={oauthLoading}
                   onClick={() => {
                     if (oauthUrl) {
                       window.open(oauthUrl, "_blank", "noopener,noreferrer");
@@ -1249,9 +1256,13 @@ export function IntegrationsWizard() {
                       );
                     }
                   }}
-                  className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-medium text-white transition-colors hover:bg-primary-hover"
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-medium text-white transition-colors hover:bg-primary-hover disabled:opacity-60"
                 >
-                  <ExternalLink className="size-4" />
+                  {oauthLoading ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <ExternalLink className="size-4" />
+                  )}
                   Continuar neste navegador
                 </button>
                 <p className="mt-1.5 text-center text-[11px] text-muted">
