@@ -10,12 +10,12 @@ import {
   Code2,
   Copy,
   ExternalLink,
+  FlaskConical,
   Link2,
   Loader2,
   Megaphone,
   Plus,
   RefreshCw,
-  ShieldCheck,
   ShoppingCart,
   Sparkles,
   Trash2,
@@ -27,6 +27,8 @@ import { LogoMark } from "@/components/brand/logo";
 import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { PixelPanel, type PixelConfigItem } from "./pixel-panel";
+import { TestsPanel } from "./tests-panel";
 import { cn } from "@/lib/utils";
 
 type AdAccountItem = {
@@ -148,6 +150,7 @@ export function IntegrationsWizard() {
   const [saving, setSaving] = useState(false);
   const origin = useOrigin();
 
+  const [hubTab, setHubTab] = useState<"wizard" | "utms" | "pixel" | "testes">("wizard");
   const [step, setStep] = useState(1);
   const [adPlatforms, setAdPlatforms] = useState<string[]>(["meta"]);
   const [strategies, setStrategies] = useState<string[]>(["Página de Vendas"]);
@@ -156,7 +159,7 @@ export function IntegrationsWizard() {
 
   const [accounts, setAccounts] = useState<AdAccountItem[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookItem[]>([]);
-  const [pixels, setPixels] = useState<PixelItem[]>([]);
+  const [pixels, setPixels] = useState<PixelConfigItem[]>([]);
 
   // Modal Meta OAuth / Multi-login
   const [metaModalOpen, setMetaModalOpen] = useState(false);
@@ -189,16 +192,6 @@ export function IntegrationsWizard() {
     checkedAds: number;
     checkedOrders: number;
   } | null>(null);
-
-  // Pixel
-  const [pxName, setPxName] = useState("");
-  const [pxId, setPxId] = useState("");
-  const [pxProduct, setPxProduct] = useState("");
-  const [pxToken, setPxToken] = useState("");
-  const [pxTestCode, setPxTestCode] = useState("");
-  const [pxMethod, setPxMethod] = useState<"browser" | "server" | "both">("both");
-  const [pxDomainVerified, setPxDomainVerified] = useState(false);
-  const [pxError, setPxError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -442,38 +435,6 @@ export function IntegrationsWizard() {
     }
   }
 
-  async function savePixel() {
-    setPxError(null);
-    setSaving(true);
-    const res = await fetch("/api/integrations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "create_pixel",
-        name: pxName,
-        pixel_id: pxId,
-        product_name: pxProduct,
-        access_token: pxToken,
-        test_event_code: pxTestCode,
-        delivery_method: pxMethod,
-        domain_verified: pxDomainVerified,
-        dashboard_id: current?.id ?? null,
-      }),
-    });
-    const json = (await res.json()) as { ok?: boolean; error?: string };
-    setSaving(false);
-    if (!res.ok || !json.ok) {
-      setPxError(json.error ?? "Erro ao salvar Pixel.");
-      return;
-    }
-    setPxName("");
-    setPxId("");
-    setPxProduct("");
-    setPxToken("");
-    setPxTestCode("");
-    await loadAll();
-  }
-
   async function deleteItem(type: "webhook" | "pixel" | "account", id: string) {
     await fetch(`/api/integrations?type=${type}&id=${encodeURIComponent(id)}`, {
       method: "DELETE",
@@ -495,6 +456,74 @@ export function IntegrationsWizard() {
 
   return (
     <div className="space-y-6">
+      {/* Abas superiores: Assistente | UTMs | Pixel | Testes */}
+      <div className="flex flex-wrap items-center gap-1 border-b border-line pb-3">
+        {[
+          { id: "wizard" as const, label: "Assistente", icon: Sparkles },
+          { id: "utms" as const, label: "UTMs & Scripts", icon: Link2 },
+          { id: "pixel" as const, label: "Pixel", icon: Code2 },
+          { id: "testes" as const, label: "Testes", icon: FlaskConical },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setHubTab(t.id)}
+            className={cn(
+              "inline-flex h-9 items-center gap-2 rounded-lg px-3.5 text-sm font-medium transition-colors",
+              hubTab === t.id
+                ? "bg-primary text-white"
+                : "text-muted hover:bg-elevated hover:text-fg",
+            )}
+          >
+            <t.icon className="size-4" />
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {hubTab === "utms" && (
+        <div className="space-y-4">
+          <Card>
+            <CardHeader
+              title="Script de UTMs para Página de Vendas"
+              description="Cole este script no <head> da sua página de vendas para capturar as UTMs e repassar para o checkout (Hotmart, Kiwify, Cakto, etc.)."
+            />
+            <div className="space-y-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-app p-3">
+                <code className="font-mono text-xs break-all text-positive-bright">
+                  {scriptTag}
+                </code>
+                <CopyBtn text={scriptTag} />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-app p-3">
+                <code className="font-mono text-xs break-all text-fg">
+                  {"utm_source=FB&utm_campaign={{campaign.name}}|{{campaign.id}}&utm_medium={{adset.name}}|{{adset.id}}&utm_content={{ad.name}}|{{ad.id}}&utm_term={{placement}}"}
+                </code>
+                <CopyBtn
+                  text={
+                    "utm_source=FB&utm_campaign={{campaign.name}}|{{campaign.id}}&utm_medium={{adset.name}}|{{adset.id}}&utm_content={{ad.name}}|{{ad.id}}&utm_term={{placement}}"
+                  }
+                  label="Copiar UTMs Meta"
+                />
+              </div>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {hubTab === "pixel" && (
+        <PixelPanel
+          pixels={pixels}
+          dashboardId={current?.id ?? null}
+          origin={origin}
+          onReload={loadAll}
+        />
+      )}
+
+      {hubTab === "testes" && <TestsPanel />}
+
+      {hubTab === "wizard" && (
+      <>
       {/* Stepper do Assistente */}
       <div className="card p-3 sm:p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1071,144 +1100,24 @@ export function IntegrationsWizard() {
 
       {/* ETAPA 8: Pixels do Facebook */}
       {step === 8 && (
-        <Card>
-          <CardHeader
-            title="Pixels do Facebook (Browser + API de Conversões)"
-            description="Informe os dados reais do seu Pixel. Nenhum valor é preenchido automaticamente."
+        <div className="space-y-4">
+          <PixelPanel
+            pixels={pixels}
+            dashboardId={current?.id ?? null}
+            origin={origin}
+            onReload={loadAll}
           />
-          <div className="space-y-5 p-5">
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              <div>
-                <label className="label">Nome do Pixel</label>
-                <input
-                  className="input"
-                  placeholder="Ex.: Pixel Principal"
-                  value={pxName}
-                  onChange={(e) => setPxName(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="label">Pixel ID</label>
-                <input
-                  className="input metric"
-                  placeholder="Informe o ID real do Pixel"
-                  value={pxId}
-                  onChange={(e) => setPxId(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="label">Produto (opcional)</label>
-                <input
-                  className="input"
-                  placeholder="Global se vazio"
-                  value={pxProduct}
-                  onChange={(e) => setPxProduct(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="label">Token API de Conversões (CAPI)</label>
-                <input
-                  type="password"
-                  className="input"
-                  placeholder="Cole o token CAPI"
-                  value={pxToken}
-                  onChange={(e) => setPxToken(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="label">Código de Evento de Teste (opcional)</label>
-                <input
-                  className="input"
-                  placeholder="Ex.: TEST12345"
-                  value={pxTestCode}
-                  onChange={(e) => setPxTestCode(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="label">Método de envio</label>
-                <select
-                  className="input"
-                  value={pxMethod}
-                  onChange={(e) =>
-                    setPxMethod(e.target.value as "browser" | "server" | "both")
-                  }
-                >
-                  <option value="both">Navegador + Servidor (CAPI)</option>
-                  <option value="server">Somente Servidor (CAPI)</option>
-                  <option value="browser">Somente Navegador</option>
-                </select>
-              </div>
-            </div>
-
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-muted">
-              <input
-                type="checkbox"
-                checked={pxDomainVerified}
-                onChange={(e) => setPxDomainVerified(e.target.checked)}
-                className="size-4 accent-primary"
-              />
-              Domínio já verificado no Gerenciador de Negócios da Meta
-            </label>
-
-            {pxError && (
-              <p className="rounded-lg border border-negative/30 bg-negative/10 px-3 py-2 text-xs text-negative">
-                {pxError}
-              </p>
-            )}
-
-            <div className="flex justify-end">
-              <Button onClick={savePixel} disabled={saving}>
-                <Plus /> Adicionar Pixel
-              </Button>
-            </div>
-
-            {pixels.length > 0 && (
-              <div className="divide-y divide-line overflow-hidden rounded-xl border border-line">
-                {pixels.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex flex-wrap items-center justify-between gap-3 bg-elevated/30 px-4 py-3 text-xs"
-                  >
-                    <div>
-                      <p className="text-sm font-medium text-fg">
-                        {p.name}{" "}
-                        <span className="metric text-xs text-muted">
-                          (ID {p.pixel_id})
-                        </span>
-                      </p>
-                      <p className="text-muted">
-                        Método: {p.delivery_method} · CAPI:{" "}
-                        {p.has_access_token ? p.access_token_masked : "Não configurado"}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Badge tone={p.domain_verified ? "positive" : "warning"}>
-                        {p.domain_verified ? "Domínio verificado" : "Domínio pendente"}
-                      </Badge>
-                      <button
-                        type="button"
-                        onClick={() => deleteItem("pixel", p.id)}
-                        className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
-                        aria-label={`Remover ${p.name}`}
-                      >
-                        <Trash2 className="size-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="flex items-center justify-between border-t border-line pt-4">
-              <Button variant="secondary" onClick={() => goToStep(7)}>
-                <ArrowLeft /> Voltar
-              </Button>
-              <Badge tone="positive">
-                <ShieldCheck className="size-3.5" /> Fluxo de configuração completo
-              </Badge>
-            </div>
+          <div className="card flex items-center justify-between p-4">
+            <Button variant="secondary" onClick={() => goToStep(7)}>
+              <ArrowLeft /> Voltar
+            </Button>
+            <Button onClick={() => setHubTab("testes")}>
+              <FlaskConical /> Ir para Testes de Funil
+            </Button>
           </div>
-        </Card>
+        </div>
+      )}
+      </>
       )}
 
       {/* MODAL: Conectar Meta Ads (Idêntico ao fluxo Multi-login / Navegador atual) */}

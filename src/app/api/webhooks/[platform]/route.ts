@@ -459,5 +459,41 @@ export async function POST(
     await dispatchMetaCapi(admin, config.user_id, normalized);
   }
 
+  // If this order came from a funnel tracking test, mark the test as passed
+  const isTestOrder =
+    (normalized.utmCampaign ?? "").startsWith("CampanhaTesteUtms") ||
+    (normalized.utmTerm ?? "").startsWith("rrbfy_test_") ||
+    (normalized.sck ?? "").includes("CampanhaTesteUtms");
+
+  if (isTestOrder) {
+    const shortId = (normalized.utmTerm ?? "").replace("rrbfy_test_", "");
+    const { data: pendingTests } = await admin
+      .from("tracking_tests")
+      .select("id")
+      .eq("user_id", config.user_id)
+      .eq("status", "pending")
+      .order("created_at", { ascending: false })
+      .limit(5);
+
+    const target =
+      (pendingTests ?? []).find((t) => shortId && t.id.startsWith(shortId)) ??
+      (pendingTests ?? [])[0];
+
+    if (target) {
+      await admin
+        .from("tracking_tests")
+        .update({
+          status: "passed",
+          details: {
+            order_id: normalized.externalOrderId,
+            event_type: normalized.eventType,
+            order_status: normalized.status,
+            amount: normalized.netAmount,
+          },
+        })
+        .eq("id", target.id);
+    }
+  }
+
   return NextResponse.json({ ok: true, orderId: normalized.externalOrderId });
 }

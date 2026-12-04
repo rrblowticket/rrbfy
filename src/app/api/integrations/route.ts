@@ -245,6 +245,7 @@ export async function POST(request: Request) {
     const name = String(body.name ?? "").trim();
     const pixelId = String(body.pixel_id ?? "").trim();
     const accessToken = String(body.access_token ?? "").trim() || null;
+    const nickname = String(body.nickname ?? "").trim() || null;
     const productName = String(body.product_name ?? "").trim() || null;
     const testEventCode = String(body.test_event_code ?? "").trim() || null;
     const deliveryMethod = String(body.delivery_method ?? "both");
@@ -252,26 +253,56 @@ export async function POST(request: Request) {
     const dashboardId = body.dashboard_id ? String(body.dashboard_id) : null;
 
     if (!name || !pixelId) {
-      return NextResponse.json({ ok: false, error: "Informe o nome e o Pixel ID." }, { status: 400 });
+      return NextResponse.json({ ok: false, error: "Informe o nome e o ID do Pixel Meta." }, { status: 400 });
     }
 
-    const { data, error } = await supabase
+    const fullPayload = {
+      user_id: user.id,
+      platform: "meta",
+      name,
+      pixel_id: pixelId,
+      access_token: accessToken,
+      nickname,
+      product_name: productName,
+      test_event_code: testEventCode,
+      delivery_method: deliveryMethod,
+      domain_verified: domainVerified,
+      dashboard_id: dashboardId,
+      lead_enabled: Boolean(body.lead_enabled),
+      atc_enabled: Boolean(body.atc_enabled),
+      ic_enabled: body.ic_enabled !== false,
+      ic_rule_type: String(body.ic_rule_type ?? "contains_text"),
+      ic_button_text: String(body.ic_button_text ?? "QUERO APROVEITAR"),
+      purchase_send_mode: String(body.purchase_send_mode ?? "approved_only"),
+      purchase_value_mode: String(body.purchase_value_mode ?? "sale_value"),
+      status: "active",
+    };
+
+    let { data, error } = await supabase
       .from("pixels_config")
-      .insert({
-        user_id: user.id,
-        platform: "meta",
-        name,
-        pixel_id: pixelId,
-        access_token: accessToken,
-        product_name: productName,
-        test_event_code: testEventCode,
-        delivery_method: deliveryMethod,
-        domain_verified: domainVerified,
-        dashboard_id: dashboardId,
-        status: "active",
-      })
+      .insert(fullPayload)
       .select("id,name,pixel_id,platform,product_name,status")
       .single();
+
+    if (error) {
+      // Fallback if migration 004 columns are not applied yet
+      const baseRes = await supabase
+        .from("pixels_config")
+        .insert({
+          user_id: user.id,
+          platform: "meta",
+          name,
+          pixel_id: pixelId,
+          access_token: accessToken,
+          product_name: productName,
+          test_event_code: testEventCode,
+          status: "active",
+        })
+        .select("id,name,pixel_id,platform,product_name,status")
+        .single();
+      data = baseRes.data;
+      error = baseRes.error;
+    }
 
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     return NextResponse.json({ ok: true, pixel: data });

@@ -1,0 +1,523 @@
+"use client";
+
+import { useState } from "react";
+import { Check, CheckCircle2, Code2, Copy, Loader2, Plus, Trash2, X } from "lucide-react";
+import { Card, CardHeader, Badge } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+
+export type PixelConfigItem = {
+  id: string;
+  name: string;
+  pixel_id: string;
+  platform: string;
+  product_name: string | null;
+  status: string;
+  has_access_token: boolean;
+  access_token_masked: string | null;
+  test_event_code: string | null;
+  delivery_method: "browser" | "server" | "both";
+  domain_verified: boolean;
+};
+
+function CopyBtn({ text, label = "Copiar" }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Button
+      type="button"
+      variant="secondary"
+      size="sm"
+      onClick={async () => {
+        await navigator.clipboard.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }}
+    >
+      {copied ? <Check className="text-positive" /> : <Copy />}
+      {copied ? "Copiado" : label}
+    </Button>
+  );
+}
+
+export function PixelPanel({
+  pixels,
+  dashboardId,
+  origin,
+  onReload,
+}: {
+  pixels: PixelConfigItem[];
+  dashboardId: string | null;
+  origin: string;
+  onReload: () => Promise<void>;
+}) {
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Drawer form state
+  const [name, setName] = useState("");
+  const [metaPixels, setMetaPixels] = useState<
+    { pixelId: string; token: string; nickname: string }[]
+  >([]);
+  const [pixelInput, setPixelInput] = useState("");
+  const [tokenInput, setTokenInput] = useState("");
+  const [nicknameInput, setNicknameInput] = useState("");
+
+  const [leadEnabled, setLeadEnabled] = useState(false);
+  const [atcEnabled, setAtcEnabled] = useState(false);
+  const [icEnabled, setIcEnabled] = useState(true);
+  const [icRuleType, setIcRuleType] = useState("contains_text");
+  const [icButtonText, setIcButtonText] = useState("QUERO APROVEITAR");
+  const [purchaseSendMode, setPurchaseSendMode] = useState("approved_only");
+  const [purchaseValueMode, setPurchaseValueMode] = useState("sale_value");
+  const [productName, setProductName] = useState("");
+  const [deliveryMethod, setDeliveryMethod] = useState<"browser" | "server" | "both">("both");
+
+  // Generated Pixel Script modal
+  const [createdPixelId, setCreatedPixelId] = useState<string | null>(null);
+
+  const pixelScriptFor = (id: string) =>
+    `<script src="${origin || "https://rrbfyutm.vercel.app"}/api/pixel.js?id=${id}" async></script>`;
+
+  function confirmMetaPixelChip() {
+    if (!pixelInput.trim()) return;
+    setMetaPixels((prev) => [
+      ...prev,
+      {
+        pixelId: pixelInput.trim(),
+        token: tokenInput.trim(),
+        nickname: nicknameInput.trim(),
+      },
+    ]);
+    setPixelInput("");
+    setTokenInput("");
+    setNicknameInput("");
+  }
+
+  async function onSavePixel() {
+    setError(null);
+    const list =
+      metaPixels.length > 0
+        ? metaPixels
+        : pixelInput.trim()
+          ? [{ pixelId: pixelInput.trim(), token: tokenInput.trim(), nickname: nicknameInput.trim() }]
+          : [];
+
+    if (!name.trim()) {
+      setError("Informe o Nome do Pixel.");
+      return;
+    }
+    if (list.length === 0) {
+      setError("Informe ao menos um ID do Pixel Meta.");
+      return;
+    }
+
+    setSaving(true);
+    const res = await fetch("/api/integrations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "create_pixel",
+        name: name.trim(),
+        pixel_id: list.map((p) => p.pixelId).join(","),
+        access_token: list.find((p) => p.token)?.token ?? "",
+        nickname: list[0]?.nickname ?? "",
+        product_name: productName.trim() || null,
+        delivery_method: deliveryMethod,
+        dashboard_id: dashboardId,
+        lead_enabled: leadEnabled,
+        atc_enabled: atcEnabled,
+        ic_enabled: icEnabled,
+        ic_rule_type: icRuleType,
+        ic_button_text: icButtonText.trim() || "QUERO APROVEITAR",
+        purchase_send_mode: purchaseSendMode,
+        purchase_value_mode: purchaseValueMode,
+      }),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      error?: string;
+      pixel?: { id: string };
+    };
+    setSaving(false);
+
+    if (!res.ok || !json.ok || !json.pixel) {
+      setError(json.error ?? "Erro ao criar Pixel.");
+      return;
+    }
+
+    setDrawerOpen(false);
+    setCreatedPixelId(json.pixel.id);
+    setName("");
+    setMetaPixels([]);
+    setPixelInput("");
+    setTokenInput("");
+    setNicknameInput("");
+    await onReload();
+  }
+
+  async function onDelete(id: string) {
+    await fetch(`/api/integrations?type=pixel&id=${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    await onReload();
+  }
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader
+          title="Utilize Pixels para aumentar a inteligência das campanhas"
+          description="Adicione seu Pixel da Meta com Token CAPI e regras de InitiateCheckout / Purchase para gerar o código da página de vendas."
+          action={
+            <Button
+              size="sm"
+              onClick={() => {
+                setError(null);
+                setDrawerOpen(true);
+              }}
+            >
+              <Plus /> Adicionar Pixel
+            </Button>
+          }
+        />
+        <div className="p-5">
+          {pixels.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-line bg-app/60 p-8 text-center">
+              <Code2 className="mx-auto mb-2 size-7 text-primary" />
+              <p className="text-sm font-medium text-fg">
+                Nenhum Pixel configurado ainda
+              </p>
+              <p className="mt-1 text-xs text-muted">
+                Clique em <strong>Adicionar Pixel</strong> para configurar seu Pixel Meta, regras de eventos e gerar o script para a página de vendas.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {pixels.map((p) => (
+                <div
+                  key={p.id}
+                  className="rounded-xl border border-line bg-elevated/30 p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-semibold text-fg">{p.name}</p>
+                      <p className="metric text-xs text-muted">
+                        ID: {p.pixel_id} · Tipo: Meta · Produto:{" "}
+                        {p.product_name || "Qualquer"} · CAPI:{" "}
+                        {p.has_access_token ? p.access_token_masked : "Não informado"}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Badge tone="positive">Status: Ativado</Badge>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setCreatedPixelId(p.id)}
+                      >
+                        <Code2 /> Ver código
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => onDelete(p.id)}
+                        aria-label={`Remover ${p.name}`}
+                        className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
+                      >
+                        <Trash2 className="size-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* Drawer lateral: Adicionar Pixel */}
+      {drawerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm"
+        >
+          <div className="flex h-full w-full max-w-md flex-col border-l border-line bg-surface shadow-2xl">
+            <div className="flex items-center justify-between border-b border-line px-5 py-4">
+              <h2 className="text-base font-semibold text-fg">Adicionar Pixel</h2>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                className="grid size-8 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs">
+              <div>
+                <label className="label">Nome</label>
+                <input
+                  className="input"
+                  placeholder="Ex.: ALICATE AMPERIMETRO"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="label">Tipo de Pixel</label>
+                <select className="input" defaultValue="meta">
+                  <option value="meta">Meta (Facebook)</option>
+                </select>
+              </div>
+
+              {/* Pixels da Meta */}
+              <div className="space-y-3 rounded-xl border border-line bg-app/70 p-4">
+                <p className="text-sm font-semibold text-fg">Pixels da Meta</p>
+
+                {metaPixels.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {metaPixels.map((mp, idx) => (
+                      <span
+                        key={mp.pixelId + idx}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-line bg-elevated px-2.5 py-1 text-xs text-fg"
+                      >
+                        {mp.pixelId}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMetaPixels((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="text-muted hover:text-negative"
+                        >
+                          <X className="size-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div>
+                  <label className="label">ID do Pixel Meta</label>
+                  <input
+                    className="input metric"
+                    placeholder="Ex.: 1624299035805660"
+                    value={pixelInput}
+                    onChange={(e) => setPixelInput(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="label">Token (API de Conversões / CAPI)</label>
+                  <input
+                    type="password"
+                    className="input"
+                    placeholder="Cole o token da API de Conversões"
+                    value={tokenInput}
+                    onChange={(e) => setTokenInput(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="label">Apelido (opcional)</label>
+                  <input
+                    className="input"
+                    placeholder="Apelido para identificar o Pixel"
+                    value={nicknameInput}
+                    onChange={(e) => setNicknameInput(e.target.value)}
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={confirmMetaPixelChip}
+                    disabled={!pixelInput.trim()}
+                  >
+                    <Plus /> Confirmar Pixel
+                  </Button>
+                </div>
+              </div>
+
+              {/* Regra de Lead */}
+              <div className="space-y-2 border-t border-line pt-4">
+                <p className="text-sm font-semibold text-fg">Regra de Lead</p>
+                <label className="label">Envio de Lead</label>
+                <select
+                  className="input"
+                  value={leadEnabled ? "enabled" : "disabled"}
+                  onChange={(e) => setLeadEnabled(e.target.value === "enabled")}
+                >
+                  <option value="disabled">Desabilitado</option>
+                  <option value="enabled">Habilitado</option>
+                </select>
+              </div>
+
+              {/* Regra de Add To Cart */}
+              <div className="space-y-2 border-t border-line pt-4">
+                <p className="text-sm font-semibold text-fg">Regra de Add To Cart</p>
+                <label className="label">Envio de Add To Cart</label>
+                <select
+                  className="input"
+                  value={atcEnabled ? "enabled" : "disabled"}
+                  onChange={(e) => setAtcEnabled(e.target.value === "enabled")}
+                >
+                  <option value="disabled">Desabilitado</option>
+                  <option value="enabled">Habilitado</option>
+                </select>
+              </div>
+
+              {/* Regra de Initiate Checkout */}
+              <div className="space-y-3 border-t border-line pt-4">
+                <p className="text-sm font-semibold text-fg">Regra de Initiate Checkout</p>
+                <div>
+                  <label className="label">Envio de Initiate Checkout</label>
+                  <select
+                    className="input"
+                    value={icEnabled ? "enabled" : "disabled"}
+                    onChange={(e) => setIcEnabled(e.target.value === "enabled")}
+                  >
+                    <option value="enabled">Habilitado</option>
+                    <option value="disabled">Desabilitado</option>
+                  </select>
+                </div>
+                {icEnabled && (
+                  <>
+                    <div>
+                      <label className="label">Regra de Detecção</label>
+                      <select
+                        className="input"
+                        value={icRuleType}
+                        onChange={(e) => setIcRuleType(e.target.value)}
+                      >
+                        <option value="contains_text">Contém texto</option>
+                        <option value="url_contains">URL contém</option>
+                        <option value="s2s">S2S Postback</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="label">Marcar se o botão de compra contém</label>
+                      <input
+                        className="input"
+                        value={icButtonText}
+                        onChange={(e) => setIcButtonText(e.target.value)}
+                        placeholder="QUERO APROVEITAR"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Regra de Purchase */}
+              <div className="space-y-3 border-t border-line pt-4">
+                <p className="text-sm font-semibold text-fg">Regra de Purchase</p>
+                <div>
+                  <label className="label">Configuração de envio</label>
+                  <select
+                    className="input"
+                    value={purchaseSendMode}
+                    onChange={(e) => setPurchaseSendMode(e.target.value)}
+                  >
+                    <option value="approved_only">Apenas vendas aprovadas</option>
+                    <option value="all_sales">Todas as vendas</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="label">Valor do Envio</label>
+                  <select
+                    className="input"
+                    value={purchaseValueMode}
+                    onChange={(e) => setPurchaseValueMode(e.target.value)}
+                  >
+                    <option value="sale_value">Valor da venda</option>
+                    <option value="commission_only">Apenas comissão</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="label">Produto (opcional)</label>
+                  <input
+                    className="input"
+                    value={productName}
+                    onChange={(e) => setProductName(e.target.value)}
+                    placeholder="Qualquer (deixe vazio para todos)"
+                  />
+                </div>
+                <div>
+                  <label className="label">Envio de eventos</label>
+                  <select
+                    className="input"
+                    value={deliveryMethod}
+                    onChange={(e) =>
+                      setDeliveryMethod(e.target.value as "browser" | "server" | "both")
+                    }
+                  >
+                    <option value="both">Navegador + Servidor (CAPI)</option>
+                    <option value="server">Somente Servidor (CAPI)</option>
+                    <option value="browser">Somente Navegador</option>
+                  </select>
+                </div>
+              </div>
+
+              {error && (
+                <p className="rounded-lg border border-negative/30 bg-negative/10 px-3 py-2 text-xs text-negative">
+                  {error}
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3.5">
+              <Button variant="secondary" onClick={() => setDrawerOpen(false)}>
+                Fechar
+              </Button>
+              <Button onClick={onSavePixel} disabled={saving}>
+                {saving && <Loader2 className="animate-spin" />}
+                Salvar Pixel
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Pixel criado com sucesso + Código do Pixel */}
+      {createdPixelId && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+        >
+          <div className="card w-full max-w-lg animate-pop-in overflow-hidden">
+            <div className="flex items-center justify-between border-b border-line px-5 py-4">
+              <div className="flex items-center gap-2 text-base font-semibold text-fg">
+                <CheckCircle2 className="size-5 text-positive" />
+                Pixel criado com sucesso!
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreatedPixelId(null)}
+                className="grid size-8 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5 text-xs">
+              <p className="text-muted">
+                Agora basta colocar o código abaixo no <code className="text-fg">&lt;head&gt;</code> da sua página de vendas:
+              </p>
+              <div>
+                <p className="mb-1.5 font-medium text-fg">Código do Pixel</p>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-app p-3">
+                  <code className="font-mono break-all text-positive-bright">
+                    {pixelScriptFor(createdPixelId)}
+                  </code>
+                  <CopyBtn text={pixelScriptFor(createdPixelId)} />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end border-t border-line px-5 py-3.5">
+              <Button onClick={() => setCreatedPixelId(null)}>Fechar</Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
