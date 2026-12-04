@@ -7,6 +7,12 @@ import {
 } from "@/lib/supabase/env";
 
 const PUBLIC_PATHS = ["/login"];
+const PUBLIC_API_PREFIXES = [
+  "/api/pixel.js",
+  "/api/utm-script.js",
+  "/api/webhooks/",
+  "/api/meta/oauth/callback",
+];
 
 /**
  * Refreshes the Supabase session cookie on every request and performs the
@@ -15,6 +21,13 @@ const PUBLIC_PATHS = ["/login"];
  */
 export async function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
+
+  // External scripts (pixel.js, utm-script.js), webhooks, and OAuth callback
+  // must work without a user session cookie.
+  if (PUBLIC_API_PREFIXES.some((p) => pathname.startsWith(p))) {
+    return NextResponse.next();
+  }
+
   const isPublic = PUBLIC_PATHS.some((p) => pathname.startsWith(p));
 
   if (!isSupabaseConfigured) {
