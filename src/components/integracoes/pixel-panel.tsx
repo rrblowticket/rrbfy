@@ -299,6 +299,8 @@ export function PixelPanel({
                 <div>
                   <label className="label">ID do Pixel Meta</label>
                   <input
+                    name="meta_pixel_id"
+                    autoComplete="off"
                     className="input metric"
                     placeholder="Ex.: 1624299035805660"
                     value={pixelInput}
@@ -308,7 +310,9 @@ export function PixelPanel({
                 <div>
                   <label className="label">Token (API de Conversões / CAPI)</label>
                   <input
+                    name="meta_capi_token"
                     type="password"
+                    autoComplete="new-password"
                     className="input"
                     placeholder="Cole o token da API de Conversões"
                     value={tokenInput}

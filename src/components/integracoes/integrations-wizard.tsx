@@ -193,15 +193,15 @@ export function IntegrationsWizard() {
     checkedOrders: number;
   } | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (silent = true) => {
+    if (!silent) setLoading(true);
     try {
       const res = await fetch("/api/integrations", { cache: "no-store" });
       const json = (await res.json()) as {
         ok?: boolean;
         accounts?: AdAccountItem[];
         webhooks?: WebhookItem[];
-        pixels?: PixelItem[];
+        pixels?: PixelConfigItem[];
         dashboards?: DashboardWizardRow[];
       };
       if (json.ok) {
@@ -237,7 +237,7 @@ export function IntegrationsWizard() {
           ok?: boolean;
           accounts?: AdAccountItem[];
           webhooks?: WebhookItem[];
-          pixels?: PixelItem[];
+          pixels?: PixelConfigItem[];
           dashboards?: DashboardWizardRow[];
         }) => {
           if (cancelled) return;
@@ -266,16 +266,11 @@ export function IntegrationsWizard() {
       .catch(() => {
         if (!cancelled) setLoading(false);
       });
-    const onFocus = () => {
-      void loadAll();
-    };
-    window.addEventListener("focus", onFocus);
 
     return () => {
       cancelled = true;
-      window.removeEventListener("focus", onFocus);
     };
-  }, [current?.id, loadAll]);
+  }, [current?.id]);
 
   async function persistWizard(patch: Record<string, unknown>) {
     if (!current?.id) return;
@@ -698,7 +693,7 @@ export function IntegrationsWizard() {
             description="Autorize seu perfil do Facebook (inclusive via navegador multi-login como Dolphin Anty) e selecione a conta de anúncios."
             action={
               <div className="flex items-center gap-2">
-                <Button variant="secondary" size="sm" onClick={loadAll}>
+                <Button variant="secondary" size="sm" onClick={() => loadAll()}>
                   <RefreshCw /> Atualizar
                 </Button>
                 <Button size="sm" onClick={openMetaModal}>
