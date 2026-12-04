@@ -18,11 +18,31 @@ export async function GET(request: Request) {
   }
 
   const admin = createAdminClient();
-  const { data: px } = await admin
+  const { data: initialPx, error: pxErr } = await admin
     .from("pixels_config")
     .select("pixel_id,status,ic_enabled,ic_rule_type,ic_button_text,lead_enabled,atc_enabled")
     .eq("id", configId)
     .maybeSingle();
+
+  let px = initialPx;
+
+  if (pxErr) {
+    const fallback = await admin
+      .from("pixels_config")
+      .select("pixel_id,status")
+      .eq("id", configId)
+      .maybeSingle();
+    if (fallback.data) {
+      px = {
+        ...fallback.data,
+        ic_enabled: true,
+        ic_rule_type: "contains_text",
+        ic_button_text: "QUERO APROVEITAR",
+        lead_enabled: false,
+        atc_enabled: false,
+      };
+    }
+  }
 
   if (!px || px.status !== "active" || !px.pixel_id) {
     return new NextResponse("/* rrbfy pixel: inactive or not found */", {
