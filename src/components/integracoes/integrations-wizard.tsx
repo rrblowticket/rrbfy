@@ -58,20 +58,6 @@ type WebhookItem = {
   hottok_masked: string | null;
 };
 
-type PixelItem = {
-  id: string;
-  name: string;
-  pixel_id: string;
-  platform: string;
-  product_name: string | null;
-  status: string;
-  has_access_token: boolean;
-  access_token_masked: string | null;
-  test_event_code: string | null;
-  delivery_method: "browser" | "server" | "both";
-  domain_verified: boolean;
-};
-
 type DashboardWizardRow = {
   id: string;
   name: string;
@@ -168,10 +154,7 @@ export function IntegrationsWizard() {
   const [oauthError, setOauthError] = useState<string | null>(null);
   const [oauthCopied, setOauthCopied] = useState(false);
   const [showManualToken, setShowManualToken] = useState(false);
-  const [manualAccId, setManualAccId] = useState("");
-  const [manualAccName, setManualAccName] = useState("");
   const [manualAccToken, setManualAccToken] = useState("");
-  const [manualAccProfile, setManualAccProfile] = useState("");
 
   // Modal Webhook Hotmart / Checkout
   const [whModalOpen, setWhModalOpen] = useState(false);
@@ -317,29 +300,28 @@ export function IntegrationsWizard() {
   }
 
   async function saveManualAccount() {
+    if (!manualAccToken.trim()) {
+      setOauthError("Cole o Token de Acesso da Meta.");
+      return;
+    }
     setSaving(true);
     setOauthError(null);
-    const res = await fetch("/api/integrations", {
+    const res = await fetch("/api/meta/connect-token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        action: "create_ad_account",
-        account_id: manualAccId,
-        name: manualAccName,
-        access_token: manualAccToken,
-        profile_name: manualAccProfile,
+        access_token: manualAccToken.trim(),
         dashboard_id: current?.id ?? null,
       }),
     });
     const json = (await res.json()) as { ok?: boolean; error?: string };
     setSaving(false);
     if (!res.ok || !json.ok) {
-      setOauthError(json.error ?? "Erro ao salvar conta.");
+      setOauthError(json.error ?? "Erro ao buscar contas pelo token.");
       return;
     }
-    setManualAccId("");
-    setManualAccName("");
     setManualAccToken("");
+    setShowManualToken(false);
     setMetaModalOpen(false);
     await loadAll();
   }
@@ -1237,50 +1219,24 @@ export function IntegrationsWizard() {
 
               {showManualToken && (
                 <div className="space-y-3 rounded-xl border border-line bg-app/70 p-4">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="label">Nome da Conta</label>
-                      <input
-                        className="input"
-                        placeholder="Ex.: ALICATE AMPERÍMETRO"
-                        value={manualAccName}
-                        onChange={(e) => setManualAccName(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="label">ID da Conta (sem act_)</label>
-                      <input
-                        className="input metric"
-                        placeholder="Ex.: 1234567890"
-                        value={manualAccId}
-                        onChange={(e) => setManualAccId(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="label">Nome do Perfil (opcional)</label>
-                      <input
-                        className="input"
-                        placeholder="Ex.: Thierry Serafim"
-                        value={manualAccProfile}
-                        onChange={(e) => setManualAccProfile(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="label">Token de Acesso (ads_read)</label>
-                      <input
-                        type="password"
-                        className="input"
-                        placeholder="Cole o token"
-                        value={manualAccToken}
-                        onChange={(e) => setManualAccToken(e.target.value)}
-                      />
-                    </div>
+                  <div>
+                    <label className="label">
+                      Token de Acesso (Meta / Business Manager — permissão ads_read)
+                    </label>
+                    <input
+                      name="meta_system_token"
+                      type="password"
+                      autoComplete="new-password"
+                      className="input"
+                      placeholder="Cole o token e busque todas as contas automaticamente"
+                      value={manualAccToken}
+                      onChange={(e) => setManualAccToken(e.target.value)}
+                    />
                   </div>
                   <div className="flex justify-end">
                     <Button onClick={saveManualAccount} disabled={saving}>
-                      Salvar Conta Meta
+                      {saving && <Loader2 className="animate-spin" />}
+                      Buscar minhas contas automaticamente
                     </Button>
                   </div>
                 </div>

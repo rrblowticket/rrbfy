@@ -113,22 +113,46 @@ export async function GET(request: Request) {
     name: string,
     status: string,
   ) => {
-    const { error: upErr } = await db.from("ad_accounts").upsert(
-      {
-        user_id: uid,
-        platform: "meta",
-        account_id: extId,
-        name,
-        access_token: accessToken,
-        profile_name: me.name ?? null,
-        dashboard_id: dashboardId,
-        token_expires_at: expiresAt,
-        selected: false,
-        status,
-      },
-      { onConflict: "user_id,platform,account_id" },
-    );
-    if (!upErr) return null;
+    let existingQuery = db
+      .from("ad_accounts")
+      .select("id")
+      .eq("user_id", uid)
+      .eq("platform", "meta")
+      .eq("account_id", extId);
+
+    if (dashboardId) {
+      existingQuery = existingQuery.eq("dashboard_id", dashboardId);
+    }
+
+    const { data: existing } = await existingQuery.maybeSingle();
+
+    if (existing) {
+      const { error } = await db
+        .from("ad_accounts")
+        .update({
+          name,
+          access_token: accessToken,
+          profile_name: me.name ?? null,
+          token_expires_at: expiresAt,
+          status,
+        })
+        .eq("id", existing.id);
+      if (!error) return null;
+    }
+
+    const { error: insErr } = await db.from("ad_accounts").insert({
+      user_id: uid,
+      platform: "meta",
+      account_id: extId,
+      name,
+      access_token: accessToken,
+      profile_name: me.name ?? null,
+      dashboard_id: dashboardId,
+      token_expires_at: expiresAt,
+      selected: false,
+      status,
+    });
+    if (!insErr) return null;
 
     const { error: fallbackErr } = await db.from("ad_accounts").upsert(
       {
@@ -137,6 +161,8 @@ export async function GET(request: Request) {
         account_id: extId,
         name,
         access_token: accessToken,
+        profile_name: me.name ?? null,
+        dashboard_id: dashboardId,
         status,
       },
       { onConflict: "user_id,platform,account_id" },
