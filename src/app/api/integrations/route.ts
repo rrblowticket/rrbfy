@@ -8,7 +8,7 @@ function maskSecret(val: string | null | undefined): string | null {
   return `••••••••${val.slice(-4)}`;
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   if (!isSupabaseConfigured) {
     return NextResponse.json({ ok: false, error: "Supabase não configurado." }, { status: 400 });
   }
@@ -18,22 +18,37 @@ export async function GET() {
   } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
 
+  const url = new URL(request.url);
+  const dashboardId = url.searchParams.get("dashboardId")?.trim() || null;
+
+  let accQuery = supabase
+    .from("ad_accounts")
+    .select("id,platform,account_id,name,status,last_sync_at,profile_name,selected,dashboard_id,access_token")
+    .eq("user_id", user.id)
+    .order("created_at", { ascending: true });
+
+  let whQuery = supabase
+    .from("webhooks_config")
+    .select("id,platform,name,secret_token,status,created_at,client_id,client_secret,hottok,dashboard_id")
+    .eq("user_id", user.id)
+    .order("created_at", { ascending: false });
+
+  let pxQuery = supabase
+    .from("pixels_config")
+    .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code,delivery_method,domain_verified,dashboard_id")
+    .eq("user_id", user.id)
+    .order("created_at", { ascending: false });
+
+  if (dashboardId) {
+    accQuery = accQuery.eq("dashboard_id", dashboardId);
+    whQuery = whQuery.eq("dashboard_id", dashboardId);
+    pxQuery = pxQuery.eq("dashboard_id", dashboardId);
+  }
+
   const [accountsRes, webhooksRes, pixelsRes, dashboardsRes] = await Promise.all([
-    supabase
-      .from("ad_accounts")
-      .select("id,platform,account_id,name,status,last_sync_at,profile_name,selected,dashboard_id,access_token")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: true }),
-    supabase
-      .from("webhooks_config")
-      .select("id,platform,name,secret_token,status,created_at,client_id,client_secret,hottok,dashboard_id")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: false }),
-    supabase
-      .from("pixels_config")
-      .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code,delivery_method,domain_verified,dashboard_id")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: false }),
+    accQuery,
+    whQuery,
+    pxQuery,
     supabase
       .from("dashboards")
       .select("id,name,wizard_step,ad_platforms,strategies,scripts_installed,utms_confirmed,diagnostic_status")

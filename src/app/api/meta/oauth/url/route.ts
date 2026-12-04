@@ -39,6 +39,7 @@ export async function GET(request: Request) {
   oauthUrl.searchParams.set("state", state);
   oauthUrl.searchParams.set("scope", "ads_read,ads_management,business_management");
   oauthUrl.searchParams.set("response_type", "code");
+  oauthUrl.searchParams.set("auth_type", "rerequest");
 
   return NextResponse.json({ ok: true, configured: true, url: oauthUrl.toString() });
 }

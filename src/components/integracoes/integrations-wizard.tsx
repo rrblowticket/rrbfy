@@ -194,9 +194,13 @@ export function IntegrationsWizard() {
   } | null>(null);
 
   const loadAll = useCallback(async (silent = true) => {
+    if (!current?.id) return;
     if (!silent) setLoading(true);
     try {
-      const res = await fetch("/api/integrations", { cache: "no-store" });
+      const res = await fetch(
+        `/api/integrations?dashboardId=${encodeURIComponent(current.id)}`,
+        { cache: "no-store" },
+      );
       const json = (await res.json()) as {
         ok?: boolean;
         accounts?: AdAccountItem[];
@@ -210,18 +214,18 @@ export function IntegrationsWizard() {
         setPixels(json.pixels ?? []);
 
         const dash =
-          (json.dashboards ?? []).find((d) => d.id === current?.id) ??
+          (json.dashboards ?? []).find((d) => d.id === current.id) ??
           (json.dashboards ?? [])[0];
         if (dash) {
           setStep(dash.wizard_step || 1);
-          if (dash.ad_platforms?.length) setAdPlatforms(dash.ad_platforms);
-          if (dash.strategies?.length) setStrategies(dash.strategies);
+          setAdPlatforms(dash.ad_platforms?.length ? dash.ad_platforms : ["meta"]);
+          setStrategies(dash.strategies?.length ? dash.strategies : ["Página de Vendas"]);
           setScriptsInstalled(Boolean(dash.scripts_installed));
           setUtmsConfirmed(Boolean(dash.utms_confirmed));
         }
 
         const firstSelected = (json.accounts ?? []).find((a) => a.selected);
-        if (firstSelected) setDiagAccountId(firstSelected.id);
+        setDiagAccountId(firstSelected ? firstSelected.id : "");
       }
     } finally {
       setLoading(false);
@@ -229,8 +233,11 @@ export function IntegrationsWizard() {
   }, [current?.id]);
 
   useEffect(() => {
+    if (!current?.id) return;
     let cancelled = false;
-    fetch("/api/integrations", { cache: "no-store" })
+    fetch(`/api/integrations?dashboardId=${encodeURIComponent(current.id)}`, {
+      cache: "no-store",
+    })
       .then((res) => res.json())
       .then(
         (json: {
@@ -247,18 +254,18 @@ export function IntegrationsWizard() {
             setPixels(json.pixels ?? []);
 
             const dash =
-              (json.dashboards ?? []).find((d) => d.id === current?.id) ??
+              (json.dashboards ?? []).find((d) => d.id === current.id) ??
               (json.dashboards ?? [])[0];
             if (dash) {
               setStep(dash.wizard_step || 1);
-              if (dash.ad_platforms?.length) setAdPlatforms(dash.ad_platforms);
-              if (dash.strategies?.length) setStrategies(dash.strategies);
+              setAdPlatforms(dash.ad_platforms?.length ? dash.ad_platforms : ["meta"]);
+              setStrategies(dash.strategies?.length ? dash.strategies : ["Página de Vendas"]);
               setScriptsInstalled(Boolean(dash.scripts_installed));
               setUtmsConfirmed(Boolean(dash.utms_confirmed));
             }
 
             const firstSelected = (json.accounts ?? []).find((a) => a.selected);
-            if (firstSelected) setDiagAccountId(firstSelected.id);
+            setDiagAccountId(firstSelected ? firstSelected.id : "");
           }
           setLoading(false);
         },
