@@ -24,7 +24,7 @@ type TrackingTest = {
   created_at: string;
 };
 
-export function TestsPanel() {
+export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
   const [trafficSource, setTrafficSource] = useState("meta");
   const [platform, setPlatform] = useState("hotmart");
   const [usesPixel, setUsesPixel] = useState(true);
@@ -40,7 +40,8 @@ export function TestsPanel() {
   async function fetchTests() {
     setLoadingTests(true);
     try {
-      const res = await fetch("/api/tests", { cache: "no-store" });
+      const qs = dashboardId ? `?dashboardId=${encodeURIComponent(dashboardId)}` : "";
+      const res = await fetch(`/api/tests${qs}`, { cache: "no-store" });
       const json = (await res.json()) as { ok?: boolean; tests?: TrackingTest[] };
       if (json.ok && json.tests) setTests(json.tests);
     } finally {
@@ -50,7 +51,8 @@ export function TestsPanel() {
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/tests", { cache: "no-store" })
+    const qs = dashboardId ? `?dashboardId=${encodeURIComponent(dashboardId)}` : "";
+    fetch(`/api/tests${qs}`, { cache: "no-store" })
       .then((r) => r.json())
       .then((json: { ok?: boolean; tests?: TrackingTest[] }) => {
         if (cancelled) return;
@@ -63,7 +65,7 @@ export function TestsPanel() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [dashboardId]);
 
   async function createTest(mode: "open" | "copy") {
     setError(null);
@@ -81,6 +83,7 @@ export function TestsPanel() {
           platform,
           link: link.trim(),
           uses_pixel: usesPixel,
+          dashboard_id: dashboardId,
         }),
       });
       const json = (await res.json()) as {

@@ -184,17 +184,19 @@ export function PixelPanel({
       <Card>
         <CardHeader
           title="Utilize Pixels para aumentar a inteligência das campanhas"
-          description="Adicione seu Pixel da Meta com Token CAPI e regras de InitiateCheckout / Purchase para gerar o código da página de vendas."
+          description="Cada dashboard possui um único script de Pixel próprio. Você pode visualizar o código ou excluir para gerar outro."
           action={
-            <Button
-              size="sm"
-              onClick={() => {
-                setError(null);
-                setDrawerOpen(true);
-              }}
-            >
-              <Plus /> Adicionar Pixel
-            </Button>
+            pixels.length === 0 ? (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setError(null);
+                  setDrawerOpen(true);
+                }}
+              >
+                <Plus /> Adicionar Pixel
+              </Button>
+            ) : null
           }
         />
         <div className="p-5">
@@ -202,10 +204,10 @@ export function PixelPanel({
             <div className="rounded-xl border border-dashed border-line bg-app/60 p-8 text-center">
               <Code2 className="mx-auto mb-2 size-7 text-primary" />
               <p className="text-sm font-medium text-fg">
-                Nenhum Pixel configurado ainda
+                Nenhum Pixel configurado ainda neste dashboard
               </p>
               <p className="mt-1 text-xs text-muted">
-                Clique em <strong>Adicionar Pixel</strong> para configurar seu Pixel Meta, regras de eventos e gerar o script para a página de vendas.
+                Clique em <strong>Adicionar Pixel</strong> para configurar seu Pixel Meta, regras de eventos e gerar o script exclusivo deste dashboard.
               </p>
             </div>
           ) : (
@@ -219,12 +221,12 @@ export function PixelPanel({
                     <div>
                       <p className="text-sm font-semibold text-fg">{p.name}</p>
                       <p className="metric text-xs text-muted">
-                        ID: {p.pixel_id} · Tipo: Meta · Produto:{" "}
+                        ID Meta: {p.pixel_id} · Tipo: Meta · Produto:{" "}
                         {p.product_name || "Qualquer"} · CAPI:{" "}
                         {p.has_access_token ? p.access_token_masked : "Não informado"}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Badge tone="positive">Status: Ativado</Badge>
                       <Button
                         variant="secondary"
@@ -233,14 +235,13 @@ export function PixelPanel({
                       >
                         <Code2 /> Ver código
                       </Button>
-                      <button
-                        type="button"
+                      <Button
+                        variant="danger"
+                        size="sm"
                         onClick={() => onDelete(p.id)}
-                        aria-label={`Remover ${p.name}`}
-                        className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
                       >
-                        <Trash2 className="size-4" />
-                      </button>
+                        <Trash2 /> Excluir
+                      </Button>
                     </div>
                   </div>
                 </div>

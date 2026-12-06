@@ -504,7 +504,7 @@ export function IntegrationsWizard() {
         />
       )}
 
-      {hubTab === "testes" && <TestsPanel />}
+      {hubTab === "testes" && <TestsPanel dashboardId={current?.id ?? null} />}
 
       {hubTab === "wizard" && (
       <>

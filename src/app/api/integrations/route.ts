@@ -324,8 +324,8 @@ export async function POST(request: Request) {
       .single();
 
     if (error) {
-      // Fallback if migration 004 columns are not applied yet
-      const baseRes = await supabase
+      // Fallback if migration 004 columns are not applied yet — keep dashboard_id!
+      const withDash = await supabase
         .from("pixels_config")
         .insert({
           user_id: user.id,
@@ -335,12 +335,34 @@ export async function POST(request: Request) {
           access_token: accessToken,
           product_name: productName,
           test_event_code: testEventCode,
+          dashboard_id: dashboardId,
           status: "active",
         })
         .select("id,name,pixel_id,platform,product_name,status")
         .single();
-      data = baseRes.data;
-      error = baseRes.error;
+
+      if (!withDash.error) {
+        data = withDash.data;
+        error = null;
+      } else {
+        // Last-resort fallback if migration 003 (dashboard_id) is also not applied yet
+        const baseRes = await supabase
+          .from("pixels_config")
+          .insert({
+            user_id: user.id,
+            platform: "meta",
+            name,
+            pixel_id: pixelId,
+            access_token: accessToken,
+            product_name: productName,
+            test_event_code: testEventCode,
+            status: "active",
+          })
+          .select("id,name,pixel_id,platform,product_name,status")
+          .single();
+        data = baseRes.data;
+        error = baseRes.error;
+      }
     }
 
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });

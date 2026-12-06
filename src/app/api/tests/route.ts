@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 
-export async function GET() {
+export async function GET(request: Request) {
   if (!isSupabaseConfigured) {
     return NextResponse.json({ ok: false, error: "Supabase não configurado." }, { status: 400 });
   }
@@ -12,17 +12,24 @@ export async function GET() {
   } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
 
+  const url = new URL(request.url);
+  const dashboardId = url.searchParams.get("dashboardId")?.trim() || null;
+
   const { data: tests, error } = await supabase
     .from("tracking_tests")
     .select("id,traffic_source,platform,test_url,status,details,created_at")
     .eq("user_id", user.id)
     .order("created_at", { ascending: false })
-    .limit(20);
+    .limit(40);
 
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
 
-  // Also check if any pending test already has a matching test order in sales_orders
-  const list = tests ?? [];
+  const list = (tests ?? []).filter((t) => {
+    if (!dashboardId) return true;
+    const det = (t.details ?? {}) as Record<string, unknown>;
+    return det.dashboard_id === dashboardId;
+  });
+
   const pendingIds = list.filter((t) => t.status === "pending").map((t) => t.id);
   if (pendingIds.length > 0) {
     const { data: testOrders } = await supabase
@@ -31,21 +38,22 @@ export async function GET() {
       .eq("user_id", user.id)
       .or("utm_campaign.ilike.CampanhaTesteUtms%,utm_term.ilike.rrbfy_test_%")
       .order("created_at", { ascending: false })
-      .limit(10);
+      .limit(20);
 
     if (testOrders && testOrders.length > 0) {
       for (const t of list) {
         if (t.status !== "pending") continue;
         const match = testOrders.find(
-          (o) =>
-            o.utm_term === `rrbfy_test_${t.id.slice(0, 8)}` ||
-            (o.platform === t.platform &&
-              new Date(o.created_at).getTime() >= new Date(t.created_at).getTime() - 60_000),
+          (o) => o.utm_term === `rrbfy_test_${t.id.slice(0, 8)}`,
         );
         if (match) {
+          const prevDetails = (t.details ?? {}) as Record<string, unknown>;
           await supabase
             .from("tracking_tests")
-            .update({ status: "passed", details: { order_id: match.id } })
+            .update({
+              status: "passed",
+              details: { ...prevDetails, order_id: match.id },
+            })
             .eq("id", t.id);
           t.status = "passed";
         }
@@ -53,7 +61,7 @@ export async function GET() {
     }
   }
 
-  return NextResponse.json({ ok: true, tests: list });
+  return NextResponse.json({ ok: true, tests: list.slice(0, 20) });
 }
 
 export async function POST(request: Request) {
@@ -71,6 +79,7 @@ export async function POST(request: Request) {
     platform?: string;
     link?: string;
     uses_pixel?: boolean;
+    dashboard_id?: string | null;
   };
 
   const rawLink = (body.link ?? "").trim();
@@ -106,7 +115,10 @@ export async function POST(request: Request) {
       platform,
       test_url: testUrl,
       status: "pending",
-      details: { uses_pixel: Boolean(body.uses_pixel) },
+      details: {
+        uses_pixel: Boolean(body.uses_pixel),
+        dashboard_id: body.dashboard_id || null,
+      },
     })
     .select("id,traffic_source,platform,test_url,status,details,created_at")
     .single();
