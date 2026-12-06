@@ -82,34 +82,58 @@ export async function GET(request: Request) {
     has_token: Boolean(a.access_token),
   }));
 
-  const webhooks = (webhooksRes.data ?? []).map((w) => ({
-    id: w.id,
-    platform: w.platform,
-    name: w.name,
-    secret_token: w.secret_token,
-    status: w.status,
-    created_at: w.created_at,
-    client_id: w.client_id,
+  let webhooksData: Record<string, unknown>[] = [];
+  if (webhooksRes.error) {
+    const fallbackWh = await supabase
+      .from("webhooks_config")
+      .select("id,platform,name,secret_token,status,created_at")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false });
+    webhooksData = (fallbackWh.data ?? []) as Record<string, unknown>[];
+  } else {
+    webhooksData = (webhooksRes.data ?? []) as Record<string, unknown>[];
+  }
+
+  const webhooks = webhooksData.map((w) => ({
+    id: String(w.id),
+    platform: String(w.platform),
+    name: String(w.name),
+    secret_token: String(w.secret_token),
+    status: String(w.status),
+    created_at: String(w.created_at),
+    client_id: (w.client_id as string | null) ?? null,
     has_client_secret: Boolean(w.client_secret),
-    client_secret_masked: maskSecret(w.client_secret),
+    client_secret_masked: maskSecret(w.client_secret as string | null | undefined),
     has_hottok: Boolean(w.hottok),
-    hottok_masked: maskSecret(w.hottok),
-    dashboard_id: w.dashboard_id,
+    hottok_masked: maskSecret(w.hottok as string | null | undefined),
+    dashboard_id: (w.dashboard_id as string | null) ?? null,
   }));
 
-  const pixels = (pixelsRes.data ?? []).map((p) => ({
-    id: p.id,
-    name: p.name,
-    pixel_id: p.pixel_id,
-    platform: p.platform,
-    product_name: p.product_name,
-    status: p.status,
+  let pixelsData: Record<string, unknown>[] = [];
+  if (pixelsRes.error) {
+    const fallbackPx = await supabase
+      .from("pixels_config")
+      .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false });
+    pixelsData = (fallbackPx.data ?? []) as Record<string, unknown>[];
+  } else {
+    pixelsData = (pixelsRes.data ?? []) as Record<string, unknown>[];
+  }
+
+  const pixels = pixelsData.map((p) => ({
+    id: String(p.id),
+    name: String(p.name),
+    pixel_id: String(p.pixel_id),
+    platform: String(p.platform),
+    product_name: (p.product_name as string | null) ?? null,
+    status: String(p.status),
     has_access_token: Boolean(p.access_token),
-    access_token_masked: maskSecret(p.access_token),
-    test_event_code: p.test_event_code,
-    delivery_method: p.delivery_method ?? "both",
+    access_token_masked: maskSecret(p.access_token as string | null | undefined),
+    test_event_code: (p.test_event_code as string | null) ?? null,
+    delivery_method: (p.delivery_method as string | undefined) ?? "both",
     domain_verified: Boolean(p.domain_verified),
-    dashboard_id: p.dashboard_id,
+    dashboard_id: (p.dashboard_id as string | null) ?? null,
   }));
 
   return NextResponse.json({

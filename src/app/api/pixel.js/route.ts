@@ -55,13 +55,16 @@ export async function GET(request: Request) {
     .map((s: string) => s.trim())
     .filter(Boolean);
   const icEnabled = Boolean(px.ic_enabled ?? true);
-  const icText = String(px.ic_button_text ?? "QUERO APROVEITAR").toLowerCase();
+  const icTexts = String(px.ic_button_text ?? "QUERO APROVEITAR")
+    .split(/[|\n]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
 
   const js = `(function(){
   try{
     var PIDS=${JSON.stringify(pixelIds)};
     var IC_ENABLED=${JSON.stringify(icEnabled)};
-    var IC_TEXT=${JSON.stringify(icText)};
+    var IC_TEXTS=${JSON.stringify(icTexts)};
     if(!window.fbq){
       !function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
       n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;
@@ -72,14 +75,15 @@ export async function GET(request: Request) {
     PIDS.forEach(function(id){ window.fbq('init', id); });
     window.fbq('track', 'PageView');
 
-    if(IC_ENABLED && IC_TEXT){
+    if(IC_ENABLED && IC_TEXTS.length){
       var icFired=false;
       document.addEventListener('click', function(ev){
         if(icFired)return;
         var el=ev.target && ev.target.closest ? ev.target.closest('a,button,[role="button"],input[type="submit"]') : null;
         if(!el)return;
         var txt=(el.innerText||el.value||el.textContent||'').toLowerCase();
-        if(txt.indexOf(IC_TEXT)!==-1){
+        var matched=IC_TEXTS.some(function(t){ return txt.indexOf(t)!==-1; });
+        if(matched){
           icFired=true;
           window.fbq('track', 'InitiateCheckout');
         }

@@ -66,7 +66,8 @@ export function PixelPanel({
   const [atcEnabled, setAtcEnabled] = useState(false);
   const [icEnabled, setIcEnabled] = useState(true);
   const [icRuleType, setIcRuleType] = useState("contains_text");
-  const [icButtonText, setIcButtonText] = useState("QUERO APROVEITAR");
+  const [icButtonTexts, setIcButtonTexts] = useState<string[]>(["QUERO APROVEITAR"]);
+  const [icButtonDraft, setIcButtonDraft] = useState("");
   const [purchaseSendMode, setPurchaseSendMode] = useState("approved_only");
   const [purchaseValueMode, setPurchaseValueMode] = useState("sale_value");
   const [productName, setProductName] = useState("");
@@ -93,6 +94,15 @@ export function PixelPanel({
     setNicknameInput("");
   }
 
+  function addButtonTextChip() {
+    const val = icButtonDraft.trim();
+    if (!val) return;
+    if (!icButtonTexts.some((t) => t.toLowerCase() === val.toLowerCase())) {
+      setIcButtonTexts((prev) => [...prev, val]);
+    }
+    setIcButtonDraft("");
+  }
+
   async function onSavePixel() {
     setError(null);
     const list =
@@ -111,6 +121,10 @@ export function PixelPanel({
       return;
     }
 
+    const finalButtonTexts = icButtonDraft.trim()
+      ? Array.from(new Set([...icButtonTexts, icButtonDraft.trim()]))
+      : icButtonTexts;
+
     setSaving(true);
     const res = await fetch("/api/integrations", {
       method: "POST",
@@ -128,7 +142,10 @@ export function PixelPanel({
         atc_enabled: atcEnabled,
         ic_enabled: icEnabled,
         ic_rule_type: icRuleType,
-        ic_button_text: icButtonText.trim() || "QUERO APROVEITAR",
+        ic_button_text:
+          finalButtonTexts.length > 0
+            ? finalButtonTexts.join(" | ")
+            : "QUERO APROVEITAR",
         purchase_send_mode: purchaseSendMode,
         purchase_value_mode: purchaseValueMode,
       }),
@@ -398,12 +415,53 @@ export function PixelPanel({
                     </div>
                     <div>
                       <label className="label">Marcar se o botão de compra contém</label>
-                      <input
-                        className="input"
-                        value={icButtonText}
-                        onChange={(e) => setIcButtonText(e.target.value)}
-                        placeholder="QUERO APROVEITAR"
-                      />
+                      {icButtonTexts.length > 0 && (
+                        <div className="mb-2 flex flex-wrap gap-1.5">
+                          {icButtonTexts.map((txt) => (
+                            <span
+                              key={txt}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-primary/30 bg-primary/15 px-2.5 py-1 text-xs font-medium text-fg"
+                            >
+                              {txt}
+                              <button
+                                type="button"
+                                aria-label={`Remover ${txt}`}
+                                onClick={() =>
+                                  setIcButtonTexts((prev) =>
+                                    prev.filter((t) => t !== txt),
+                                  )
+                                }
+                                className="text-muted hover:text-negative"
+                              >
+                                <X className="size-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex gap-2">
+                        <input
+                          className="input"
+                          value={icButtonDraft}
+                          onChange={(e) => setIcButtonDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addButtonTextChip();
+                            }
+                          }}
+                          placeholder="Ex.: COMPRAR AGORA (Enter para adicionar)"
+                        />
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={addButtonTextChip}
+                          disabled={!icButtonDraft.trim()}
+                        >
+                          <Plus /> Adicionar
+                        </Button>
+                      </div>
                     </div>
                   </>
                 )}
