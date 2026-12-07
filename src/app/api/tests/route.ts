@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import { extractTestShortId } from "@/lib/tracking/sck";
 
 export async function GET(request: Request) {
   if (!isSupabaseConfigured) {
@@ -27,24 +28,28 @@ export async function GET(request: Request) {
   const list = (tests ?? []).filter((t) => {
     if (!dashboardId) return true;
     const det = (t.details ?? {}) as Record<string, unknown>;
-    return det.dashboard_id === dashboardId;
+    return !det.dashboard_id || det.dashboard_id === dashboardId;
   });
 
   const pendingIds = list.filter((t) => t.status === "pending").map((t) => t.id);
   if (pendingIds.length > 0) {
     const { data: testOrders } = await supabase
       .from("sales_orders")
-      .select("id,utm_term,utm_campaign,platform,created_at")
+      .select("id,utm_term,utm_campaign,sck,xcod,platform,created_at")
       .eq("user_id", user.id)
-      .or("utm_campaign.ilike.CampanhaTesteUtms%,utm_term.ilike.rrbfy_test_%")
+      .or(
+        "utm_campaign.ilike.CampanhaTesteUtms%,utm_term.ilike.rrbfy_test_%,sck.ilike.%rrbfy_test_%,xcod.ilike.%rrbfy_test_%",
+      )
       .order("created_at", { ascending: false })
-      .limit(20);
+      .limit(40);
 
     if (testOrders && testOrders.length > 0) {
       for (const t of list) {
         if (t.status !== "pending") continue;
+        const testShortId = t.id.slice(0, 8).toLowerCase();
+        // Hotmart only returns sck/xcod, so look for the test id in all fields.
         const match = testOrders.find(
-          (o) => o.utm_term === `rrbfy_test_${t.id.slice(0, 8)}`,
+          (o) => extractTestShortId(o.utm_term, o.sck, o.xcod) === testShortId,
         );
         if (match) {
           const prevDetails = (t.details ?? {}) as Record<string, unknown>;

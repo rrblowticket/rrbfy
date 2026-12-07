@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
+import { extractTestShortId, parseTrackingString } from "@/lib/tracking/sck";
 
 type OrderStatus = "approved" | "pending" | "refunded" | "chargeback" | "refused";
 type PaymentMethod = "pix" | "credit_card" | "debit_card" | "boleto" | "other";
@@ -121,12 +122,8 @@ function normalizePayload(
     const net = num(comm?.value, gross);
     const xcod = str(origin.xcod);
     const sck = str(origin.sck);
-    const utms = splitPipeFallback(sck ?? xcod, {
-      utmSource: str(origin.src),
-      utmCampaign: null,
-      utmMedium: null,
-      utmContent: null,
-    });
+    // Hotmart 2.0.0 does not return utm_* fields: rebuild them from sck/xcod.
+    const parsed = parseTrackingString(sck ?? xcod);
 
     return {
       eventType: String(body.event ?? "hotmart_event"),
@@ -136,8 +133,11 @@ function normalizePayload(
       paymentMethod: mapPayment(payment.type),
       grossAmount: gross,
       netAmount: net,
-      ...utms,
-      utmTerm: null,
+      utmSource: str(origin.src) ?? parsed.utmSource,
+      utmCampaign: parsed.utmCampaign,
+      utmMedium: parsed.utmMedium,
+      utmContent: parsed.utmContent,
+      utmTerm: parsed.utmTerm,
       xcod,
       sck,
       customerEmail: str(buyer.email),
@@ -389,14 +389,23 @@ export async function POST(
     );
   }
 
-  // If Hotmart also sent x-hotmart-hottok header and user saved hottok, verify match
+  // The secret URL token (wh_...) already authenticates the request. A Hottok
+  // mismatch (commonly the Hotmart "Basic" credential pasted in the Hottok
+  // field) used to reject every event with 401 and nothing reached the
+  // platform. Only reject when the request was NOT authenticated by the URL
+  // token; otherwise keep processing and log a warning in webhook_events.
   const sentHottok = request.headers.get("x-hotmart-hottok");
-  if (platform === "hotmart" && config.hottok && sentHottok && sentHottok !== config.hottok) {
+  const hottokMismatch =
+    platform === "hotmart" && Boolean(config.hottok) && Boolean(sentHottok) && sentHottok !== config.hottok;
+  if (hottokMismatch && !queryToken) {
     return NextResponse.json(
       { ok: false, error: "Hottok inválido." },
       { status: 401 },
     );
   }
+  const hottokWarning = hottokMismatch
+    ? "Aviso: o Hottok enviado pela Hotmart é diferente do cadastrado no webhook. Evento aceito pelo token da URL."
+    : null;
 
   let body: Record<string, unknown> = {};
   try {
@@ -444,9 +453,14 @@ export async function POST(
     platform,
     event_type: normalized.eventType,
     status: upsertErr ? "failed" : "processed",
-    error_message: upsertErr?.message ?? null,
+    error_message: upsertErr?.message ?? hottokWarning,
     payload: body,
   });
+
+  // If this order came from a funnel tracking test, mark the test as passed.
+  // Runs before the upsert error check: the event reaching us is what the
+  // test validates.
+  await markTrackingTest(admin, config.user_id, normalized);
 
   if (upsertErr) {
     return NextResponse.json(
@@ -459,41 +473,48 @@ export async function POST(
     await dispatchMetaCapi(admin, config.user_id, normalized);
   }
 
-  // If this order came from a funnel tracking test, mark the test as passed
-  const isTestOrder =
-    (normalized.utmCampaign ?? "").startsWith("CampanhaTesteUtms") ||
-    (normalized.utmTerm ?? "").startsWith("rrbfy_test_") ||
-    (normalized.sck ?? "").includes("CampanhaTesteUtms");
-
-  if (isTestOrder) {
-    const shortId = (normalized.utmTerm ?? "").replace("rrbfy_test_", "");
-    const { data: pendingTests } = await admin
-      .from("tracking_tests")
-      .select("id")
-      .eq("user_id", config.user_id)
-      .eq("status", "pending")
-      .order("created_at", { ascending: false })
-      .limit(5);
-
-    const target =
-      (pendingTests ?? []).find((t) => shortId && t.id.startsWith(shortId)) ??
-      (pendingTests ?? [])[0];
-
-    if (target) {
-      await admin
-        .from("tracking_tests")
-        .update({
-          status: "passed",
-          details: {
-            order_id: normalized.externalOrderId,
-            event_type: normalized.eventType,
-            order_status: normalized.status,
-            amount: normalized.netAmount,
-          },
-        })
-        .eq("id", target.id);
-    }
-  }
-
   return NextResponse.json({ ok: true, orderId: normalized.externalOrderId });
+}
+
+async function markTrackingTest(
+  admin: ReturnType<typeof createAdminClient>,
+  userId: string,
+  order: NormalizedOrder,
+) {
+  const shortId = extractTestShortId(order.utmTerm, order.sck, order.xcod);
+  const isTestOrder =
+    Boolean(shortId) ||
+    (order.utmCampaign ?? "").startsWith("CampanhaTesteUtms") ||
+    (order.sck ?? "").includes("CampanhaTesteUtms") ||
+    (order.xcod ?? "").includes("CampanhaTesteUtms");
+  if (!isTestOrder) return;
+
+  const { data: pendingTests } = await admin
+    .from("tracking_tests")
+    .select("id,details")
+    .eq("user_id", userId)
+    .eq("status", "pending")
+    .order("created_at", { ascending: false })
+    .limit(20);
+
+  const list = pendingTests ?? [];
+  const target = shortId
+    ? list.find((t) => String(t.id).toLowerCase().startsWith(shortId))
+    : list[0];
+  if (!target) return;
+
+  const prevDetails = (target.details ?? {}) as Record<string, unknown>;
+  await admin
+    .from("tracking_tests")
+    .update({
+      status: "passed",
+      details: {
+        ...prevDetails,
+        order_id: order.externalOrderId,
+        event_type: order.eventType,
+        order_status: order.status,
+        amount: order.netAmount,
+      },
+    })
+    .eq("id", target.id);
 }
