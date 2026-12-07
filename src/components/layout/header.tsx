@@ -3,7 +3,9 @@
 import type { ReactNode } from "react";
 import { Clock, Languages, Menu, RefreshCw, Trophy } from "lucide-react";
 import { useDashboards, useNow } from "@/components/providers/dashboard-provider";
+import { useUiPreferences } from "@/lib/ui-preferences";
 import { DashboardSwitcher } from "./dashboard-switcher";
+import { HeaderControls } from "./header-controls";
 import { ExportImportMenu } from "./export-import-menu";
 import { Button } from "@/components/ui/button";
 import { cn, formatCompactCurrency, formatCurrency } from "@/lib/utils";
@@ -21,7 +23,7 @@ function relativeTime(from: number | null, now: number | null) {
   return `Atualizado há ${hours} ${hours === 1 ? "hora" : "horas"}`;
 }
 
-function PrizeProgress({ value }: { value: number }) {
+function PrizeProgress({ value, valuesHidden }: { value: number; valuesHidden: boolean }) {
   const pct = Math.min(100, (value / PRIZE_GOAL) * 100);
   return (
     <div
@@ -33,7 +35,10 @@ function PrizeProgress({ value }: { value: number }) {
         <span className="font-medium text-fg">Prêmios</span>
         <span className="text-line">|</span>
         <span className="metric text-muted">
-          <span className="text-fg">{formatCurrency(value)}</span> / {formatCompactCurrency(PRIZE_GOAL)}
+          <span className="text-fg">
+            {valuesHidden ? "R$ ••••" : formatCurrency(value)}
+          </span>{" "}
+          / {formatCompactCurrency(PRIZE_GOAL)}
         </span>
       </div>
       <div
@@ -61,6 +66,7 @@ export function Header({
   userSlot: ReactNode;
 }) {
   const { lastUpdated, refresh, refreshing } = useDashboards();
+  const { valuesHidden } = useUiPreferences();
   const now = useNow();
   // Etapa 2: replace with the dashboard's accumulated approved revenue.
   const prizeValue = 0;
@@ -79,7 +85,10 @@ export function Header({
           <Menu className="size-5" />
         </button>
 
-        <DashboardSwitcher />
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+          <DashboardSwitcher />
+          <HeaderControls />
+        </div>
 
         <div className="ml-auto flex items-center gap-2 sm:gap-3">
           <span
@@ -90,7 +99,7 @@ export function Header({
             PT-BR
           </span>
 
-          <PrizeProgress value={prizeValue} />
+          <PrizeProgress value={prizeValue} valuesHidden={valuesHidden} />
 
           <div className="hidden h-8 w-px bg-line xl:block" />
 

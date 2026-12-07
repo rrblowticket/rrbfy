@@ -55,6 +55,56 @@
   color-scheme: dark;
 }
 
+html[data-theme="navy"] {
+  --color-app: #0f172a;
+  --color-surface: #1e293b;
+  --color-elevated: #273449;
+  --color-line: #334155;
+  --color-fg: #f8fafc;
+  --color-muted: #94a3b8;
+  color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  --color-app: #f1f5f9;
+  --color-surface: #ffffff;
+  --color-elevated: #f8fafc;
+  --color-line: #cbd5e1;
+  --color-fg: #0f172a;
+  --color-muted: #64748b;
+  color-scheme: light;
+}
+
+html[data-accent="blue"] {
+  --color-primary: #2563eb;
+  --color-primary-hover: #1d4ed8;
+}
+
+html[data-accent="emerald"] {
+  --color-primary: #10b981;
+  --color-primary-hover: #059669;
+}
+
+html[data-accent="violet"] {
+  --color-primary: #7c3aed;
+  --color-primary-hover: #6d28d9;
+}
+
+html[data-accent="amber"] {
+  --color-primary: #f59e0b;
+  --color-primary-hover: #d97706;
+}
+
+html[data-accent="rose"] {
+  --color-primary: #e11d48;
+  --color-primary-hover: #be123c;
+}
+
+html[data-accent="cyan"] {
+  --color-primary: #06b6d4;
+  --color-primary-hover: #0891b2;
+}
+
 html,
 body {
   background-color: var(--color-app);
@@ -91,6 +141,13 @@ body {
       0 8px 24px -12px rgb(0 0 0 / 0.6);
   }
 
+  html[data-theme="light"] .card {
+    background-image: none;
+    box-shadow:
+      0 1px 3px 0 rgb(15 23 42 / 0.06),
+      0 1px 2px -1px rgb(15 23 42 / 0.04);
+  }
+
   .input {
     @apply h-10 w-full rounded-lg border border-line bg-elevated px-3 text-sm text-fg placeholder:text-muted/70 transition-colors outline-none focus:border-primary focus:ring-2 focus:ring-primary/30 disabled:cursor-not-allowed disabled:opacity-60;
   }
@@ -104,4 +161,11 @@ body {
     font-variant-numeric: tabular-nums;
     font-feature-settings: "tnum" 1;
   }
+}
+
+/* Mask sensitive financial metrics in tables & widgets when Eye toggle is active */
+html[data-values-hidden="true"] td.metric,
+html[data-values-hidden="true"] .sensitive-blur {
+  filter: blur(7px);
+  user-select: none;
 }

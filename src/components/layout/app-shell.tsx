@@ -1,7 +1,8 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { DashboardProvider } from "@/components/providers/dashboard-provider";
+import { useUiPreferences } from "@/lib/ui-preferences";
 import { Sidebar } from "./sidebar";
 import { Header } from "./header";
 
@@ -13,6 +14,14 @@ export function AppShell({
   children: ReactNode;
 }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const { theme, accent, valuesHidden } = useUiPreferences();
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.dataset.accent = accent;
+    root.dataset.valuesHidden = String(valuesHidden);
+  }, [theme, accent, valuesHidden]);
 
   return (
     <DashboardProvider>

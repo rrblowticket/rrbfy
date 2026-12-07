@@ -1,5 +1,6 @@
 "use client";
 
+import { Info } from "lucide-react";
 import {
   Area,
   AreaChart,
@@ -19,14 +20,15 @@ import {
 import type { ResumoData } from "@/lib/data/resumo";
 import { Card, CardHeader } from "@/components/ui/card";
 import {
+  cn,
   formatCompactCurrency,
   formatCurrency,
   formatInteger,
   formatPercent,
 } from "@/lib/utils";
 
-const AXIS_STYLE = { fill: "#9CA3AF", fontSize: 11 };
-const GRID_STROKE = "#2A3441";
+const AXIS_STYLE = { fill: "var(--color-muted)", fontSize: 11 };
+const GRID_STROKE = "var(--color-line)";
 
 function ChartTooltip({
   active,
@@ -49,7 +51,7 @@ function ChartTooltip({
             <span className="flex items-center gap-1.5 text-muted">
               <span
                 className="size-2 rounded-full"
-                style={{ backgroundColor: entry.color ?? "#2563EB" }}
+                style={{ backgroundColor: entry.color ?? "var(--color-primary)" }}
               />
               {entry.name}
             </span>
@@ -65,64 +67,156 @@ function ChartTooltip({
   );
 }
 
-/** 1. Funil de Conversão (Meta Ads) */
-function ConversionFunnelCard({ funnel }: { funnel: ResumoData["funnel"] }) {
+/** 1. Funil de Conversão (Meta Ads) — estilo onda Bézier horizontal da Utmify */
+export function ConversionFunnelCard({
+  funnel,
+  valuesHidden = false,
+}: {
+  funnel: ResumoData["funnel"];
+  valuesHidden?: boolean;
+}) {
   const stages = [
-    { label: "Cliques", value: funnel.clicks, color: "#9896DC" },
-    { label: "Vis. Página", value: funnel.pageViews, color: "#2563EB" },
-    { label: "ICs", value: funnel.ics, color: "#F59E0B" },
-    { label: "Vendas Inic.", value: funnel.initiatedSales, color: "#10B981" },
-    { label: "Vendas Apr.", value: funnel.approvedSales, color: "#21FFA2" },
+    { label: "Cliques", value: funnel.clicks },
+    { label: "Vis. Página", value: funnel.pageViews },
+    { label: "ICs", value: funnel.ics },
+    { label: "Vendas Inic.", value: funnel.initiatedSales },
+    { label: "Vendas Apr.", value: funnel.approvedSales },
   ];
 
-  const maxVal = Math.max(1, ...stages.map((s) => s.value));
   const hasValues = stages.some((s) => s.value > 0);
+  const base =
+    funnel.clicks > 0
+      ? funnel.clicks
+      : hasValues
+        ? Math.max(1, ...stages.map((s) => s.value))
+        : 0;
+
+  const SVG_W = 1000;
+  const SVG_H = 220;
+  const CY = SVG_H / 2;
+  const MAX_HALF = 104;
+  const MIN_HALF = 7;
+
+  const halfHeights = stages.map((s) => {
+    if (!hasValues || base <= 0) return MIN_HALF;
+    const ratio = Math.min(1, Math.max(0, s.value / base));
+    return Math.max(MIN_HALF, ratio * MAX_HALF);
+  });
+
+  // Boundary heights at x = 0, 200, 400, 600, 800, 1000
+  const H = [
+    halfHeights[0],
+    halfHeights[1],
+    halfHeights[2],
+    halfHeights[3],
+    halfHeights[4],
+    halfHeights[4],
+  ];
+  const X = [0, 200, 400, 600, 800, 1000];
+  const CTRL = 95;
+
+  const topSegments: string[] = [];
+  for (let i = 0; i < 5; i += 1) {
+    topSegments.push(
+      `C ${X[i] + CTRL} ${(CY - H[i]).toFixed(2)}, ${X[i + 1] - CTRL} ${(CY - H[i + 1]).toFixed(2)}, ${X[i + 1]} ${(CY - H[i + 1]).toFixed(2)}`,
+    );
+  }
+
+  const bottomSegments: string[] = [];
+  for (let i = 4; i >= 0; i -= 1) {
+    bottomSegments.push(
+      `C ${X[i + 1] - CTRL} ${(CY + H[i + 1]).toFixed(2)}, ${X[i] + CTRL} ${(CY + H[i]).toFixed(2)}, ${X[i]} ${(CY + H[i]).toFixed(2)}`,
+    );
+  }
+
+  const wavePath = `M 0 ${(CY - H[0]).toFixed(2)} ${topSegments.join(" ")} L ${SVG_W} ${(CY + H[5]).toFixed(2)} ${bottomSegments.join(" ")} Z`;
 
   return (
-    <Card>
-      <CardHeader
-        title="Funil de Conversão (Meta Ads)"
-        description="Taxas de passagem entre etapas e valores absolutos"
-      />
-      <div className="p-4 sm:p-5">
-        <div className="grid grid-cols-5 items-end gap-2 sm:gap-4" style={{ minHeight: 220 }}>
+    <Card className="flex h-full flex-col p-4 sm:p-5">
+      <div className="flex items-start justify-between gap-2">
+        <h2 className="text-sm font-semibold text-fg">
+          Funil de Conversão (Meta Ads)
+        </h2>
+        <span className="group/tip relative inline-flex shrink-0">
+          <button
+            type="button"
+            data-no-drag
+            aria-label="Explicação: Funil de Conversão (Meta Ads)"
+            className="grid size-4 place-items-center rounded-full text-muted/80 transition-colors hover:text-fg focus:outline-none"
+          >
+            <Info className="size-3.5" />
+          </button>
+          <span
+            role="tooltip"
+            className="pointer-events-none invisible absolute top-full right-0 z-50 mt-2 w-64 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed font-normal text-fg opacity-0 shadow-xl transition-opacity group-hover/tip:visible group-hover/tip:opacity-100"
+          >
+            Taxa de passagem desde Cliques no anúncio até Vendas Aprovadas no checkout.
+          </span>
+        </span>
+      </div>
+
+      <div className="relative mt-4 flex min-h-[210px] flex-1 flex-col">
+        {/* Onda Bézier horizontal atrás das porcentagens e divisores */}
+        <div
+          aria-hidden
+          className={cn(
+            "pointer-events-none absolute inset-x-0 top-7 bottom-7",
+            valuesHidden && "opacity-60 blur-[2px]",
+          )}
+        >
+          <svg
+            viewBox={`0 0 ${SVG_W} ${SVG_H}`}
+            preserveAspectRatio="none"
+            className="h-full w-full overflow-visible"
+          >
+            <defs>
+              <linearGradient
+                id="utmifyFunnelGrad"
+                x1="0%"
+                y1="0%"
+                x2="100%"
+                y2="0%"
+              >
+                <stop offset="0%" stopColor="#0B6DFF" />
+                <stop offset="24%" stopColor="#2B5CE6" />
+                <stop offset="48%" stopColor="#5A4AD1" />
+                <stop offset="74%" stopColor="#8C3B9E" />
+                <stop offset="100%" stopColor="#C82B77" />
+              </linearGradient>
+            </defs>
+            <path d={wavePath} fill="url(#utmifyFunnelGrad)" />
+          </svg>
+        </div>
+
+        {/* 5 colunas com divisórias verticais atravessando todo o funil */}
+        <div className="relative z-10 grid flex-1 grid-cols-5">
           {stages.map((stage, idx) => {
-            const prev = idx > 0 ? stages[idx - 1].value : null;
-            const passRate = prev && prev > 0 ? (stage.value / prev) * 100 : 0;
-            const heightPct = hasValues
-              ? Math.max(12, Math.round((stage.value / maxVal) * 100))
-              : 100 - idx * 14;
+            const rawPct = base > 0 ? (stage.value / base) * 100 : 0;
+            const pctLabel = !hasValues
+              ? "0%"
+              : Math.abs(rawPct - Math.round(rawPct)) < 0.05
+                ? `${Math.round(rawPct)}%`
+                : `${rawPct.toFixed(1)}%`;
 
             return (
-              <div key={stage.label} className="flex h-full flex-col items-center justify-end">
-                {/* Step conversion rate */}
-                <span className="metric mb-2 text-[11px] font-medium text-muted">
-                  {idx === 0 ? "100%" : formatPercent(passRate)}
+              <div
+                key={stage.label}
+                className={cn(
+                  "flex flex-col items-center justify-between px-1 py-0.5 text-center",
+                  idx > 0 && "border-l border-indigo-400/20",
+                )}
+              >
+                <span className="truncate text-[11px] font-semibold text-fg/90 sm:text-xs">
+                  {stage.label}
                 </span>
 
-                {/* Funnel column */}
-                <div className="flex h-36 w-full items-end">
-                  <div
-                    className="w-full rounded-t-lg border border-b-0 transition-all duration-500"
-                    style={{
-                      height: `${heightPct}%`,
-                      borderColor: `${stage.color}55`,
-                      background: hasValues
-                        ? `linear-gradient(180deg, ${stage.color}44 0%, ${stage.color}14 100%)`
-                        : `linear-gradient(180deg, ${stage.color}18 0%, ${stage.color}08 100%)`,
-                    }}
-                  />
-                </div>
+                <span className="metric text-xs font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.8)] sm:text-sm">
+                  {valuesHidden ? "••%" : pctLabel}
+                </span>
 
-                {/* Label + absolute value at base */}
-                <div className="mt-2.5 w-full border-t border-line pt-2 text-center">
-                  <p className="truncate text-[11px] font-medium text-muted">
-                    {stage.label}
-                  </p>
-                  <p className="metric mt-0.5 text-sm font-semibold text-fg">
-                    {formatInteger(stage.value)}
-                  </p>
-                </div>
+                <span className="metric text-xs font-semibold text-fg/90 sm:text-sm">
+                  {valuesHidden ? "••" : formatInteger(stage.value)}
+                </span>
               </div>
             );
           })}
@@ -133,14 +227,25 @@ function ConversionFunnelCard({ funnel }: { funnel: ResumoData["funnel"] }) {
 }
 
 /** 2. Faturamento x Investimento x Lucro por Hora (acumulado 00:00 às 23:00) */
-function CumulativeHourlyCard({ data }: { data: ResumoData["hourlyCumulative"] }) {
+export function CumulativeHourlyCard({
+  data,
+  valuesHidden = false,
+}: {
+  data: ResumoData["hourlyCumulative"];
+  valuesHidden?: boolean;
+}) {
   return (
-    <Card>
+    <Card className="flex h-full flex-col">
       <CardHeader
         title="Faturamento x Investimento x Lucro por Hora"
         description="Acumulado de 00:00 às 23:00"
       />
-      <div className="h-[270px] w-full p-4">
+      <div
+        className={cn(
+          "min-h-[210px] w-full flex-1 p-4",
+          valuesHidden && "sensitive-blur",
+        )}
+      >
         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
           <AreaChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
             <defs>
@@ -167,7 +272,7 @@ function CumulativeHourlyCard({ data }: { data: ResumoData["hourlyCumulative"] }
               tickFormatter={(v) => formatCompactCurrency(Number(v))}
             />
             <Tooltip content={<ChartTooltip />} />
-            <Legend wrapperStyle={{ fontSize: 12, color: "#9CA3AF" }} />
+            <Legend wrapperStyle={{ fontSize: 12, color: "var(--color-muted)" }} />
             <Area
               type="monotone"
               dataKey="revenue"
@@ -200,14 +305,25 @@ function CumulativeHourlyCard({ data }: { data: ResumoData["hourlyCumulative"] }
 }
 
 /** 3. Lucro por Horário (barras azuis/verdes para lucro e vermelhas para prejuízo) */
-function HourlyProfitCard({ data }: { data: ResumoData["hourlyBar"] }) {
+export function HourlyProfitCard({
+  data,
+  valuesHidden = false,
+}: {
+  data: ResumoData["hourlyBar"];
+  valuesHidden?: boolean;
+}) {
   return (
-    <Card>
+    <Card className="flex h-full flex-col">
       <CardHeader
         title="Lucro por Horário"
         description="Resultado líquido hora a hora (00:00 às 23:00)"
       />
-      <div className="h-[260px] w-full p-4">
+      <div
+        className={cn(
+          "min-h-[210px] w-full flex-1 p-4",
+          valuesHidden && "sensitive-blur",
+        )}
+      >
         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
           <BarChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
             <CartesianGrid stroke={GRID_STROKE} strokeDasharray="3 3" vertical={false} />
@@ -219,7 +335,7 @@ function HourlyProfitCard({ data }: { data: ResumoData["hourlyBar"] }) {
               width={64}
               tickFormatter={(v) => formatCompactCurrency(Number(v))}
             />
-            <ReferenceLine y={0} stroke="#374151" />
+            <ReferenceLine y={0} stroke="var(--color-line)" />
             <Tooltip content={<ChartTooltip />} />
             <Bar dataKey="profit" name="Lucro" radius={[4, 4, 0, 0]}>
               {data.map((entry) => (
@@ -237,14 +353,25 @@ function HourlyProfitCard({ data }: { data: ResumoData["hourlyBar"] }) {
 }
 
 /** 4. Vendas por Horário (00:00 às 23:00) */
-function HourlySalesCard({ data }: { data: ResumoData["hourlyBar"] }) {
+export function HourlySalesCard({
+  data,
+  valuesHidden = false,
+}: {
+  data: ResumoData["hourlyBar"];
+  valuesHidden?: boolean;
+}) {
   return (
-    <Card>
+    <Card className="flex h-full flex-col">
       <CardHeader
         title="Vendas por Horário"
         description="Quantidade de vendas aprovadas de 00:00 às 23:00"
       />
-      <div className="h-[260px] w-full p-4">
+      <div
+        className={cn(
+          "min-h-[210px] w-full flex-1 p-4",
+          valuesHidden && "sensitive-blur",
+        )}
+      >
         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
           <BarChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
             <CartesianGrid stroke={GRID_STROKE} strokeDasharray="3 3" vertical={false} />
@@ -259,150 +386,190 @@ function HourlySalesCard({ data }: { data: ResumoData["hourlyBar"] }) {
   );
 }
 
-/** 5. Vendas por Pagamento (rosca), Vendas por Fonte e Taxa de Aprovação */
-function PaymentSourceApprovalRow({ data }: { data: ResumoData }) {
-  const totalPayment = data.paymentDonut.reduce((acc, d) => acc + d.value, 0);
+/** 5A. Vendas por Pagamento (rosca) */
+export function PaymentDonutCard({
+  paymentDonut,
+  valuesHidden = false,
+}: {
+  paymentDonut: ResumoData["paymentDonut"];
+  valuesHidden?: boolean;
+}) {
+  const totalPayment = paymentDonut.reduce((acc, d) => acc + d.value, 0);
   const donutData =
     totalPayment > 0
-      ? data.paymentDonut
-      : [{ name: "Sem vendas", value: 1, amount: 0, color: "#1F2937" }];
+      ? paymentDonut
+      : [{ name: "Sem vendas", value: 1, amount: 0, color: "#334155" }];
 
   return (
-    <div className="grid gap-4 lg:grid-cols-3">
-      {/* Vendas por Pagamento */}
-      <Card>
-        <CardHeader title="Vendas por Pagamento" description="Pix, Cartão, Débito e Boleto" />
-        <div className="flex flex-col items-center gap-4 p-5 sm:flex-row">
-          <div className="relative h-40 w-40 shrink-0">
-            <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-              <PieChart>
-                <Pie
-                  data={donutData}
-                  dataKey="value"
-                  nameKey="name"
-                  innerRadius={48}
-                  outerRadius={68}
-                  stroke="#111827"
-                  strokeWidth={2}
-                >
-                  {donutData.map((entry) => (
-                    <Cell key={entry.name} fill={entry.color} />
-                  ))}
-                </Pie>
-                {totalPayment > 0 && <Tooltip content={<ChartTooltip currency={false} />} />}
-              </PieChart>
-            </ResponsiveContainer>
-            <div className="pointer-events-none absolute inset-0 grid place-items-center text-center">
-              <div>
-                <p className="metric text-lg font-semibold text-fg">
-                  {formatInteger(totalPayment)}
-                </p>
-                <p className="text-[11px] text-muted">vendas</p>
-              </div>
+    <Card className="flex h-full flex-col">
+      <CardHeader title="Vendas por Pagamento" description="Pix, Cartão, Débito e Boleto" />
+      <div className="flex flex-1 flex-col items-center justify-center gap-4 p-5 sm:flex-row">
+        <div className="relative h-40 w-40 shrink-0">
+          <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+            <PieChart>
+              <Pie
+                data={donutData}
+                dataKey="value"
+                nameKey="name"
+                innerRadius={48}
+                outerRadius={68}
+                stroke="var(--color-surface)"
+                strokeWidth={2}
+              >
+                {donutData.map((entry) => (
+                  <Cell key={entry.name} fill={entry.color} />
+                ))}
+              </Pie>
+              {totalPayment > 0 && <Tooltip content={<ChartTooltip currency={false} />} />}
+            </PieChart>
+          </ResponsiveContainer>
+          <div className="pointer-events-none absolute inset-0 grid place-items-center text-center">
+            <div>
+              <p className="metric text-lg font-semibold text-fg">
+                {valuesHidden ? "••" : formatInteger(totalPayment)}
+              </p>
+              <p className="text-[11px] text-muted">vendas</p>
             </div>
           </div>
+        </div>
 
-          <ul className="w-full space-y-2.5 text-xs">
-            {data.paymentDonut.map((p) => {
-              const pct = totalPayment > 0 ? (p.value / totalPayment) * 100 : 0;
+        <ul className="w-full space-y-2.5 text-xs">
+          {paymentDonut.map((p) => {
+            const pct = totalPayment > 0 ? (p.value / totalPayment) * 100 : 0;
+            return (
+              <li key={p.name} className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-muted">
+                  <span
+                    className="size-2.5 rounded-sm"
+                    style={{ backgroundColor: p.color }}
+                  />
+                  {p.name}
+                </span>
+                <span className="metric font-medium text-fg">
+                  {valuesHidden
+                    ? "•• (••%)"
+                    : `${formatInteger(p.value)} (${formatPercent(pct)})`}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    </Card>
+  );
+}
+
+/** 5B. Vendas por Fonte */
+export function SalesBySourceCard({
+  salesBySource,
+  valuesHidden = false,
+}: {
+  salesBySource: ResumoData["salesBySource"];
+  valuesHidden?: boolean;
+}) {
+  return (
+    <Card className="flex h-full flex-col">
+      <CardHeader title="Vendas por Fonte" description="Origem (utm_source)" />
+      <div className="flex-1 overflow-y-auto p-5">
+        {salesBySource.length === 0 ? (
+          <div className="flex h-full min-h-32 items-center justify-center text-center text-xs text-muted">
+            Nenhuma venda atribuída no período.
+          </div>
+        ) : (
+          <ul className="space-y-3">
+            {salesBySource.slice(0, 5).map((item) => {
+              const maxCount = Math.max(1, salesBySource[0]?.count ?? 1);
+              const width = (item.count / maxCount) * 100;
               return (
-                <li key={p.name} className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-2 text-muted">
-                    <span
-                      className="size-2.5 rounded-sm"
-                      style={{ backgroundColor: p.color }}
+                <li key={item.source}>
+                  <div className="mb-1 flex items-center justify-between text-xs">
+                    <span className="truncate font-medium text-fg">{item.source}</span>
+                    <span className="metric text-muted">
+                      {valuesHidden
+                        ? "•• · R$ ••••"
+                        : `${formatInteger(item.count)} · ${formatCurrency(item.revenue)}`}
+                    </span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
+                    <div
+                      className="h-full rounded-full bg-primary"
+                      style={{ width: `${width}%` }}
                     />
-                    {p.name}
-                  </span>
-                  <span className="metric font-medium text-fg">
-                    {formatInteger(p.value)} ({formatPercent(pct)})
-                  </span>
+                  </div>
                 </li>
               );
             })}
           </ul>
-        </div>
-      </Card>
+        )}
+      </div>
+    </Card>
+  );
+}
 
-      {/* Vendas por Fonte */}
-      <Card>
-        <CardHeader title="Vendas por Fonte" description="Origem (utm_source)" />
-        <div className="p-5">
-          {data.salesBySource.length === 0 ? (
-            <div className="flex h-36 items-center justify-center text-center text-xs text-muted">
-              Nenhuma venda atribuída no período.
+/** 5C. Taxa de Aprovação */
+export function ApprovalRatesCard({
+  approvalRates,
+  valuesHidden = false,
+}: {
+  approvalRates: ResumoData["approvalRates"];
+  valuesHidden?: boolean;
+}) {
+  return (
+    <Card className="flex h-full flex-col">
+      <CardHeader title="Taxa de Aprovação" description="Cartão, Pix e Boleto" />
+      <div className="flex flex-1 flex-col justify-center space-y-4 p-5">
+        {approvalRates.map((item) => (
+          <div key={item.method}>
+            <div className="mb-1.5 flex items-center justify-between text-xs">
+              <span className="font-medium text-fg">{item.method}</span>
+              <span className="metric text-muted">
+                <strong className="text-fg">
+                  {valuesHidden ? "••%" : formatPercent(item.rate)}
+                </strong>{" "}
+                ({valuesHidden ? "•/•" : `${formatInteger(item.approved)}/${formatInteger(item.total)}`})
+              </span>
             </div>
-          ) : (
-            <ul className="space-y-3">
-              {data.salesBySource.slice(0, 5).map((item) => {
-                const maxCount = Math.max(1, data.salesBySource[0]?.count ?? 1);
-                const width = (item.count / maxCount) * 100;
-                return (
-                  <li key={item.source}>
-                    <div className="mb-1 flex items-center justify-between text-xs">
-                      <span className="truncate font-medium text-fg">{item.source}</span>
-                      <span className="metric text-muted">
-                        {formatInteger(item.count)} · {formatCurrency(item.revenue)}
-                      </span>
-                    </div>
-                    <div className="h-1.5 overflow-hidden rounded-full bg-elevated">
-                      <div
-                        className="h-full rounded-full bg-primary"
-                        style={{ width: `${width}%` }}
-                      />
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-      </Card>
-
-      {/* Taxa de Aprovação */}
-      <Card>
-        <CardHeader title="Taxa de Aprovação" description="Cartão, Pix e Boleto" />
-        <div className="space-y-4 p-5">
-          {data.approvalRates.map((item) => (
-            <div key={item.method}>
-              <div className="mb-1.5 flex items-center justify-between text-xs">
-                <span className="font-medium text-fg">{item.method}</span>
-                <span className="metric text-muted">
-                  <strong className="text-fg">{formatPercent(item.rate)}</strong>{" "}
-                  ({formatInteger(item.approved)}/{formatInteger(item.total)})
-                </span>
-              </div>
-              <div className="h-2 overflow-hidden rounded-full bg-elevated">
-                <div
-                  className="h-full rounded-full transition-all duration-500"
-                  style={{
-                    width: `${Math.min(100, item.rate)}%`,
-                    backgroundColor:
-                      item.method === "Pix"
-                        ? "#21FFA2"
-                        : item.method === "Cartão"
-                          ? "#2563EB"
-                          : "#F59E0B",
-                  }}
-                />
-              </div>
+            <div className="h-2 overflow-hidden rounded-full bg-elevated">
+              <div
+                className="h-full rounded-full transition-all duration-500"
+                style={{
+                  width: `${Math.min(100, item.rate)}%`,
+                  backgroundColor:
+                    item.method === "Pix"
+                      ? "#21FFA2"
+                      : item.method === "Cartão"
+                        ? "#2563EB"
+                        : "#F59E0B",
+                }}
+              />
             </div>
-          ))}
-        </div>
-      </Card>
-    </div>
+          </div>
+        ))}
+      </div>
+    </Card>
   );
 }
 
 /** 6. Vendas por Dia da Semana */
-function WeekdaySalesCard({ data }: { data: ResumoData["salesByWeekday"] }) {
+export function WeekdaySalesCard({
+  data,
+  valuesHidden = false,
+}: {
+  data: ResumoData["salesByWeekday"];
+  valuesHidden?: boolean;
+}) {
   return (
-    <Card>
+    <Card className="flex h-full flex-col">
       <CardHeader
         title="Vendas por Dia da Semana"
         description="Distribuição de vendas aprovadas de domingo a sábado"
       />
-      <div className="h-[250px] w-full p-4">
+      <div
+        className={cn(
+          "min-h-[210px] w-full flex-1 p-4",
+          valuesHidden && "sensitive-blur",
+        )}
+      >
         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
           <BarChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
             <CartesianGrid stroke={GRID_STROKE} strokeDasharray="3 3" vertical={false} />
@@ -430,7 +597,11 @@ export function ResumoCharts({ data }: { data: ResumoData }) {
         <HourlySalesCard data={data.hourlyBar} />
       </div>
 
-      <PaymentSourceApprovalRow data={data} />
+      <div className="grid gap-4 lg:grid-cols-3">
+        <PaymentDonutCard paymentDonut={data.paymentDonut} />
+        <SalesBySourceCard salesBySource={data.salesBySource} />
+        <ApprovalRatesCard approvalRates={data.approvalRates} />
+      </div>
 
       <WeekdaySalesCard data={data.salesByWeekday} />
     </div>
