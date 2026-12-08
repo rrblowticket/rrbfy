@@ -1,8 +1,14 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import {
+  loadDashboardAdAccounts,
+  resolveActiveDashboard,
+} from "@/lib/data/active-dashboard";
+import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
 
 const GRAPH_VERSION = "v21.0";
+const SAO_PAULO_TZ = "America/Sao_Paulo";
 
 type MetaAction = {
   action_type: string;
@@ -26,6 +32,21 @@ type MetaInsightRow = {
   cpc?: string;
   actions?: MetaAction[];
 };
+
+function formatDateInTZ(d: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: SAO_PAULO_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
+function addDays(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
 
 function extractAction(actions: MetaAction[] | undefined, types: string[]): number {
   if (!actions) return 0;
@@ -57,25 +78,40 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
   }
 
-  let datePreset = "last_7d";
+  const today = formatDateInTZ(new Date());
+  const defaultSince = addDays(today, -29);
+
+  let since = defaultSince;
+  let until = today;
+  let bodyDashboardId: string | null = null;
+
   try {
-    const body = (await request.json()) as { datePreset?: string };
-    if (body?.datePreset) datePreset = body.datePreset;
+    const body = (await request.json()) as {
+      since?: string;
+      until?: string;
+      dashboardId?: string | null;
+    };
+    if (body?.since && /^\d{4}-\d{2}-\d{2}$/.test(body.since)) since = body.since;
+    if (body?.until && /^\d{4}-\d{2}-\d{2}$/.test(body.until)) until = body.until;
+    if (body?.dashboardId) bodyDashboardId = String(body.dashboardId);
   } catch {
     /* optional body */
   }
 
-  // 1. Buscar contas Meta ativas cadastradas no Supabase
-  const { data: dbAccounts, error: accErr } = await supabase
-    .from("ad_accounts")
-    .select("id,account_id,name,access_token,status")
-    .eq("user_id", user.id)
-    .eq("platform", "meta")
-    .eq("status", "active");
+  // Always repair historical Hotmart orders so net commissions stay accurate
+  await repairHotmartOrdersForUser(supabase, user.id);
 
-  if (accErr) {
+  // 1. Buscar contas Meta ativas do dashboard selecionado
+  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(
+    supabase,
+    bodyDashboardId,
+  );
+  const { accounts: dashboardAccounts, notMigrated } =
+    await loadDashboardAdAccounts(supabase, activeDashboardId, isDefaultDashboard);
+
+  if (notMigrated) {
     return NextResponse.json(
-      { ok: false, error: `Erro ao buscar contas: ${accErr.message}` },
+      { ok: false, error: "Tabela ad_accounts não encontrada." },
       { status: 500 },
     );
   }
@@ -87,8 +123,9 @@ export async function POST(request: Request) {
     access_token: string;
   }[] = [];
 
-  for (const acc of dbAccounts ?? []) {
-    const token = acc.access_token || process.env.META_ACCESS_TOKEN || "";
+  for (const acc of dashboardAccounts) {
+    if (acc.platform !== "meta") continue;
+    const token = (acc.access_token || process.env.META_ACCESS_TOKEN || "").trim();
     if (token) {
       accountsToSync.push({
         id: acc.id,
@@ -99,9 +136,10 @@ export async function POST(request: Request) {
     }
   }
 
-  // Fallback: variáveis de ambiente META_ACCESS_TOKEN e META_AD_ACCOUNT_ID
-  if (accountsToSync.length === 0) {
-    const envToken = process.env.META_ACCESS_TOKEN ?? "";
+  // Fallback: variáveis de ambiente META_ACCESS_TOKEN e META_AD_ACCOUNT_ID apenas se não houver contas Meta no dashboard
+  const metaAccountsCount = dashboardAccounts.filter((a) => a.platform === "meta").length;
+  if (accountsToSync.length === 0 && metaAccountsCount === 0) {
+    const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
     const envAccountIds = (process.env.META_AD_ACCOUNT_ID ?? "")
       .split(",")
       .map(normalizeAccountId)
@@ -114,7 +152,7 @@ export async function POST(request: Request) {
         syncedRows: 0,
         syncedAt: new Date().toISOString(),
         message:
-          "Nenhuma conta Meta Ads ativa encontrada. Cadastre em ad_accounts ou defina META_ACCESS_TOKEN e META_AD_ACCOUNT_ID.",
+          "Nenhuma conta Meta Ads selecionada neste dashboard. Ative uma conta em Integrações.",
       });
     }
 
@@ -134,30 +172,18 @@ export async function POST(request: Request) {
           name: existing.name,
           access_token: envToken,
         });
-      } else {
-        const { data: created, error: createErr } = await supabase
-          .from("ad_accounts")
-          .insert({
-            user_id: user.id,
-            platform: "meta",
-            account_id: extId,
-            name: `Meta Ads (${extId})`,
-            access_token: envToken,
-            status: "active",
-          })
-          .select("id,account_id,name")
-          .single();
-
-        if (!createErr && created) {
-          accountsToSync.push({
-            id: created.id,
-            account_id: extId,
-            name: created.name,
-            access_token: envToken,
-          });
-        }
       }
     }
+  }
+
+  if (accountsToSync.length === 0) {
+    return NextResponse.json({
+      ok: true,
+      syncedAccounts: 0,
+      syncedRows: 0,
+      syncedAt: new Date().toISOString(),
+      message: "Nenhuma conta Meta Ads selecionada neste dashboard.",
+    });
   }
 
   const fields = [
@@ -181,29 +207,40 @@ export async function POST(request: Request) {
   const errors: string[] = [];
 
   for (const acc of accountsToSync) {
-    const url = new URL(
+    const firstUrl = new URL(
       `https://graph.facebook.com/${GRAPH_VERSION}/act_${acc.account_id}/insights`,
     );
-    url.searchParams.set("level", "ad");
-    url.searchParams.set("time_increment", "1");
-    url.searchParams.set("date_preset", datePreset);
-    url.searchParams.set("limit", "500");
-    url.searchParams.set("fields", fields);
-    url.searchParams.set("access_token", acc.access_token);
+    firstUrl.searchParams.set("level", "ad");
+    firstUrl.searchParams.set("time_increment", "1");
+    firstUrl.searchParams.set("time_range", JSON.stringify({ since, until }));
+    firstUrl.searchParams.set("limit", "500");
+    firstUrl.searchParams.set("fields", fields);
+    firstUrl.searchParams.set("access_token", acc.access_token);
 
     try {
-      const res = await fetch(url.toString(), { cache: "no-store" });
-      const json = (await res.json()) as {
-        data?: MetaInsightRow[];
-        error?: { message?: string };
-      };
+      const insights: MetaInsightRow[] = [];
+      let nextUrl: string | null = firstUrl.toString();
+      let pageCount = 0;
 
-      if (!res.ok || json.error) {
-        errors.push(`${acc.name}: ${json.error?.message ?? res.statusText}`);
-        continue;
+      while (nextUrl && pageCount < 10) {
+        pageCount += 1;
+        const res = await fetch(nextUrl, { cache: "no-store" });
+        const json = (await res.json()) as {
+          data?: MetaInsightRow[];
+          paging?: { next?: string };
+          error?: { message?: string };
+        };
+
+        if (!res.ok || json.error) {
+          throw new Error(json.error?.message ?? res.statusText);
+        }
+
+        if (json.data?.length) {
+          insights.push(...json.data);
+        }
+        nextUrl = json.paging?.next ?? null;
       }
 
-      const insights = json.data ?? [];
       if (insights.length > 0) {
         const dates = Array.from(new Set(insights.map((r) => r.date_start)));
         await supabase
@@ -227,7 +264,9 @@ export async function POST(request: Request) {
           spend: Number(r.spend ?? 0),
           impressions: Number(r.impressions ?? 0),
           reach: Number(r.reach ?? 0),
-          link_clicks: Number(r.inline_link_clicks ?? 0),
+          link_clicks:
+            Number(r.inline_link_clicks ?? 0) ||
+            extractAction(r.actions, ["link_click"]),
           landing_page_views: extractAction(r.actions, [
             "landing_page_view",
             "omni_landing_page_view",
@@ -239,6 +278,7 @@ export async function POST(request: Request) {
           initiate_checkout: extractAction(r.actions, [
             "initiate_checkout",
             "omni_initiated_checkout",
+            "offsite_conversion.fb_pixel_initiate_checkout",
           ]),
         }));
 

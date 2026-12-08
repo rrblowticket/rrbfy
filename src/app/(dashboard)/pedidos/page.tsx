@@ -7,6 +7,9 @@ import { DataTable, type Column } from "@/components/ui/data-table";
 import { EmptyState } from "@/components/ui/empty-state";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
+import { extractTestShortId } from "@/lib/tracking/sck";
+import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
 import { formatCurrency } from "@/lib/utils";
 
 export const metadata: Metadata = {
@@ -80,19 +83,124 @@ const columns: Column<OrderRow>[] = [
   },
 ];
 
+type RawPedido = {
+  id: string;
+  external_order_id: string;
+  platform: string;
+  product_name: string;
+  status: string;
+  payment_method: string;
+  gross_amount: number;
+  net_amount: number;
+  utm_source: string | null;
+  utm_campaign: string | null;
+  utm_term?: string | null;
+  sck?: string | null;
+  xcod?: string | null;
+  created_at: string;
+  dashboard_id?: string | null;
+};
+
 async function PedidosList() {
   let rows: OrderRow[] = [];
   if (isSupabaseConfigured) {
     const supabase = await createClient();
-    const { data } = await supabase
-      .from("sales_orders")
-      .select(
-        "id,external_order_id,platform,product_name,status,payment_method,net_amount,utm_source,utm_campaign,created_at",
-      )
-      .order("created_at", { ascending: false })
-      .limit(100);
+    const { activeDashboardId, isDefaultDashboard } =
+      await resolveActiveDashboard(supabase);
 
-    rows = (data ?? []).map((o) => ({
+    const fetchOrders = (withDashboardCol: boolean) =>
+      supabase
+        .from("sales_orders")
+        .select(
+          withDashboardCol
+            ? "id,external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_term,sck,xcod,created_at,dashboard_id"
+            : "id,external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_term,sck,xcod,created_at",
+        )
+        .order("created_at", { ascending: false })
+        .limit(120);
+
+    const [initialRes, webhooksRes, testsRes] = await Promise.all([
+      fetchOrders(true),
+      supabase.from("webhooks_config").select("platform,dashboard_id"),
+      supabase
+        .from("tracking_tests")
+        .select("id,details")
+        .order("created_at", { ascending: false })
+        .limit(60),
+    ]);
+
+    let ordersRes = initialRes;
+    let hasDashCol = true;
+    if (ordersRes.error && ordersRes.error.message.includes("dashboard_id")) {
+      hasDashCol = false;
+      ordersRes = await fetchOrders(false);
+    }
+
+    let rawOrders = (ordersRes.data ?? []) as unknown as RawPedido[];
+
+    const hasSuspectHotmartOrder = rawOrders.some(
+      (o) =>
+        o.platform === "hotmart" &&
+        Number(o.gross_amount ?? 0) > 0 &&
+        Number(o.net_amount ?? 0) > 0 &&
+        Number(o.net_amount ?? 0) <= Number(o.gross_amount ?? 0) * 0.45,
+    );
+    if (hasSuspectHotmartOrder) {
+      const fixed = await repairHotmartOrdersForUser(supabase);
+      if (fixed > 0) {
+        const refreshed = await fetchOrders(hasDashCol);
+        if (refreshed.data) {
+          rawOrders = refreshed.data as unknown as RawPedido[];
+        }
+      }
+    }
+
+    const webhookRows = (webhooksRes.data ?? []) as {
+      platform: string;
+      dashboard_id?: string | null;
+    }[];
+    const hasAnyDashboardWebhooks = webhookRows.some((w) => Boolean(w.dashboard_id));
+    const platformsOnActive = new Set(
+      webhookRows
+        .filter(
+          (w) =>
+            w.dashboard_id === activeDashboardId ||
+            (isDefaultDashboard && !w.dashboard_id),
+        )
+        .map((w) => w.platform),
+    );
+    const platformsOnOthers = new Set(
+      webhookRows
+        .filter((w) => w.dashboard_id && w.dashboard_id !== activeDashboardId)
+        .map((w) => w.platform),
+    );
+
+    const testDashboardByShortId = new Map<string, string>();
+    for (const t of testsRes.data ?? []) {
+      const det = (t.details ?? {}) as Record<string, unknown>;
+      if (typeof det.dashboard_id === "string" && det.dashboard_id) {
+        testDashboardByShortId.set(String(t.id).slice(0, 8).toLowerCase(), det.dashboard_id);
+      }
+    }
+
+    const filtered = rawOrders.filter((o) => {
+      if (!activeDashboardId) return true;
+      if (o.dashboard_id) {
+        return o.dashboard_id === activeDashboardId;
+      }
+      const shortId = extractTestShortId(o.utm_term, o.sck, o.xcod);
+      if (shortId && testDashboardByShortId.has(shortId)) {
+        return testDashboardByShortId.get(shortId) === activeDashboardId;
+      }
+      if (hasAnyDashboardWebhooks) {
+        if (!platformsOnActive.has(o.platform) && platformsOnOthers.has(o.platform)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    rows = filtered.map((o) => ({
       id: o.id,
       date: new Intl.DateTimeFormat("pt-BR", {
         timeZone: "America/Sao_Paulo",

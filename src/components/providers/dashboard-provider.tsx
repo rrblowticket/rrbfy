@@ -17,6 +17,18 @@ import { isSupabaseConfigured } from "@/lib/supabase/env";
 
 const LS_DASHBOARDS = "rrbfy:dashboards";
 const LS_CURRENT = "rrbfy:current-dashboard";
+export const DASHBOARD_COOKIE = "rrbfy_dashboard";
+
+function readDashboardCookie(): string | null {
+  if (typeof document === "undefined") return null;
+  const match = document.cookie.match(/(?:^|;\s*)rrbfy_dashboard=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function writeDashboardCookie(id: string) {
+  if (typeof document === "undefined") return;
+  document.cookie = `${DASHBOARD_COOKIE}=${encodeURIComponent(id)}; path=/; max-age=31536000; SameSite=Lax`;
+}
 
 type Source = "supabase" | "local";
 
@@ -127,23 +139,35 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     loadDashboards().then(({ list, source }) => {
       if (cancelled) return;
       const saved = localStorage.getItem(LS_CURRENT);
+      const fromCookie = readDashboardCookie();
       const initial =
-        list.find((d) => d.id === saved) ?? list.find((d) => d.isDefault) ?? list[0];
+        list.find((d) => d.id === saved) ??
+        list.find((d) => d.id === fromCookie) ??
+        list.find((d) => d.isDefault) ??
+        list[0];
       setDashboards(list);
       setSource(source);
       setCurrentId(initial?.id ?? null);
+      if (initial?.id) {
+        localStorage.setItem(LS_CURRENT, initial.id);
+        writeDashboardCookie(initial.id);
+        if (fromCookie !== initial.id) {
+          router.refresh();
+        }
+      }
       setLastUpdated(Date.now());
       setLoading(false);
     });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [router]);
 
   const selectDashboard = useCallback(
     (id: string) => {
       setCurrentId(id);
       localStorage.setItem(LS_CURRENT, id);
+      writeDashboardCookie(id);
       router.refresh();
     },
     [router],
@@ -206,7 +230,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       const res = await fetch("/api/meta/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ datePreset: "last_7d" }),
+        body: JSON.stringify({ dashboardId: currentId }),
       });
       const json = (await res.json().catch(() => ({}))) as {
         syncedRows?: number;
@@ -227,7 +251,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       router.refresh();
       setRefreshing(false);
     }
-  }, [router]);
+  }, [currentId, router]);
 
   const registerCsvExport = useCallback((fn: (() => void) | null) => {
     setCsvExporter(() => fn);

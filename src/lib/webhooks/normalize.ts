@@ -1,0 +1,391 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { parseTrackingString } from "@/lib/tracking/sck";
+
+export type OrderStatus =
+  | "approved"
+  | "pending"
+  | "refunded"
+  | "chargeback"
+  | "refused";
+
+export type PaymentMethod =
+  | "pix"
+  | "credit_card"
+  | "debit_card"
+  | "boleto"
+  | "other";
+
+export type NormalizedOrder = {
+  eventType: string;
+  externalOrderId: string;
+  productName: string;
+  status: OrderStatus;
+  paymentMethod: PaymentMethod;
+  grossAmount: number;
+  netAmount: number;
+  utmSource: string | null;
+  utmCampaign: string | null;
+  utmMedium: string | null;
+  utmContent: string | null;
+  utmTerm: string | null;
+  xcod: string | null;
+  sck: string | null;
+  customerEmail: string | null;
+};
+
+export const SUPPORTED_PLATFORMS = [
+  "hotmart",
+  "kiwify",
+  "kirvano",
+  "cakto",
+  "mercadopago",
+] as const;
+
+export type WebhookPlatform = (typeof SUPPORTED_PLATFORMS)[number];
+
+/**
+ * Groups multi-item checkouts (like Hotmart main product + Order Bumps HP...C1, HP...C2, etc.)
+ * into a single checkout key for conversion funnel and unique order counts.
+ */
+export function rootCheckoutKey(platform: string, externalOrderId: string): string {
+  const cleanId = externalOrderId.trim();
+  if (platform === "hotmart") {
+    const match = /^([A-Z]*\d{6,})C\d+$/i.exec(cleanId);
+    if (match) return `hotmart:${match[1].toUpperCase()}`;
+  }
+  return `${platform}:${cleanId}`;
+}
+
+function mapPayment(raw: unknown): PaymentMethod {
+  const s = String(raw ?? "").toLowerCase();
+  if (s.includes("pix")) return "pix";
+  if (s.includes("debit")) return "debit_card";
+  if (s.includes("boleto") || s.includes("billet") || s.includes("ticket")) return "boleto";
+  if (s.includes("card") || s.includes("credit") || s.includes("cart")) return "credit_card";
+  return "other";
+}
+
+function mapStatus(raw: unknown): OrderStatus | null {
+  const s = String(raw ?? "").toLowerCase();
+  if (
+    s.includes("approved") ||
+    s.includes("complete") ||
+    s === "paid" ||
+    s === "accredited"
+  ) {
+    return "approved";
+  }
+  if (
+    s.includes("waiting") ||
+    s.includes("pending") ||
+    s.includes("printed") ||
+    s.includes("generated")
+  ) {
+    return "pending";
+  }
+  if (s.includes("refund")) return "refunded";
+  if (s.includes("chargeback") || s.includes("chargedback") || s.includes("dispute")) {
+    return "chargeback";
+  }
+  if (s.includes("refused") || s.includes("canceled") || s.includes("cancelled")) {
+    return "refused";
+  }
+  return null;
+}
+
+function num(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function str(v: unknown): string | null {
+  return typeof v === "string" && v.trim() ? v.trim() : null;
+}
+
+function splitPipeFallback(
+  raw: string | null,
+  current: {
+    utmSource: string | null;
+    utmCampaign: string | null;
+    utmMedium: string | null;
+    utmContent: string | null;
+  },
+) {
+  if (!raw || !raw.includes("|")) return current;
+  const parts = raw.split("|").map((p) => p.trim() || null);
+  return {
+    utmSource: current.utmSource ?? parts[0] ?? null,
+    utmCampaign: current.utmCampaign ?? parts[1] ?? null,
+    utmMedium: current.utmMedium ?? parts[2] ?? null,
+    utmContent: current.utmContent ?? parts[3] ?? null,
+  };
+}
+
+export function normalizePayload(
+  platform: WebhookPlatform,
+  body: Record<string, unknown>,
+): NormalizedOrder | null {
+  if (platform === "hotmart") {
+    const data = (body.data ?? {}) as Record<string, unknown>;
+    const purchase = (data.purchase ?? {}) as Record<string, unknown>;
+    const product = (data.product ?? {}) as Record<string, unknown>;
+    const buyer = (data.buyer ?? {}) as Record<string, unknown>;
+    const price = (purchase.price ?? {}) as Record<string, unknown>;
+    const payment = (purchase.payment ?? {}) as Record<string, unknown>;
+    const origin = (purchase.origin ?? {}) as Record<string, unknown>;
+
+    const status = mapStatus(body.event ?? purchase.status);
+    if (!status) return null;
+
+    const origOffer = purchase.original_offer_price as
+      | Record<string, unknown>
+      | number
+      | undefined;
+    const fullPrice = purchase.full_price as
+      | Record<string, unknown>
+      | number
+      | undefined;
+    const gross = num(
+      price.value ??
+        (typeof fullPrice === "object" && fullPrice !== null ? fullPrice.value : fullPrice) ??
+        (typeof origOffer === "object" && origOffer !== null ? origOffer.value : origOffer),
+    );
+
+    // Hotmart v2.0.0 sends commissions array with MARKETPLACE (platform fee), PRODUCER, COPRODUCER, AFFILIATE.
+    // Never pick commissions[0] blindly because MARKETPLACE is often index 0!
+    const commissions = Array.isArray(data.commissions)
+      ? (data.commissions as Record<string, unknown>[])
+      : [];
+    const bySource = (src: string) =>
+      commissions.find((c) => String(c?.source ?? "").toUpperCase() === src);
+
+    const producerComm = bySource("PRODUCER");
+    const partnerComm =
+      bySource("COPRODUCER") ?? bySource("CO_PRODUCER") ?? bySource("AFFILIATE");
+    const marketplaceComm = bySource("MARKETPLACE");
+
+    let net = gross;
+    if (producerComm && num(producerComm.value, -1) >= 0) {
+      net = num(producerComm.value, gross);
+    } else if (partnerComm && num(partnerComm.value, -1) >= 0) {
+      net = num(partnerComm.value, gross);
+    } else if (
+      marketplaceComm &&
+      gross > 0 &&
+      num(marketplaceComm.value, 0) > 0 &&
+      num(marketplaceComm.value, 0) < gross
+    ) {
+      net = Number((gross - num(marketplaceComm.value, 0)).toFixed(2));
+    }
+
+    const xcod = str(origin.xcod);
+    const sck = str(origin.sck);
+    const parsed = parseTrackingString(sck ?? xcod);
+
+    return {
+      eventType: String(body.event ?? "hotmart_event"),
+      externalOrderId: String(purchase.transaction ?? body.id ?? Date.now()),
+      productName: String(product.name ?? "Produto Hotmart"),
+      status,
+      paymentMethod: mapPayment(payment.type),
+      grossAmount: gross,
+      netAmount: net,
+      utmSource: str(origin.src) ?? parsed.utmSource,
+      utmCampaign: parsed.utmCampaign,
+      utmMedium: parsed.utmMedium,
+      utmContent: parsed.utmContent,
+      utmTerm: parsed.utmTerm,
+      xcod,
+      sck,
+      customerEmail: str(buyer.email),
+    };
+  }
+
+  if (platform === "kiwify") {
+    const product = (body.Product ?? {}) as Record<string, unknown>;
+    const customer = (body.Customer ?? {}) as Record<string, unknown>;
+    const comm = (body.Commissions ?? {}) as Record<string, unknown>;
+    const tracking = (body.TrackingParameters ?? {}) as Record<string, unknown>;
+
+    const status = mapStatus(body.order_status ?? body.webhook_event_type);
+    if (!status) return null;
+
+    const gross = num(comm.charge_amount) / 100 || num(body.amount);
+    const net = num(comm.my_commission) / 100 || gross;
+
+    return {
+      eventType: String(body.webhook_event_type ?? body.order_status ?? "kiwify"),
+      externalOrderId: String(body.order_id ?? Date.now()),
+      productName: String(product.product_name ?? "Produto Kiwify"),
+      status,
+      paymentMethod: mapPayment(body.payment_method),
+      grossAmount: gross,
+      netAmount: net,
+      utmSource: str(tracking.utm_source),
+      utmCampaign: str(tracking.utm_campaign),
+      utmMedium: str(tracking.utm_medium),
+      utmContent: str(tracking.utm_content),
+      utmTerm: str(tracking.utm_term),
+      xcod: str(tracking.src),
+      sck: str(tracking.sck),
+      customerEmail: str(customer.email),
+    };
+  }
+
+  if (platform === "cakto") {
+    const data = (body.data ?? body) as Record<string, unknown>;
+    const product = (data.product ?? {}) as Record<string, unknown>;
+    const customer = (data.customer ?? {}) as Record<string, unknown>;
+    const status = mapStatus(body.event ?? data.status);
+    if (!status) return null;
+
+    const gross = num(data.amount ?? data.baseAmount);
+    const net = num(data.netAmount ?? data.amount, gross);
+    const sck = str(data.sck);
+    const utms = splitPipeFallback(sck, {
+      utmSource: str(data.utm_source),
+      utmCampaign: str(data.utm_campaign),
+      utmMedium: str(data.utm_medium),
+      utmContent: str(data.utm_content),
+    });
+
+    return {
+      eventType: String(body.event ?? data.status ?? "cakto"),
+      externalOrderId: String(data.id ?? data.refId ?? Date.now()),
+      productName: String(product.name ?? data.offer_name ?? "Produto Cakto"),
+      status,
+      paymentMethod: mapPayment(data.paymentMethod),
+      grossAmount: gross,
+      netAmount: net,
+      ...utms,
+      utmTerm: str(data.utm_term),
+      xcod: str(data.src),
+      sck,
+      customerEmail: str(customer.email),
+    };
+  }
+
+  if (platform === "kirvano") {
+    const products = Array.isArray(body.products)
+      ? (body.products[0] as Record<string, unknown> | undefined)
+      : undefined;
+    const customer = (body.customer ?? {}) as Record<string, unknown>;
+    const utm = (body.utm ?? {}) as Record<string, unknown>;
+    const status = mapStatus(body.event ?? body.status);
+    if (!status) return null;
+
+    const gross = num(body.total_price ?? body.amount);
+    const net = num(body.net_price ?? body.total_price, gross);
+
+    return {
+      eventType: String(body.event ?? "kirvano"),
+      externalOrderId: String(body.sale_id ?? body.checkout_id ?? Date.now()),
+      productName: String(products?.name ?? "Produto Kirvano"),
+      status,
+      paymentMethod: mapPayment(body.payment_method),
+      grossAmount: gross,
+      netAmount: net,
+      utmSource: str(utm.utm_source),
+      utmCampaign: str(utm.utm_campaign),
+      utmMedium: str(utm.utm_medium),
+      utmContent: str(utm.utm_content),
+      utmTerm: str(utm.utm_term),
+      xcod: str(utm.src),
+      sck: str(utm.sck),
+      customerEmail: str(customer.email),
+    };
+  }
+
+  const status = mapStatus(body.status ?? body.action);
+  if (!status) return null;
+  const meta = (body.metadata ?? {}) as Record<string, unknown>;
+  const payer = (body.payer ?? {}) as Record<string, unknown>;
+  const gross = num(body.transaction_amount);
+
+  return {
+    eventType: String(body.action ?? body.status ?? "mercadopago"),
+    externalOrderId: String(body.id ?? Date.now()),
+    productName: String(body.description ?? meta.product_name ?? "Venda Mercado Pago"),
+    status,
+    paymentMethod: mapPayment(body.payment_method_id ?? body.payment_type_id),
+    grossAmount: gross,
+    netAmount: num(meta.net_amount, gross),
+    utmSource: str(meta.utm_source),
+    utmCampaign: str(meta.utm_campaign),
+    utmMedium: str(meta.utm_medium),
+    utmContent: str(meta.utm_content),
+    utmTerm: str(meta.utm_term),
+    xcod: str(meta.xcod),
+    sck: str(meta.sck),
+    customerEmail: str(payer.email),
+  };
+}
+
+/**
+ * Re-parses stored raw Hotmart payloads in `webhook_events` to fix historical orders
+ * that previously stored `commissions[0]` (`MARKETPLACE` fee) instead of `PRODUCER` commission.
+ */
+export async function repairHotmartOrdersForUser(
+  supabase: SupabaseClient,
+  userId?: string,
+): Promise<number> {
+  let evQuery = supabase
+    .from("webhook_events")
+    .select("payload,created_at")
+    .eq("platform", "hotmart")
+    .order("created_at", { ascending: true })
+    .limit(250);
+
+  if (userId) {
+    evQuery = evQuery.eq("user_id", userId);
+  }
+
+  const { data: events } = await evQuery;
+  if (!events || events.length === 0) return 0;
+
+  const expectedByExternalId = new Map<string, { gross: number; net: number }>();
+  for (const ev of events) {
+    if (!ev.payload || typeof ev.payload !== "object") continue;
+    const normalized = normalizePayload("hotmart", ev.payload as Record<string, unknown>);
+    if (!normalized) continue;
+    expectedByExternalId.set(normalized.externalOrderId, {
+      gross: normalized.grossAmount,
+      net: normalized.netAmount,
+    });
+  }
+
+  if (expectedByExternalId.size === 0) return 0;
+
+  let ordQuery = supabase
+    .from("sales_orders")
+    .select("id,external_order_id,gross_amount,net_amount")
+    .eq("platform", "hotmart")
+    .limit(250);
+
+  if (userId) {
+    ordQuery = ordQuery.eq("user_id", userId);
+  }
+
+  const { data: orders } = await ordQuery;
+  if (!orders || orders.length === 0) return 0;
+
+  let repaired = 0;
+  for (const order of orders) {
+    const expected = expectedByExternalId.get(String(order.external_order_id));
+    if (!expected) continue;
+    const curNet = Number(order.net_amount ?? 0);
+    const curGross = Number(order.gross_amount ?? 0);
+    if (
+      Math.abs(curNet - expected.net) >= 0.01 ||
+      Math.abs(curGross - expected.gross) >= 0.01
+    ) {
+      const { error } = await supabase
+        .from("sales_orders")
+        .update({ gross_amount: expected.gross, net_amount: expected.net })
+        .eq("id", order.id);
+      if (!error) repaired += 1;
+    }
+  }
+
+  return repaired;
+}

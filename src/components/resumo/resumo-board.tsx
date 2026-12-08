@@ -290,6 +290,11 @@ export function ResumoBoard({ data }: { data: ResumoData }) {
           <KpiCard
             label="Faturamento Líquido"
             value={formatCurrency(kpis.netRevenue)}
+            subtext={
+              kpis.approvedCount > 0
+                ? `Bruto: ${formatCurrency(kpis.grossRevenue)} · ${kpis.approvedCount} ${kpis.approvedCount === 1 ? "venda" : "vendas"}`
+                : undefined
+            }
             tooltip="Soma do valor líquido das vendas aprovadas no período."
             valuesHidden={valuesHidden}
           />
@@ -336,6 +341,11 @@ export function ResumoBoard({ data }: { data: ResumoData }) {
           <KpiCard
             label="Vendas Pendentes"
             value={formatCurrency(kpis.pendingSales.amount)}
+            subtext={
+              kpis.pendingSales.count > 0
+                ? `Bruto: ${formatCurrency(kpis.pendingSales.grossAmount)} · ${kpis.pendingSales.count} ${kpis.pendingSales.count === 1 ? "pedido" : "pedidos"}${kpis.pendingSales.itemsCount > kpis.pendingSales.count ? ` (${kpis.pendingSales.itemsCount} itens)` : ""}`
+                : undefined
+            }
             tooltip="Pedidos com status pendente (Pix ou boleto gerados e ainda não pagos)."
             valuesHidden={valuesHidden}
           />

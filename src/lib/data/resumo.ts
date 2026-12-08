@@ -1,6 +1,15 @@
 import "server-only";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import {
+  loadDashboardAdAccounts,
+  resolveActiveDashboard,
+} from "@/lib/data/active-dashboard";
+import { extractTestShortId } from "@/lib/tracking/sck";
+import {
+  repairHotmartOrdersForUser,
+  rootCheckoutKey,
+} from "@/lib/webhooks/normalize";
 
 export type ResumoPeriod =
   | "today"
@@ -68,10 +77,15 @@ export type ResumoData = {
     profit: number;
     approvedCount: number;
     salesByProduct: ProductSaleItem[];
-    pendingSales: { count: number; amount: number };
+    pendingSales: {
+      count: number;
+      itemsCount: number;
+      amount: number;
+      grossAmount: number;
+    };
     roi: number;
     productCosts: number;
-    refundedSales: { count: number; amount: number };
+    refundedSales: { count: number; itemsCount: number; amount: number };
     margin: number;
     additionalExpenses: number;
     salesTax: number;
@@ -195,10 +209,10 @@ function createEmptyResumo(
       profit: 0,
       approvedCount: 0,
       salesByProduct: [],
-      pendingSales: { count: 0, amount: 0 },
+      pendingSales: { count: 0, itemsCount: 0, amount: 0, grossAmount: 0 },
       roi: 0,
       productCosts: 0,
-      refundedSales: { count: 0, amount: 0 },
+      refundedSales: { count: 0, itemsCount: 0, amount: 0 },
       margin: 0,
       additionalExpenses: 0,
       salesTax: 0,
@@ -244,6 +258,7 @@ type MetaMetricRow = {
 };
 
 type SalesOrderRow = {
+  external_order_id: string;
   platform: string;
   product_name: string;
   status: "approved" | "pending" | "refunded" | "chargeback" | "refused";
@@ -251,7 +266,11 @@ type SalesOrderRow = {
   gross_amount: number;
   net_amount: number;
   utm_source: string | null;
+  utm_term?: string | null;
+  sck?: string | null;
+  xcod?: string | null;
   created_at: string;
+  dashboard_id?: string | null;
 };
 
 type TaxExpenseRow = {
@@ -271,75 +290,168 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
 
   const supabase = await createClient();
 
-  // Bound created_at using America/Sao_Paulo (-03:00)
   const fromIso = `${filters.from}T00:00:00-03:00`;
   const toIso = `${filters.to}T23:59:59.999-03:00`;
 
-  const [accountsRes, taxesRes] = await Promise.all([
-    supabase
-      .from("ad_accounts")
-      .select("id,name,platform")
-      .order("name", { ascending: true }),
+  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(supabase);
+
+  const [{ accounts, notMigrated }, taxesRes] = await Promise.all([
+    loadDashboardAdAccounts(supabase, activeDashboardId, isDefaultDashboard),
     supabase
       .from("taxes_expenses")
       .select("type,value_type,value,active")
       .eq("active", true),
   ]);
 
-  const accounts = (accountsRes.data ?? []) as {
-    id: string;
-    name: string;
-    platform: string;
-  }[];
-
-  // If tables aren't migrated yet, gracefully return empty state
-  if (accountsRes.error && accountsRes.error.code === "42P01") {
+  if (notMigrated) {
     return createEmptyResumo();
   }
 
-  // Query meta_metrics
-  let metaQuery = supabase
-    .from("meta_metrics")
-    .select(
-      "ad_account_id,hour,spend,link_clicks,landing_page_views,initiate_checkout",
-    )
-    .gte("date", filters.from)
-    .lte("date", filters.to);
+  const accountOptions = accounts.map((a) => ({
+    id: a.id,
+    name: a.name,
+    platform: a.platform,
+  }));
 
-  if (filters.conta !== "all") {
-    metaQuery = metaQuery.eq("ad_account_id", filters.conta);
-  }
+  // Respect both the active dashboard's selected accounts AND the traffic source filter
+  const isMetaSource =
+    filters.fonte === "all" || /^(fb|meta|facebook|ig|instagram)$/i.test(filters.fonte);
+  const validAccountIds = accounts
+    .filter((a) => isMetaSource && (filters.conta === "all" || a.id === filters.conta))
+    .map((a) => a.id);
 
-  // Query sales_orders
-  let ordersQuery = supabase
-    .from("sales_orders")
-    .select(
-      "platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,created_at",
-    )
-    .gte("created_at", fromIso)
-    .lte("created_at", toIso);
+  const metaPromise =
+    validAccountIds.length === 0
+      ? Promise.resolve({ data: [] as MetaMetricRow[], error: null })
+      : supabase
+          .from("meta_metrics")
+          .select(
+            "ad_account_id,hour,spend,link_clicks,landing_page_views,initiate_checkout",
+          )
+          .gte("date", filters.from)
+          .lte("date", filters.to)
+          .in("ad_account_id", validAccountIds);
 
-  if (filters.fonte !== "all") {
-    ordersQuery = ordersQuery.eq("utm_source", filters.fonte);
-  }
-  if (filters.plataforma !== "all") {
-    ordersQuery = ordersQuery.eq("platform", filters.plataforma);
-  }
-  if (filters.produto !== "all") {
-    ordersQuery = ordersQuery.eq("product_name", filters.produto);
-  }
+  const buildOrdersQuery = (withDashboardCol: boolean) => {
+    const cols = withDashboardCol
+      ? "external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_term,sck,xcod,created_at,dashboard_id"
+      : "external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_term,sck,xcod,created_at";
 
-  const [metaRes, ordersRes] = await Promise.all([metaQuery, ordersQuery]);
+    let q = supabase
+      .from("sales_orders")
+      .select(cols)
+      .gte("created_at", fromIso)
+      .lte("created_at", toIso);
+
+    if (filters.fonte !== "all") {
+      q = q.eq("utm_source", filters.fonte);
+    }
+    if (filters.plataforma !== "all") {
+      q = q.eq("platform", filters.plataforma);
+    }
+    if (filters.produto !== "all") {
+      q = q.eq("product_name", filters.produto);
+    }
+    return q;
+  };
+
+  const webhooksPromise = supabase
+    .from("webhooks_config")
+    .select("platform,dashboard_id");
+  const testsPromise = supabase
+    .from("tracking_tests")
+    .select("id,details")
+    .order("created_at", { ascending: false })
+    .limit(60);
+
+  const [metaRes, initialOrdersRes, webhooksRes, testsRes] = await Promise.all([
+    metaPromise,
+    buildOrdersQuery(true),
+    webhooksPromise,
+    testsPromise,
+  ]);
+
+  let ordersRes = initialOrdersRes;
+  let hasOrdersDashboardCol = true;
+  if (ordersRes.error && ordersRes.error.message.includes("dashboard_id")) {
+    hasOrdersDashboardCol = false;
+    ordersRes = await buildOrdersQuery(false);
+  }
 
   if (metaRes.error?.code === "42P01" || ordersRes.error?.code === "42P01") {
-    return createEmptyResumo(accounts);
+    return createEmptyResumo(accountOptions);
   }
 
   const metaRows = (metaRes.data ?? []) as MetaMetricRow[];
-  const orders = (ordersRes.data ?? []) as SalesOrderRow[];
-  const taxes = (taxesRes.data ?? []) as TaxExpenseRow[];
+  let rawOrders = (ordersRes.data ?? []) as unknown as SalesOrderRow[];
 
-  const empty = createEmptyResumo(accounts);
+  // Auto-repair any historical Hotmart order whose net_amount accidentally stored the MARKETPLACE fee
+  const hasSuspectHotmartOrder = rawOrders.some(
+    (o) =>
+      o.platform === "hotmart" &&
+      Number(o.gross_amount ?? 0) > 0 &&
+      Number(o.net_amount ?? 0) > 0 &&
+      Number(o.net_amount ?? 0) <= Number(o.gross_amount ?? 0) * 0.45,
+  );
+  if (hasSuspectHotmartOrder) {
+    const repairedCount = await repairHotmartOrdersForUser(supabase);
+    if (repairedCount > 0) {
+      const refreshed = await buildOrdersQuery(hasOrdersDashboardCol);
+      if (refreshed.data) {
+        rawOrders = refreshed.data as unknown as SalesOrderRow[];
+      }
+    }
+  }
+
+  // Scope orders to the active dashboard cleanly
+  const webhookRows = (webhooksRes.data ?? []) as {
+    platform: string;
+    dashboard_id?: string | null;
+  }[];
+  const hasAnyDashboardWebhooks = webhookRows.some((w) => Boolean(w.dashboard_id));
+  const platformsOnActive = new Set(
+    webhookRows
+      .filter(
+        (w) =>
+          w.dashboard_id === activeDashboardId ||
+          (isDefaultDashboard && !w.dashboard_id),
+      )
+      .map((w) => w.platform),
+  );
+  const platformsOnOthers = new Set(
+    webhookRows
+      .filter((w) => w.dashboard_id && w.dashboard_id !== activeDashboardId)
+      .map((w) => w.platform),
+  );
+
+  const testDashboardByShortId = new Map<string, string>();
+  for (const t of testsRes.data ?? []) {
+    const det = (t.details ?? {}) as Record<string, unknown>;
+    if (typeof det.dashboard_id === "string" && det.dashboard_id) {
+      testDashboardByShortId.set(String(t.id).slice(0, 8).toLowerCase(), det.dashboard_id);
+    }
+  }
+
+  const orders = rawOrders.filter((o) => {
+    if (!activeDashboardId) return true;
+    if (o.dashboard_id) {
+      return o.dashboard_id === activeDashboardId;
+    }
+    const shortId = extractTestShortId(o.utm_term, o.sck, o.xcod);
+    if (shortId && testDashboardByShortId.has(shortId)) {
+      return testDashboardByShortId.get(shortId) === activeDashboardId;
+    }
+    if (hasAnyDashboardWebhooks) {
+      if (!platformsOnActive.has(o.platform) && platformsOnOthers.has(o.platform)) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const taxes = (taxesRes.data ?? []) as TaxExpenseRow[];
+  const empty = createEmptyResumo(accountOptions);
+
   const sourcesSet = new Set<string>();
   const productsSet = new Set<string>();
   orders.forEach((o) => {
@@ -375,15 +487,20 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
     hourlySpend[h] += s;
   }
 
-  // Aggregate Sales Orders
+  // Aggregate Sales Orders (with Hotmart Order Bumps grouped to rootCheckoutKey for counts)
   let netRevenue = 0;
   let grossRevenue = 0;
-  let approvedCount = 0;
-  let pendingCount = 0;
   let pendingAmount = 0;
-  let refundedCount = 0;
+  let pendingGrossAmount = 0;
+  let pendingItemsCount = 0;
   let refundedAmount = 0;
-  let chargebackCount = 0;
+  let refundedItemsCount = 0;
+
+  const approvedCheckouts = new Set<string>();
+  const pendingCheckouts = new Set<string>();
+  const refundedCheckouts = new Set<string>();
+  const chargebackCheckouts = new Set<string>();
+  const allCheckouts = new Set<string>();
 
   const hourlyRev = Array.from({ length: 24 }, () => 0);
   const hourlySales = Array.from({ length: 24 }, () => 0);
@@ -392,18 +509,27 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
   const productMap = new Map<string, { count: number; revenue: number }>();
   const sourceMap = new Map<string, { count: number; revenue: number }>();
 
-  const paymentCounts: Record<"pix" | "credit_card" | "debit_card" | "boleto", { count: number; amount: number }> = {
+  const paymentCounts: Record<
+    "pix" | "credit_card" | "debit_card" | "boleto",
+    { count: number; amount: number }
+  > = {
     pix: { count: 0, amount: 0 },
     credit_card: { count: 0, amount: 0 },
     debit_card: { count: 0, amount: 0 },
     boleto: { count: 0, amount: 0 },
   };
 
-  const approvalBuckets: Record<"Cartão" | "Pix" | "Boleto", { approved: number; total: number }> = {
+  const approvalBuckets: Record<
+    "Cartão" | "Pix" | "Boleto",
+    { approved: number; total: number }
+  > = {
     Cartão: { approved: 0, total: 0 },
     Pix: { approved: 0, total: 0 },
     Boleto: { approved: 0, total: 0 },
   };
+
+  const seenApprovalCheckouts = new Set<string>();
+  const seenApprovedHourlyCheckouts = new Set<string>();
 
   const hourFmt = new Intl.DateTimeFormat("en-US", {
     timeZone: SAO_PAULO_TZ,
@@ -427,8 +553,9 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
   for (const o of orders) {
     const net = Number(o.net_amount ?? 0);
     const gross = Number(o.gross_amount ?? 0);
+    const checkoutKey = rootCheckoutKey(o.platform, o.external_order_id);
+    allCheckouts.add(checkoutKey);
 
-    // Approval tracking per payment method
     const methodBucket =
       o.payment_method === "pix"
         ? "Pix"
@@ -437,13 +564,15 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
           : o.payment_method === "credit_card" || o.payment_method === "debit_card"
             ? "Cartão"
             : null;
-    if (methodBucket) {
+    if (methodBucket && !seenApprovalCheckouts.has(`${methodBucket}:${checkoutKey}:${o.status}`)) {
+      seenApprovalCheckouts.add(`${methodBucket}:${checkoutKey}:${o.status}`);
       approvalBuckets[methodBucket].total += 1;
       if (o.status === "approved") approvalBuckets[methodBucket].approved += 1;
     }
 
     if (o.status === "approved") {
-      approvedCount += 1;
+      const isFirstCheckoutRow = !approvedCheckouts.has(checkoutKey);
+      approvedCheckouts.add(checkoutKey);
       netRevenue += net;
       grossRevenue += gross;
 
@@ -451,11 +580,40 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
       const hRaw = Number(hourFmt.format(dt));
       const h = Number.isFinite(hRaw) ? hRaw % 24 : 0;
       hourlyRev[h] += net;
-      hourlySales[h] += 1;
 
       const wd = WEEKDAY_IDX[weekdayFmt.format(dt)] ?? 0;
-      weekdayMap[wd].sales += 1;
       weekdayMap[wd].revenue += net;
+
+      if (isFirstCheckoutRow && !seenApprovedHourlyCheckouts.has(checkoutKey)) {
+        seenApprovedHourlyCheckouts.add(checkoutKey);
+        hourlySales[h] += 1;
+        weekdayMap[wd].sales += 1;
+
+        const src = o.utm_source || "Direto / Sem UTM";
+        const prevSrc = sourceMap.get(src) ?? { count: 0, revenue: 0 };
+        sourceMap.set(src, {
+          count: prevSrc.count + 1,
+          revenue: prevSrc.revenue + net,
+        });
+
+        if (o.payment_method in paymentCounts) {
+          const pm = o.payment_method as keyof typeof paymentCounts;
+          paymentCounts[pm].count += 1;
+          paymentCounts[pm].amount += net;
+        }
+      } else {
+        // Still attribute Order Bump revenue to source & payment method
+        const src = o.utm_source || "Direto / Sem UTM";
+        const prevSrc = sourceMap.get(src) ?? { count: 0, revenue: 0 };
+        sourceMap.set(src, {
+          count: prevSrc.count,
+          revenue: prevSrc.revenue + net,
+        });
+        if (o.payment_method in paymentCounts) {
+          const pm = o.payment_method as keyof typeof paymentCounts;
+          paymentCounts[pm].amount += net;
+        }
+      }
 
       const pName = o.product_name || "Produto sem nome";
       const prevProd = productMap.get(pName) ?? { count: 0, revenue: 0 };
@@ -463,31 +621,27 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
         count: prevProd.count + 1,
         revenue: prevProd.revenue + net,
       });
-
-      const src = o.utm_source || "Direto / Sem UTM";
-      const prevSrc = sourceMap.get(src) ?? { count: 0, revenue: 0 };
-      sourceMap.set(src, {
-        count: prevSrc.count + 1,
-        revenue: prevSrc.revenue + net,
-      });
-
-      if (o.payment_method in paymentCounts) {
-        const pm = o.payment_method as keyof typeof paymentCounts;
-        paymentCounts[pm].count += 1;
-        paymentCounts[pm].amount += net;
-      }
     } else if (o.status === "pending") {
-      pendingCount += 1;
+      pendingCheckouts.add(checkoutKey);
+      pendingItemsCount += 1;
       pendingAmount += net;
+      pendingGrossAmount += gross;
     } else if (o.status === "refunded") {
-      refundedCount += 1;
+      refundedCheckouts.add(checkoutKey);
+      refundedItemsCount += 1;
       refundedAmount += net;
     } else if (o.status === "chargeback") {
-      chargebackCount += 1;
+      chargebackCheckouts.add(checkoutKey);
     }
   }
 
-  // Taxes & expenses calculation (starts at 0 when no active rows exist)
+  const approvedCount = approvedCheckouts.size;
+  const pendingCount = pendingCheckouts.size;
+  const refundedCount = refundedCheckouts.size;
+  const chargebackCount = chargebackCheckouts.size;
+  const totalCheckouts = allCheckouts.size;
+
+  // Taxes & expenses calculation
   let salesTax = 0;
   let metaTax = 0;
   let gatewayFees = 0;
@@ -520,17 +674,14 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
   const totalDeductions =
     salesTax + metaTax + gatewayFees + productCosts + additionalExpenses;
 
-  // Rule: Lucro = Faturamento Líquido - Gastos com anúncios - (taxas/despesas ativas)
   const profit = netRevenue - spend - totalDeductions;
   const roas = safeDiv(netRevenue, spend);
   const roi = safeDiv(profit, spend) * 100;
   const margin = safeDiv(profit, netRevenue) * 100;
   const cpa = safeDiv(spend, approvedCount);
-  const totalOrders = orders.length;
-  const refundRate = safeDiv(refundedCount, totalOrders) * 100;
-  const chargebackRate = safeDiv(chargebackCount, totalOrders) * 100;
+  const refundRate = safeDiv(refundedCount, totalCheckouts) * 100;
+  const chargebackRate = safeDiv(chargebackCount, totalCheckouts) * 100;
 
-  // Build hourly series (bar + cumulative)
   const hourlyBar: HourlyPoint[] = [];
   const hourlyCumulative: HourlyPoint[] = [];
   let cumRev = 0;
@@ -565,10 +716,15 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
     revenue: weekdayMap[idx].revenue,
   }));
 
+  const initiatedCheckouts = new Set<string>([
+    ...approvedCheckouts,
+    ...pendingCheckouts,
+  ]);
+
   return {
     hasAnyData: true,
     filterOptions: {
-      accounts,
+      accounts: accountOptions,
       sources: Array.from(sourcesSet).sort(),
       platforms: ["hotmart", "kiwify", "kirvano", "cakto", "mercadopago"],
       products: Array.from(productsSet).sort(),
@@ -583,10 +739,19 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
       salesByProduct: Array.from(productMap.entries())
         .map(([name, v]) => ({ name, ...v }))
         .sort((a, b) => b.revenue - a.revenue),
-      pendingSales: { count: pendingCount, amount: pendingAmount },
+      pendingSales: {
+        count: pendingCount,
+        itemsCount: pendingItemsCount,
+        amount: pendingAmount,
+        grossAmount: pendingGrossAmount,
+      },
       roi,
       productCosts,
-      refundedSales: { count: refundedCount, amount: refundedAmount },
+      refundedSales: {
+        count: refundedCount,
+        itemsCount: refundedItemsCount,
+        amount: refundedAmount,
+      },
       margin,
       additionalExpenses,
       salesTax,
@@ -601,7 +766,7 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
       clicks,
       pageViews,
       ics,
-      initiatedSales: approvedCount + pendingCount,
+      initiatedSales: initiatedCheckouts.size,
       approvedSales: approvedCount,
     },
     hourlyCumulative,

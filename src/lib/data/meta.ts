@@ -2,6 +2,15 @@ import "server-only";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { resolveResumoFilters, type ResumoPeriod } from "@/lib/data/resumo";
+import {
+  loadDashboardAdAccounts,
+  resolveActiveDashboard,
+} from "@/lib/data/active-dashboard";
+import { extractTestShortId } from "@/lib/tracking/sck";
+import {
+  repairHotmartOrdersForUser,
+  rootCheckoutKey,
+} from "@/lib/webhooks/normalize";
 
 export type MetaLevel = "accounts" | "campaigns" | "adsets" | "ads";
 
@@ -79,10 +88,6 @@ export function resolveMetaFilters(
   };
 }
 
-/**
- * Matches an order UTM value (which may be "Name|ID", "Name", or "ID")
- * against a Meta entity's name and external ID.
- */
 function utmMatches(
   utmValue: string | null,
   entityName: string | null,
@@ -97,14 +102,6 @@ function utmMatches(
   const id = entityId?.trim().toLowerCase();
   return parts.some((p) => (name && p === name) || (id && p === id));
 }
-
-type AccountDb = {
-  id: string;
-  account_id: string;
-  name: string;
-  status: string;
-  last_sync_at: string | null;
-};
 
 type MetricDb = {
   ad_account_id: string;
@@ -125,11 +122,18 @@ type MetricDb = {
 };
 
 type OrderDb = {
+  external_order_id: string;
+  platform: string;
   product_name: string;
+  gross_amount: number;
   net_amount: number;
   utm_campaign: string | null;
   utm_medium: string | null;
   utm_content: string | null;
+  utm_term?: string | null;
+  sck?: string | null;
+  xcod?: string | null;
+  dashboard_id?: string | null;
 };
 
 const safeDiv = (a: number, b: number) => (b === 0 ? 0 : a / b);
@@ -174,49 +178,133 @@ export async function getMetaPageData(
   if (!isSupabaseConfigured) return empty;
   const supabase = await createClient();
 
-  const { data: accountsRaw, error: accErr } = await supabase
-    .from("ad_accounts")
-    .select("id,account_id,name,status,last_sync_at")
-    .eq("platform", "meta")
-    .order("name", { ascending: true });
+  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(supabase);
+  const { accounts: dashboardAccounts, notMigrated } = await loadDashboardAdAccounts(
+    supabase,
+    activeDashboardId,
+    isDefaultDashboard,
+  );
 
-  if (accErr || !accountsRaw) return empty;
-  const accounts = accountsRaw as AccountDb[];
+  if (notMigrated) return empty;
+  const accounts = dashboardAccounts.filter((a) => a.platform === "meta");
 
   const fromIso = `${filters.from}T00:00:00-03:00`;
   const toIso = `${filters.to}T23:59:59.999-03:00`;
 
-  let metricsQuery = supabase
-    .from("meta_metrics")
-    .select(
-      "ad_account_id,date,campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,status,budget,spend,impressions,link_clicks,landing_page_views,created_at",
-    )
-    .gte("date", filters.from)
-    .lte("date", filters.to);
+  const validAccountIds = accounts
+    .filter((a) => filters.conta === "all" || a.id === filters.conta)
+    .map((a) => a.id);
 
-  if (filters.conta !== "all") {
-    metricsQuery = metricsQuery.eq("ad_account_id", filters.conta);
-  } else if (accounts.length > 0) {
-    metricsQuery = metricsQuery.in(
-      "ad_account_id",
-      accounts.map((a) => a.id),
-    );
+  const metricsPromise =
+    validAccountIds.length === 0
+      ? Promise.resolve({ data: [] as MetricDb[], error: null })
+      : supabase
+          .from("meta_metrics")
+          .select(
+            "ad_account_id,date,campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,status,budget,spend,impressions,link_clicks,landing_page_views,created_at",
+          )
+          .gte("date", filters.from)
+          .lte("date", filters.to)
+          .in("ad_account_id", validAccountIds);
+
+  const buildOrdersQuery = (withDashboardCol: boolean) => {
+    const cols = withDashboardCol
+      ? "external_order_id,platform,product_name,gross_amount,net_amount,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,dashboard_id"
+      : "external_order_id,platform,product_name,gross_amount,net_amount,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod";
+    let q = supabase
+      .from("sales_orders")
+      .select(cols)
+      .eq("status", "approved")
+      .gte("created_at", fromIso)
+      .lte("created_at", toIso);
+    if (filters.produto !== "all") {
+      q = q.eq("product_name", filters.produto);
+    }
+    return q;
+  };
+
+  const [metricsRes, initialOrdersRes, webhooksRes, testsRes] = await Promise.all([
+    metricsPromise,
+    buildOrdersQuery(true),
+    supabase.from("webhooks_config").select("platform,dashboard_id"),
+    supabase
+      .from("tracking_tests")
+      .select("id,details")
+      .order("created_at", { ascending: false })
+      .limit(60),
+  ]);
+
+  let ordersRes = initialOrdersRes;
+  let hasOrdersDashboardCol = true;
+  if (ordersRes.error && ordersRes.error.message.includes("dashboard_id")) {
+    hasOrdersDashboardCol = false;
+    ordersRes = await buildOrdersQuery(false);
   }
 
-  let ordersQuery = supabase
-    .from("sales_orders")
-    .select("product_name,net_amount,utm_campaign,utm_medium,utm_content")
-    .eq("status", "approved")
-    .gte("created_at", fromIso)
-    .lte("created_at", toIso);
-
-  if (filters.produto !== "all") {
-    ordersQuery = ordersQuery.eq("product_name", filters.produto);
-  }
-
-  const [metricsRes, ordersRes] = await Promise.all([metricsQuery, ordersQuery]);
   const metrics = (metricsRes.data ?? []) as MetricDb[];
-  const orders = (ordersRes.data ?? []) as OrderDb[];
+  let rawOrders = (ordersRes.data ?? []) as unknown as OrderDb[];
+
+  const hasSuspectHotmartOrder = rawOrders.some(
+    (o) =>
+      o.platform === "hotmart" &&
+      Number(o.gross_amount ?? 0) > 0 &&
+      Number(o.net_amount ?? 0) > 0 &&
+      Number(o.net_amount ?? 0) <= Number(o.gross_amount ?? 0) * 0.45,
+  );
+  if (hasSuspectHotmartOrder) {
+    const fixed = await repairHotmartOrdersForUser(supabase);
+    if (fixed > 0) {
+      const refreshed = await buildOrdersQuery(hasOrdersDashboardCol);
+      if (refreshed.data) {
+        rawOrders = refreshed.data as unknown as OrderDb[];
+      }
+    }
+  }
+
+  const webhookRows = (webhooksRes.data ?? []) as {
+    platform: string;
+    dashboard_id?: string | null;
+  }[];
+  const hasAnyDashboardWebhooks = webhookRows.some((w) => Boolean(w.dashboard_id));
+  const platformsOnActive = new Set(
+    webhookRows
+      .filter(
+        (w) =>
+          w.dashboard_id === activeDashboardId ||
+          (isDefaultDashboard && !w.dashboard_id),
+      )
+      .map((w) => w.platform),
+  );
+  const platformsOnOthers = new Set(
+    webhookRows
+      .filter((w) => w.dashboard_id && w.dashboard_id !== activeDashboardId)
+      .map((w) => w.platform),
+  );
+
+  const testDashboardByShortId = new Map<string, string>();
+  for (const t of testsRes.data ?? []) {
+    const det = (t.details ?? {}) as Record<string, unknown>;
+    if (typeof det.dashboard_id === "string" && det.dashboard_id) {
+      testDashboardByShortId.set(String(t.id).slice(0, 8).toLowerCase(), det.dashboard_id);
+    }
+  }
+
+  const orders = rawOrders.filter((o) => {
+    if (!activeDashboardId) return true;
+    if (o.dashboard_id) {
+      return o.dashboard_id === activeDashboardId;
+    }
+    const shortId = extractTestShortId(o.utm_term, o.sck, o.xcod);
+    if (shortId && testDashboardByShortId.has(shortId)) {
+      return testDashboardByShortId.get(shortId) === activeDashboardId;
+    }
+    if (hasAnyDashboardWebhooks) {
+      if (!platformsOnActive.has(o.platform) && platformsOnOthers.has(o.platform)) {
+        return false;
+      }
+    }
+    return true;
+  });
 
   const products = Array.from(
     new Set(orders.map((o) => o.product_name).filter(Boolean)),
@@ -226,7 +314,6 @@ export async function getMetaPageData(
     accounts.map((a) => [a.id, a.last_sync_at]),
   );
 
-  // Build maps for each level
   type Accumulator = {
     id: string;
     externalId: string;
@@ -334,32 +421,34 @@ export async function getMetaPageData(
     utmField: "utm_campaign" | "utm_medium" | "utm_content",
   ): MetaTableRow[] =>
     Array.from(map.values()).map((item) => {
-      let sales = 0;
+      const matchedCheckouts = new Set<string>();
       let revenue = 0;
       for (const o of orders) {
         if (utmMatches(o[utmField], item.name, item.externalId)) {
-          sales += 1;
+          matchedCheckouts.add(rootCheckoutKey(o.platform, o.external_order_id));
           revenue += Number(o.net_amount ?? 0);
         }
       }
-      return finalizeRow({ ...item, sales, revenue });
+      return finalizeRow({ ...item, sales: matchedCheckouts.size, revenue });
     });
 
   const accountRows: MetaTableRow[] = Array.from(accMap.values()).map((acc) => {
-    let sales = 0;
+    const matchedCheckouts = new Set<string>();
     let revenue = 0;
     for (const o of orders) {
-      const matched = Array.from(acc.entityNames).some((name) =>
-        utmMatches(o.utm_campaign, name, null),
-      ) || Array.from(acc.entityIds).some((id) =>
-        utmMatches(o.utm_campaign, null, id),
-      );
+      const matched =
+        Array.from(acc.entityNames).some((name) =>
+          utmMatches(o.utm_campaign, name, null),
+        ) ||
+        Array.from(acc.entityIds).some((id) =>
+          utmMatches(o.utm_campaign, null, id),
+        );
       if (matched) {
-        sales += 1;
+        matchedCheckouts.add(rootCheckoutKey(o.platform, o.external_order_id));
         revenue += Number(o.net_amount ?? 0);
       }
     }
-    return finalizeRow({ ...acc, sales, revenue });
+    return finalizeRow({ ...acc, sales: matchedCheckouts.size, revenue });
   });
 
   const filterList = (rows: MetaTableRow[]) =>
@@ -375,11 +464,12 @@ export async function getMetaPageData(
       return true;
     });
 
-  const latestSync = accounts
-    .map((a) => a.last_sync_at)
-    .filter((v): v is string => Boolean(v))
-    .sort()
-    .pop() ?? null;
+  const latestSync =
+    accounts
+      .map((a) => a.last_sync_at)
+      .filter((v): v is string => Boolean(v))
+      .sort()
+      .pop() ?? null;
 
   return {
     filters,
