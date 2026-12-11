@@ -203,7 +203,7 @@ export async function POST(request: Request) {
           access_token: accessToken || null,
           profile_name: profileName,
           dashboard_id: dashboardId,
-          selected: true,
+          selected: false,
           status: "active",
         },
         { onConflict: "user_id,platform,account_id" },
@@ -216,27 +216,19 @@ export async function POST(request: Request) {
   }
 
   if (action === "select_ad_account") {
-    const id = String(body.id ?? "");
-    const selected = Boolean(body.selected);
-    const { error } = await supabase
-      .from("ad_accounts")
-      .update({ selected })
-      .eq("id", id)
-      .eq("user_id", user.id);
-    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-    return NextResponse.json({ ok: true });
-  }
+    const id = String(body.id ?? "").trim();
+    const dashboardId = String(body.dashboard_id ?? "").trim();
+    if (!id || !dashboardId) {
+      return NextResponse.json({ ok: false, error: "Informe o dashboard e a conta de anúncios." }, { status: 400 });
+    }
 
-  if (action === "select_all_accounts") {
-    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
-    const selected = Boolean(body.selected);
-    if (ids.length > 0) {
-      const { error } = await supabase
-        .from("ad_accounts")
-        .update({ selected })
-        .in("id", ids)
-        .eq("user_id", user.id);
-      if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    const { data: selected, error } = await supabase.rpc("select_dashboard_meta_account", {
+      p_dashboard_id: dashboardId,
+      p_account_id: id,
+    });
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    if (!selected) {
+      return NextResponse.json({ ok: false, error: "Conta Meta indisponível neste dashboard." }, { status: 404 });
     }
     return NextResponse.json({ ok: true });
   }

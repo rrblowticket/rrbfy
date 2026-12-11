@@ -102,22 +102,21 @@ export async function loadDashboardAdAccounts(
     scoped = rows.filter(
       (a) =>
         a.dashboard_id === activeDashboardId ||
-        (isDefaultDashboard && !a.dashboard_id),
+        (isDefaultDashboard && !a.dashboard_id && a.platform !== "meta"),
     );
   }
 
-  let enabled: RawAcc[];
+  const otherAccounts = scoped.filter((a) => a.platform !== "meta");
+  let enabled = otherAccounts.filter((a) => a.status === "active");
   if (hasExtraCols) {
-    if (scoped.some((a) => a.selected === true)) {
-      enabled = scoped.filter((a) => a.selected === true);
-    } else if (scoped.length === 1 && scoped[0].status === "active") {
-      enabled = scoped;
-    } else {
-      enabled = [];
-    }
-  } else {
-    enabled = scoped.filter((a) => a.status === "active");
+    const selected = otherAccounts.filter((a) => a.selected === true);
+    if (selected.length > 0 || otherAccounts.length !== 1) enabled = selected;
   }
+
+  const selectedMeta = hasExtraCols && activeDashboardId
+    ? scoped.filter((a) => a.platform === "meta" && a.selected === true)
+    : [];
+  if (selectedMeta.length === 1) enabled.push(selectedMeta[0]);
 
   return {
     accounts: enabled.map((a) => ({

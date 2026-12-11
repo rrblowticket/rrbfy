@@ -136,46 +136,6 @@ export async function POST(request: Request) {
     }
   }
 
-  // Fallback: variáveis de ambiente META_ACCESS_TOKEN e META_AD_ACCOUNT_ID apenas se não houver contas Meta no dashboard
-  const metaAccountsCount = dashboardAccounts.filter((a) => a.platform === "meta").length;
-  if (accountsToSync.length === 0 && metaAccountsCount === 0) {
-    const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
-    const envAccountIds = (process.env.META_AD_ACCOUNT_ID ?? "")
-      .split(",")
-      .map(normalizeAccountId)
-      .filter(Boolean);
-
-    if (!envToken || envAccountIds.length === 0) {
-      return NextResponse.json({
-        ok: true,
-        syncedAccounts: 0,
-        syncedRows: 0,
-        syncedAt: new Date().toISOString(),
-        message:
-          "Nenhuma conta Meta Ads selecionada neste dashboard. Ative uma conta em Integrações.",
-      });
-    }
-
-    for (const extId of envAccountIds) {
-      const { data: existing } = await supabase
-        .from("ad_accounts")
-        .select("id,account_id,name")
-        .eq("user_id", user.id)
-        .eq("platform", "meta")
-        .eq("account_id", extId)
-        .maybeSingle();
-
-      if (existing) {
-        accountsToSync.push({
-          id: existing.id,
-          account_id: extId,
-          name: existing.name,
-          access_token: envToken,
-        });
-      }
-    }
-  }
-
   if (accountsToSync.length === 0) {
     return NextResponse.json({
       ok: true,

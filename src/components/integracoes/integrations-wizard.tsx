@@ -26,7 +26,6 @@ import { useDashboards } from "@/components/providers/dashboard-provider";
 import { LogoMark } from "@/components/brand/logo";
 import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { PixelPanel, type PixelConfigItem } from "./pixel-panel";
 import { TestsPanel } from "./tests-panel";
 import { cn } from "@/lib/utils";
@@ -132,6 +131,11 @@ function useOrigin() {
 
 export function IntegrationsWizard() {
   const { current } = useDashboards();
+  return <DashboardIntegrationsWizard key={current?.id} />;
+}
+
+function DashboardIntegrationsWizard() {
+  const { current } = useDashboards();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const origin = useOrigin();
@@ -144,6 +148,11 @@ export function IntegrationsWizard() {
   const [utmsConfirmed, setUtmsConfirmed] = useState(false);
 
   const [accounts, setAccounts] = useState<AdAccountItem[]>([]);
+  const [savingAccount, setSavingAccount] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
+  const metaAccounts = accounts.filter((account) => account.platform === "meta");
+  const selectedMetaAccounts = metaAccounts.filter((account) => account.selected);
+  const trackedAccountId = selectedMetaAccounts.length === 1 ? selectedMetaAccounts[0].id : "";
   const [webhooks, setWebhooks] = useState<WebhookItem[]>([]);
   const [pixels, setPixels] = useState<PixelConfigItem[]>([]);
 
@@ -326,35 +335,35 @@ export function IntegrationsWizard() {
     await loadAll();
   }
 
-  async function toggleSelectAccount(acc: AdAccountItem) {
-    setAccounts((prev) =>
-      prev.map((a) => (a.id === acc.id ? { ...a, selected: !acc.selected } : a)),
-    );
-    await fetch("/api/integrations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "select_ad_account",
-        id: acc.id,
-        selected: !acc.selected,
-      }),
-    });
-  }
-
-  async function toggleAllAccounts(groupAccounts: AdAccountItem[], selected: boolean) {
-    const ids = groupAccounts.map((a) => a.id);
-    setAccounts((prev) =>
-      prev.map((a) => (ids.includes(a.id) ? { ...a, selected } : a)),
-    );
-    await fetch("/api/integrations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "select_all_accounts",
-        ids,
-        selected,
-      }),
-    });
+  async function selectTrackedAccount(id: string) {
+    if (!current?.id || !id) return;
+    setSavingAccount(true);
+    setAccountError(null);
+    try {
+      const res = await fetch("/api/integrations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "select_ad_account",
+          dashboard_id: current.id,
+          id,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error ?? "Não foi possível salvar a conta de anúncios.");
+      }
+      setAccounts((previous) =>
+        previous.map((account) =>
+          account.platform === "meta" ? { ...account, selected: account.id === id } : account,
+        ),
+      );
+      setDiagAccountId(id);
+    } catch (error) {
+      setAccountError(error instanceof Error ? error.message : "Erro ao salvar a conta de anúncios.");
+    } finally {
+      setSavingAccount(false);
+    }
   }
 
   async function saveWebhook() {
@@ -682,17 +691,17 @@ export function IntegrationsWizard() {
             description="Autorize seu perfil do Facebook (inclusive via navegador multi-login como Dolphin Anty) e selecione a conta de anúncios."
             action={
               <div className="flex items-center gap-2">
-                <Button variant="secondary" size="sm" onClick={() => loadAll()}>
+                <Button variant="secondary" size="sm" disabled={savingAccount} onClick={() => loadAll(false)}>
                   <RefreshCw /> Atualizar
                 </Button>
-                <Button size="sm" onClick={openMetaModal}>
+                <Button size="sm" disabled={savingAccount} onClick={openMetaModal}>
                   <Plus /> Adicionar perfil
                 </Button>
               </div>
             }
           />
           <div className="space-y-5 p-5">
-            {accounts.length === 0 ? (
+            {metaAccounts.length === 0 ? (
               <div className="rounded-xl border border-dashed border-line bg-app/60 p-8 text-center">
                 <Megaphone className="mx-auto mb-2 size-7 text-primary" />
                 <p className="text-sm font-medium text-fg">
@@ -704,20 +713,40 @@ export function IntegrationsWizard() {
               </div>
             ) : (
               <div className="space-y-4">
-                <p className="text-xs font-medium text-muted">
-                  Escolha suas contas de anúncio da Meta:
-                </p>
+                <div className="space-y-2">
+                  <label htmlFor="meta-tracked-account" className="block text-sm font-medium text-fg">
+                    Conta de anúncios a rastrear neste dashboard
+                  </label>
+                  <select
+                    id="meta-tracked-account"
+                    className="input w-full max-w-lg"
+                    value={trackedAccountId}
+                    disabled={loading || savingAccount}
+                    onChange={(event) => void selectTrackedAccount(event.target.value)}
+                  >
+                    <option value="" disabled>Selecione uma conta</option>
+                    {metaAccounts.map((account) => (
+                      <option key={account.id} value={account.id}>
+                        {account.name} · ID {account.account_id}
+                      </option>
+                    ))}
+                  </select>
+                  {selectedMetaAccounts.length > 1 && (
+                    <p className="text-xs text-muted">
+                      Há várias contas marcadas. Escolha uma para retomar a sincronização da Meta.
+                    </p>
+                  )}
+                  {savingAccount && <p role="status" className="text-xs text-muted">Salvando seleção…</p>}
+                  {accountError && <p role="alert" className="text-xs text-negative">{accountError}</p>}
+                </div>
                 {Object.entries(
-                  accounts.reduce<Record<string, AdAccountItem[]>>((acc, item) => {
+                  metaAccounts.reduce<Record<string, AdAccountItem[]>>((acc, item) => {
                     const group = item.profile_name || "Perfil Meta Conectado";
                     if (!acc[group]) acc[group] = [];
                     acc[group].push(item);
                     return acc;
                   }, {}),
                 ).map(([profileName, groupAccounts]) => {
-                  const allSelected =
-                    groupAccounts.length > 0 &&
-                    groupAccounts.every((a) => a.selected);
                   return (
                     <div
                       key={profileName}
@@ -730,16 +759,6 @@ export function IntegrationsWizard() {
                             ({groupAccounts.length})
                           </span>
                         </span>
-                        <div className="flex items-center gap-2.5">
-                          <span className="text-xs text-muted">Ativar todas:</span>
-                          <Switch
-                            label={`Ativar todas as contas de ${profileName}`}
-                            checked={allSelected}
-                            onCheckedChange={(checked) =>
-                              toggleAllAccounts(groupAccounts, checked)
-                            }
-                          />
-                        </div>
                       </div>
 
                       <div className="divide-y divide-line">
@@ -767,13 +786,9 @@ export function IntegrationsWizard() {
                               </p>
                             </div>
                             <div className="flex items-center gap-3">
-                              <Switch
-                                label={`Selecionar conta ${acc.name}`}
-                                checked={acc.selected}
-                                onCheckedChange={() => toggleSelectAccount(acc)}
-                              />
                               <button
                                 type="button"
+                                disabled={loading || savingAccount}
                                 onClick={() => deleteItem("account", acc.id)}
                                 aria-label={`Remover ${acc.name}`}
                                 className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
