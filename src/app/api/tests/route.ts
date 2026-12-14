@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { extractTestShortId } from "@/lib/tracking/sck";
+import { syncHotmartSalesForUser } from "@/lib/webhooks/hotmart-sync";
 
 export async function GET(request: Request) {
   if (!isSupabaseConfigured) {
@@ -33,6 +34,13 @@ export async function GET(request: Request) {
 
   const pendingIds = list.filter((t) => t.status === "pending").map((t) => t.id);
   if (pendingIds.length > 0) {
+    if (list.some((t) => t.status === "pending" && t.platform === "hotmart")) {
+      await syncHotmartSalesForUser(supabase, user.id, {
+        daysBack: 2,
+        throttleMs: 8000,
+      }).catch(() => null);
+    }
+
     const { data: testOrders } = await supabase
       .from("sales_orders")
       .select("id,utm_term,utm_campaign,sck,xcod,platform,created_at")

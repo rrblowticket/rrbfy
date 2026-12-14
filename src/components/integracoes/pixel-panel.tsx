@@ -1,7 +1,17 @@
 "use client";
 
 import { useState } from "react";
-import { Check, CheckCircle2, Code2, Copy, Loader2, Plus, Trash2, X } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  Code2,
+  Copy,
+  Loader2,
+  Pencil,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react";
 import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 
@@ -17,6 +27,14 @@ export type PixelConfigItem = {
   test_event_code: string | null;
   delivery_method: "browser" | "server" | "both";
   domain_verified: boolean;
+  nickname?: string | null;
+  lead_enabled?: boolean;
+  atc_enabled?: boolean;
+  ic_enabled?: boolean;
+  ic_rule_type?: string;
+  ic_button_text?: string;
+  purchase_send_mode?: string;
+  purchase_value_mode?: string;
 };
 
 function CopyBtn({ text, label = "Copiar" }: { text: string; label?: string }) {
@@ -50,6 +68,7 @@ export function PixelPanel({
   onReload: () => Promise<void>;
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [editingPixelId, setEditingPixelId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -79,6 +98,62 @@ export function PixelPanel({
   const pixelScriptFor = (id: string) =>
     `<script src="${origin || "https://rrbfyutm.vercel.app"}/api/pixel.js?id=${id}" async></script>`;
 
+  function openAddDrawer() {
+    setError(null);
+    setEditingPixelId(null);
+    setName("");
+    setMetaPixels([]);
+    setPixelInput("");
+    setTokenInput("");
+    setNicknameInput("");
+    setLeadEnabled(false);
+    setAtcEnabled(false);
+    setIcEnabled(true);
+    setIcRuleType("contains_text");
+    setIcButtonTexts(["QUERO APROVEITAR"]);
+    setIcButtonDraft("");
+    setPurchaseSendMode("approved_only");
+    setPurchaseValueMode("sale_value");
+    setProductName("");
+    setDeliveryMethod("both");
+    setDrawerOpen(true);
+  }
+
+  function openEditDrawer(p: PixelConfigItem) {
+    setError(null);
+    setEditingPixelId(p.id);
+    setName(p.name);
+    const ids = p.pixel_id
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setMetaPixels(
+      ids.map((pixelId, idx) => ({
+        pixelId,
+        token: "",
+        nickname: idx === 0 ? p.nickname ?? "" : "",
+      })),
+    );
+    setPixelInput("");
+    setTokenInput("");
+    setNicknameInput(p.nickname ?? "");
+    setLeadEnabled(Boolean(p.lead_enabled));
+    setAtcEnabled(Boolean(p.atc_enabled));
+    setIcEnabled(p.ic_enabled !== false);
+    setIcRuleType(p.ic_rule_type || "contains_text");
+    const parsedButtons = (p.ic_button_text || "QUERO APROVEITAR")
+      .split(/[|\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setIcButtonTexts(parsedButtons.length > 0 ? parsedButtons : ["QUERO APROVEITAR"]);
+    setIcButtonDraft("");
+    setPurchaseSendMode(p.purchase_send_mode || "approved_only");
+    setPurchaseValueMode(p.purchase_value_mode || "sale_value");
+    setProductName(p.product_name ?? "");
+    setDeliveryMethod(p.delivery_method || "both");
+    setDrawerOpen(true);
+  }
+
   function confirmMetaPixelChip() {
     if (!pixelInput.trim()) return;
     setMetaPixels((prev) => [
@@ -105,12 +180,22 @@ export function PixelPanel({
 
   async function onSavePixel() {
     setError(null);
-    const list =
-      metaPixels.length > 0
-        ? metaPixels
-        : pixelInput.trim()
-          ? [{ pixelId: pixelInput.trim(), token: tokenInput.trim(), nickname: nicknameInput.trim() }]
-          : [];
+    const rawList = [
+      ...metaPixels,
+      ...(pixelInput.trim()
+        ? [
+            {
+              pixelId: pixelInput.trim(),
+              token: tokenInput.trim(),
+              nickname: nicknameInput.trim(),
+            },
+          ]
+        : []),
+    ];
+    const list = rawList.filter(
+      (item, idx, arr) =>
+        arr.findIndex((x) => x.pixelId === item.pixelId) === idx,
+    );
 
     if (!name.trim()) {
       setError("Informe o Nome do Pixel.");
@@ -125,16 +210,19 @@ export function PixelPanel({
       ? Array.from(new Set([...icButtonTexts, icButtonDraft.trim()]))
       : icButtonTexts;
 
+    const isEditing = Boolean(editingPixelId);
     setSaving(true);
     const res = await fetch("/api/integrations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        action: "create_pixel",
+        action: isEditing ? "update_pixel" : "create_pixel",
+        ...(isEditing ? { id: editingPixelId } : {}),
         name: name.trim(),
         pixel_id: list.map((p) => p.pixelId).join(","),
-        access_token: list.find((p) => p.token)?.token ?? "",
-        nickname: list[0]?.nickname ?? "",
+        access_token:
+          tokenInput.trim() || list.find((p) => p.token)?.token || "",
+        nickname: list[0]?.nickname || nicknameInput.trim() || "",
         product_name: productName.trim() || null,
         delivery_method: deliveryMethod,
         dashboard_id: dashboardId,
@@ -158,12 +246,18 @@ export function PixelPanel({
     setSaving(false);
 
     if (!res.ok || !json.ok || !json.pixel) {
-      setError(json.error ?? "Erro ao criar Pixel.");
+      setError(
+        json.error ??
+          (isEditing ? "Erro ao atualizar Pixel." : "Erro ao criar Pixel."),
+      );
       return;
     }
 
     setDrawerOpen(false);
-    setCreatedPixelId(json.pixel.id);
+    setEditingPixelId(null);
+    if (!isEditing) {
+      setCreatedPixelId(json.pixel.id);
+    }
     setName("");
     setMetaPixels([]);
     setPixelInput("");
@@ -179,21 +273,19 @@ export function PixelPanel({
     await onReload();
   }
 
+  const editingCurrent = editingPixelId
+    ? pixels.find((p) => p.id === editingPixelId) ?? null
+    : null;
+
   return (
     <div className="space-y-4">
       <Card>
         <CardHeader
           title="Utilize Pixels para aumentar a inteligência das campanhas"
-          description="Cada dashboard possui um único script de Pixel próprio. Você pode visualizar o código ou excluir para gerar outro."
+          description="Cada dashboard possui um único script de Pixel próprio. Você pode editar as regras sem trocar o código instalado na página."
           action={
             pixels.length === 0 ? (
-              <Button
-                size="sm"
-                onClick={() => {
-                  setError(null);
-                  setDrawerOpen(true);
-                }}
-              >
+              <Button size="sm" onClick={openAddDrawer}>
                 <Plus /> Adicionar Pixel
               </Button>
             ) : null
@@ -231,6 +323,13 @@ export function PixelPanel({
                       <Button
                         variant="secondary"
                         size="sm"
+                        onClick={() => openEditDrawer(p)}
+                      >
+                        <Pencil /> Editar
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
                         onClick={() => setCreatedPixelId(p.id)}
                       >
                         <Code2 /> Ver código
@@ -251,7 +350,7 @@ export function PixelPanel({
         </div>
       </Card>
 
-      {/* Drawer lateral: Adicionar Pixel */}
+      {/* Drawer lateral: Adicionar / Editar Pixel */}
       {drawerOpen && (
         <div
           role="dialog"
@@ -260,10 +359,15 @@ export function PixelPanel({
         >
           <div className="flex h-full w-full max-w-md flex-col border-l border-line bg-surface shadow-2xl">
             <div className="flex items-center justify-between border-b border-line px-5 py-4">
-              <h2 className="text-base font-semibold text-fg">Adicionar Pixel</h2>
+              <h2 className="text-base font-semibold text-fg">
+                {editingPixelId ? "Editar Pixel" : "Adicionar Pixel"}
+              </h2>
               <button
                 type="button"
-                onClick={() => setDrawerOpen(false)}
+                onClick={() => {
+                  setDrawerOpen(false);
+                  setEditingPixelId(null);
+                }}
                 className="grid size-8 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
               >
                 <X className="size-4" />
@@ -332,7 +436,11 @@ export function PixelPanel({
                     type="password"
                     autoComplete="new-password"
                     className="input"
-                    placeholder="Cole o token da API de Conversões"
+                    placeholder={
+                      editingCurrent?.has_access_token
+                        ? `Atual (${editingCurrent.access_token_masked}) — deixe vazio para manter`
+                        : "Cole o token da API de Conversões"
+                    }
                     value={tokenInput}
                     onChange={(e) => setTokenInput(e.target.value)}
                   />
@@ -526,12 +634,18 @@ export function PixelPanel({
             </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3.5">
-              <Button variant="secondary" onClick={() => setDrawerOpen(false)}>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  setEditingPixelId(null);
+                }}
+              >
                 Fechar
               </Button>
               <Button onClick={onSavePixel} disabled={saving}>
                 {saving && <Loader2 className="animate-spin" />}
-                Salvar Pixel
+                {editingPixelId ? "Salvar alterações" : "Salvar Pixel"}
               </Button>
             </div>
           </div>

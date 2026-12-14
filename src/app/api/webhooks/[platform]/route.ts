@@ -7,6 +7,10 @@ import {
   type NormalizedOrder,
   type WebhookPlatform,
 } from "@/lib/webhooks/normalize";
+import {
+  loadOrderRoutingContext,
+  resolveOrderDashboardId,
+} from "@/lib/data/order-routing";
 
 async function sha256Hex(value: string): Promise<string> {
   const bytes = new TextEncoder().encode(value.trim().toLowerCase());
@@ -188,14 +192,57 @@ export async function POST(
     return NextResponse.json({ ok: true, status: "ignored" });
   }
 
+  type ExistingOrderRow = {
+    utm_source: string | null;
+    utm_campaign: string | null;
+    utm_medium: string | null;
+    utm_content: string | null;
+    utm_term: string | null;
+    xcod: string | null;
+    sck: string | null;
+    created_at: string;
+    dashboard_id?: string | null;
+  };
+
   // COALESCE UTMs: do not overwrite existing UTMs when an approval webhook arrives without them
-  const { data: existingOrder } = await admin
+  const initialExisting = await admin
     .from("sales_orders")
-    .select("utm_source,utm_campaign,utm_medium,utm_content,utm_term,xcod,sck")
+    .select(
+      "utm_source,utm_campaign,utm_medium,utm_content,utm_term,xcod,sck,created_at,dashboard_id",
+    )
     .eq("user_id", config.user_id)
     .eq("platform", platform)
     .eq("external_order_id", normalized.externalOrderId)
     .maybeSingle();
+
+  let existingOrder = initialExisting.data as ExistingOrderRow | null;
+  if (initialExisting.error?.message.includes("dashboard_id")) {
+    const fb = await admin
+      .from("sales_orders")
+      .select("utm_source,utm_campaign,utm_medium,utm_content,utm_term,xcod,sck,created_at")
+      .eq("user_id", config.user_id)
+      .eq("platform", platform)
+      .eq("external_order_id", normalized.externalOrderId)
+      .maybeSingle();
+    existingOrder = (fb.data as ExistingOrderRow | null) ?? null;
+  }
+
+  const mergedForRouting = {
+    platform,
+    product_name: normalized.productName,
+    utm_campaign: normalized.utmCampaign ?? existingOrder?.utm_campaign ?? null,
+    utm_term: normalized.utmTerm ?? existingOrder?.utm_term ?? null,
+    sck: normalized.sck ?? existingOrder?.sck ?? null,
+    xcod: normalized.xcod ?? existingOrder?.xcod ?? null,
+    dashboard_id: config.dashboard_id ?? existingOrder?.dashboard_id ?? null,
+  };
+  const routingCtx = await loadOrderRoutingContext(admin, config.user_id, [
+    mergedForRouting,
+  ]);
+  const resolvedDashboardId = resolveOrderDashboardId(
+    mergedForRouting,
+    routingCtx,
+  );
 
   const orderRowBase = {
     user_id: config.user_id,
@@ -213,17 +260,21 @@ export async function POST(
     utm_term: normalized.utmTerm ?? existingOrder?.utm_term ?? null,
     xcod: normalized.xcod ?? existingOrder?.xcod ?? null,
     sck: normalized.sck ?? existingOrder?.sck ?? null,
+    created_at:
+      existingOrder?.created_at ??
+      normalized.occurredAt ??
+      new Date().toISOString(),
   };
 
-  const orderPayload: Record<string, unknown> = config.dashboard_id
-    ? { ...orderRowBase, dashboard_id: config.dashboard_id }
+  const orderPayload: Record<string, unknown> = resolvedDashboardId
+    ? { ...orderRowBase, dashboard_id: resolvedDashboardId }
     : { ...orderRowBase };
 
   let { error: upsertErr } = await admin
     .from("sales_orders")
     .upsert(orderPayload, { onConflict: "user_id,platform,external_order_id" });
 
-  if (upsertErr && config.dashboard_id && upsertErr.message.includes("dashboard_id")) {
+  if (upsertErr && resolvedDashboardId && upsertErr.message.includes("dashboard_id")) {
     const retryRes = await admin
       .from("sales_orders")
       .upsert(orderRowBase, { onConflict: "user_id,platform,external_order_id" });
@@ -239,13 +290,13 @@ export async function POST(
     payload: body,
   };
 
-  const eventPayload: Record<string, unknown> = config.dashboard_id
-    ? { ...eventBase, dashboard_id: config.dashboard_id }
+  const eventPayload: Record<string, unknown> = resolvedDashboardId
+    ? { ...eventBase, dashboard_id: resolvedDashboardId }
     : { ...eventBase };
 
   const { error: evErr } = await admin.from("webhook_events").insert(eventPayload);
 
-  if (evErr && config.dashboard_id && evErr.message.includes("dashboard_id")) {
+  if (evErr && resolvedDashboardId && evErr.message.includes("dashboard_id")) {
     await admin.from("webhook_events").insert(eventBase);
   }
 

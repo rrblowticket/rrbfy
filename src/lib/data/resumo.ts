@@ -5,7 +5,10 @@ import {
   loadDashboardAdAccounts,
   resolveActiveDashboard,
 } from "@/lib/data/active-dashboard";
-import { extractTestShortId } from "@/lib/tracking/sck";
+import {
+  loadOrderRoutingContext,
+  orderBelongsToDashboard,
+} from "@/lib/data/order-routing";
 import {
   repairHotmartOrdersForUser,
   rootCheckoutKey,
@@ -266,6 +269,7 @@ type SalesOrderRow = {
   gross_amount: number;
   net_amount: number;
   utm_source: string | null;
+  utm_campaign: string | null;
   utm_term?: string | null;
   sck?: string | null;
   xcod?: string | null;
@@ -334,8 +338,8 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
 
   const buildOrdersQuery = (withDashboardCol: boolean) => {
     const cols = withDashboardCol
-      ? "external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_term,sck,xcod,created_at,dashboard_id"
-      : "external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_term,sck,xcod,created_at";
+      ? "external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_term,sck,xcod,created_at,dashboard_id"
+      : "external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_term,sck,xcod,created_at";
 
     let q = supabase
       .from("sales_orders")
@@ -355,20 +359,9 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
     return q;
   };
 
-  const webhooksPromise = supabase
-    .from("webhooks_config")
-    .select("platform,dashboard_id");
-  const testsPromise = supabase
-    .from("tracking_tests")
-    .select("id,details")
-    .order("created_at", { ascending: false })
-    .limit(60);
-
-  const [metaRes, initialOrdersRes, webhooksRes, testsRes] = await Promise.all([
+  const [metaRes, initialOrdersRes] = await Promise.all([
     metaPromise,
     buildOrdersQuery(true),
-    webhooksPromise,
-    testsPromise,
   ]);
 
   let ordersRes = initialOrdersRes;
@@ -403,51 +396,11 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
     }
   }
 
-  // Scope orders to the active dashboard cleanly
-  const webhookRows = (webhooksRes.data ?? []) as {
-    platform: string;
-    dashboard_id?: string | null;
-  }[];
-  const hasAnyDashboardWebhooks = webhookRows.some((w) => Boolean(w.dashboard_id));
-  const platformsOnActive = new Set(
-    webhookRows
-      .filter(
-        (w) =>
-          w.dashboard_id === activeDashboardId ||
-          (isDefaultDashboard && !w.dashboard_id),
-      )
-      .map((w) => w.platform),
+  // Scope orders to the active dashboard cleanly (test ID -> Meta campaign -> pixel/learned product -> stored dashboard_id)
+  const routingCtx = await loadOrderRoutingContext(supabase, undefined, rawOrders);
+  const orders = rawOrders.filter((o) =>
+    orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
   );
-  const platformsOnOthers = new Set(
-    webhookRows
-      .filter((w) => w.dashboard_id && w.dashboard_id !== activeDashboardId)
-      .map((w) => w.platform),
-  );
-
-  const testDashboardByShortId = new Map<string, string>();
-  for (const t of testsRes.data ?? []) {
-    const det = (t.details ?? {}) as Record<string, unknown>;
-    if (typeof det.dashboard_id === "string" && det.dashboard_id) {
-      testDashboardByShortId.set(String(t.id).slice(0, 8).toLowerCase(), det.dashboard_id);
-    }
-  }
-
-  const orders = rawOrders.filter((o) => {
-    if (!activeDashboardId) return true;
-    if (o.dashboard_id) {
-      return o.dashboard_id === activeDashboardId;
-    }
-    const shortId = extractTestShortId(o.utm_term, o.sck, o.xcod);
-    if (shortId && testDashboardByShortId.has(shortId)) {
-      return testDashboardByShortId.get(shortId) === activeDashboardId;
-    }
-    if (hasAnyDashboardWebhooks) {
-      if (!platformsOnActive.has(o.platform) && platformsOnOthers.has(o.platform)) {
-        return false;
-      }
-    }
-    return true;
-  });
 
   const taxes = (taxesRes.data ?? []) as TaxExpenseRow[];
   const empty = createEmptyResumo(accountOptions);

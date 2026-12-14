@@ -8,7 +8,10 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
-import { extractTestShortId } from "@/lib/tracking/sck";
+import {
+  loadOrderRoutingContext,
+  orderBelongsToDashboard,
+} from "@/lib/data/order-routing";
 import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
 import { formatCurrency } from "@/lib/utils";
 
@@ -119,15 +122,7 @@ async function PedidosList() {
         .order("created_at", { ascending: false })
         .limit(120);
 
-    const [initialRes, webhooksRes, testsRes] = await Promise.all([
-      fetchOrders(true),
-      supabase.from("webhooks_config").select("platform,dashboard_id"),
-      supabase
-        .from("tracking_tests")
-        .select("id,details")
-        .order("created_at", { ascending: false })
-        .limit(60),
-    ]);
+    const initialRes = await fetchOrders(true);
 
     let ordersRes = initialRes;
     let hasDashCol = true;
@@ -155,50 +150,10 @@ async function PedidosList() {
       }
     }
 
-    const webhookRows = (webhooksRes.data ?? []) as {
-      platform: string;
-      dashboard_id?: string | null;
-    }[];
-    const hasAnyDashboardWebhooks = webhookRows.some((w) => Boolean(w.dashboard_id));
-    const platformsOnActive = new Set(
-      webhookRows
-        .filter(
-          (w) =>
-            w.dashboard_id === activeDashboardId ||
-            (isDefaultDashboard && !w.dashboard_id),
-        )
-        .map((w) => w.platform),
+    const routingCtx = await loadOrderRoutingContext(supabase, undefined, rawOrders);
+    const filtered = rawOrders.filter((o) =>
+      orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
     );
-    const platformsOnOthers = new Set(
-      webhookRows
-        .filter((w) => w.dashboard_id && w.dashboard_id !== activeDashboardId)
-        .map((w) => w.platform),
-    );
-
-    const testDashboardByShortId = new Map<string, string>();
-    for (const t of testsRes.data ?? []) {
-      const det = (t.details ?? {}) as Record<string, unknown>;
-      if (typeof det.dashboard_id === "string" && det.dashboard_id) {
-        testDashboardByShortId.set(String(t.id).slice(0, 8).toLowerCase(), det.dashboard_id);
-      }
-    }
-
-    const filtered = rawOrders.filter((o) => {
-      if (!activeDashboardId) return true;
-      if (o.dashboard_id) {
-        return o.dashboard_id === activeDashboardId;
-      }
-      const shortId = extractTestShortId(o.utm_term, o.sck, o.xcod);
-      if (shortId && testDashboardByShortId.has(shortId)) {
-        return testDashboardByShortId.get(shortId) === activeDashboardId;
-      }
-      if (hasAnyDashboardWebhooks) {
-        if (!platformsOnActive.has(o.platform) && platformsOnOthers.has(o.platform)) {
-          return false;
-        }
-      }
-      return true;
-    });
 
     rows = filtered.map((o) => ({
       id: o.id,

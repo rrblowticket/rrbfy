@@ -31,6 +31,7 @@ export type NormalizedOrder = {
   xcod: string | null;
   sck: string | null;
   customerEmail: string | null;
+  occurredAt: string | null;
 };
 
 export const SUPPORTED_PLATFORMS = [
@@ -56,6 +57,29 @@ export function rootCheckoutKey(platform: string, externalOrderId: string): stri
   return `${platform}:${cleanId}`;
 }
 
+export function parseEpochOrIso(raw: unknown): string | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  let ms: number | null = null;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    ms = raw > 1e12 ? raw : raw > 1e9 ? raw * 1000 : null;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      ms = n > 1e12 ? n : n > 1e9 ? n * 1000 : null;
+    } else {
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed)) ms = parsed;
+    }
+  }
+  if (ms === null) return null;
+  const d = new Date(ms);
+  const year = d.getUTCFullYear();
+  if (Number.isNaN(year) || year < 2020 || year > 2035) return null;
+  return d.toISOString();
+}
+
 function mapPayment(raw: unknown): PaymentMethod {
   const s = String(raw ?? "").toLowerCase();
   if (s.includes("pix")) return "pix";
@@ -65,8 +89,9 @@ function mapPayment(raw: unknown): PaymentMethod {
   return "other";
 }
 
-function mapStatus(raw: unknown): OrderStatus | null {
-  const s = String(raw ?? "").toLowerCase();
+export function mapStatus(raw: unknown): OrderStatus | null {
+  const s = String(raw ?? "").toLowerCase().trim();
+  if (!s) return null;
   if (
     s.includes("approved") ||
     s.includes("complete") ||
@@ -79,15 +104,29 @@ function mapStatus(raw: unknown): OrderStatus | null {
     s.includes("waiting") ||
     s.includes("pending") ||
     s.includes("printed") ||
-    s.includes("generated")
+    s.includes("generated") ||
+    s.includes("under_analisys") ||
+    s.includes("under_analysis") ||
+    s.includes("processing_transaction") ||
+    s === "started" ||
+    s === "pre_order" ||
+    s.includes("delayed") ||
+    s.includes("overdue")
   ) {
     return "pending";
   }
-  if (s.includes("refund")) return "refunded";
+  if (s.includes("refund") || s.includes("protest")) return "refunded";
   if (s.includes("chargeback") || s.includes("chargedback") || s.includes("dispute")) {
     return "chargeback";
   }
-  if (s.includes("refused") || s.includes("canceled") || s.includes("cancelled")) {
+  if (
+    s.includes("refused") ||
+    s.includes("canceled") ||
+    s.includes("cancelled") ||
+    s.includes("expired") ||
+    s.includes("no_funds") ||
+    s.includes("blocked")
+  ) {
     return "refused";
   }
   return null;
@@ -126,6 +165,16 @@ export function normalizePayload(
   body: Record<string, unknown>,
 ): NormalizedOrder | null {
   if (platform === "hotmart") {
+    const rawEvent = String(body.event ?? "").toUpperCase();
+    if (
+      rawEvent.includes("OUT_OF_SHOPPING_CART") ||
+      rawEvent.startsWith("CLUB_") ||
+      rawEvent.includes("SWITCH_PLAN") ||
+      rawEvent.startsWith("SUBSCRIPTION_CANCELLATION")
+    ) {
+      return null;
+    }
+
     const data = (body.data ?? {}) as Record<string, unknown>;
     const purchase = (data.purchase ?? {}) as Record<string, unknown>;
     const product = (data.product ?? {}) as Record<string, unknown>;
@@ -133,8 +182,10 @@ export function normalizePayload(
     const price = (purchase.price ?? {}) as Record<string, unknown>;
     const payment = (purchase.payment ?? {}) as Record<string, unknown>;
     const origin = (purchase.origin ?? {}) as Record<string, unknown>;
+    const tracking = (purchase.tracking ?? {}) as Record<string, unknown>;
 
-    const status = mapStatus(body.event ?? purchase.status);
+    // Evaluate purchase.status first because body.event can be PURCHASE_DELAYED / PURCHASE_BILLET_PRINTED / etc.
+    const status = mapStatus(purchase.status) ?? mapStatus(body.event);
     if (!status) return null;
 
     const origOffer = purchase.original_offer_price as
@@ -163,6 +214,8 @@ export function normalizePayload(
     const partnerComm =
       bySource("COPRODUCER") ?? bySource("CO_PRODUCER") ?? bySource("AFFILIATE");
     const marketplaceComm = bySource("MARKETPLACE");
+    const hotmartFee = (purchase.hotmart_fee ?? {}) as Record<string, unknown>;
+    const feeTotal = num(hotmartFee.total, 0);
 
     let net = gross;
     if (producerComm && num(producerComm.value, -1) >= 0) {
@@ -176,21 +229,29 @@ export function normalizePayload(
       num(marketplaceComm.value, 0) < gross
     ) {
       net = Number((gross - num(marketplaceComm.value, 0)).toFixed(2));
+    } else if (feeTotal > 0 && feeTotal < gross) {
+      net = Number((gross - feeTotal).toFixed(2));
     }
 
-    const xcod = str(origin.xcod);
-    const sck = str(origin.sck);
-    const parsed = parseTrackingString(sck ?? xcod);
+    const xcod = str(origin.xcod) ?? str(tracking.external_code);
+    const sck = str(origin.sck) ?? str(tracking.source_sck);
+    const src = str(origin.src) ?? str(tracking.source);
+    const trackingStr =
+      (sck && sck.includes("|") ? sck : null) ??
+      (xcod && xcod.includes("|") ? xcod : null) ??
+      sck ??
+      xcod;
+    const parsed = parseTrackingString(trackingStr);
 
     return {
-      eventType: String(body.event ?? "hotmart_event"),
+      eventType: String(body.event ?? purchase.status ?? "hotmart_event"),
       externalOrderId: String(purchase.transaction ?? body.id ?? Date.now()),
       productName: String(product.name ?? "Produto Hotmart"),
       status,
-      paymentMethod: mapPayment(payment.type),
+      paymentMethod: mapPayment(payment.type ?? payment.method),
       grossAmount: gross,
       netAmount: net,
-      utmSource: str(origin.src) ?? parsed.utmSource,
+      utmSource: parsed.utmSource ?? src,
       utmCampaign: parsed.utmCampaign,
       utmMedium: parsed.utmMedium,
       utmContent: parsed.utmContent,
@@ -198,6 +259,9 @@ export function normalizePayload(
       xcod,
       sck,
       customerEmail: str(buyer.email),
+      occurredAt: parseEpochOrIso(
+        purchase.order_date ?? body.creation_date ?? purchase.approved_date,
+      ),
     };
   }
 
@@ -229,6 +293,7 @@ export function normalizePayload(
       xcod: str(tracking.src),
       sck: str(tracking.sck),
       customerEmail: str(customer.email),
+      occurredAt: parseEpochOrIso(body.created_at ?? body.approved_date ?? body.date_created),
     };
   }
 
@@ -262,6 +327,7 @@ export function normalizePayload(
       xcod: str(data.src),
       sck,
       customerEmail: str(customer.email),
+      occurredAt: parseEpochOrIso(data.createdAt ?? data.created_at ?? body.created_at),
     };
   }
 
@@ -293,6 +359,7 @@ export function normalizePayload(
       xcod: str(utm.src),
       sck: str(utm.sck),
       customerEmail: str(customer.email),
+      occurredAt: parseEpochOrIso(body.created_at ?? body.finished_at ?? body.approved_date),
     };
   }
 
@@ -318,6 +385,7 @@ export function normalizePayload(
     xcod: str(meta.xcod),
     sck: str(meta.sck),
     customerEmail: str(payer.email),
+    occurredAt: parseEpochOrIso(body.date_created ?? body.date_approved ?? body.created_at),
   };
 }
 

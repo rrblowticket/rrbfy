@@ -6,7 +6,10 @@ import {
   loadDashboardAdAccounts,
   resolveActiveDashboard,
 } from "@/lib/data/active-dashboard";
-import { extractTestShortId } from "@/lib/tracking/sck";
+import {
+  loadOrderRoutingContext,
+  orderBelongsToDashboard,
+} from "@/lib/data/order-routing";
 import {
   repairHotmartOrdersForUser,
   rootCheckoutKey,
@@ -223,15 +226,9 @@ export async function getMetaPageData(
     return q;
   };
 
-  const [metricsRes, initialOrdersRes, webhooksRes, testsRes] = await Promise.all([
+  const [metricsRes, initialOrdersRes] = await Promise.all([
     metricsPromise,
     buildOrdersQuery(true),
-    supabase.from("webhooks_config").select("platform,dashboard_id"),
-    supabase
-      .from("tracking_tests")
-      .select("id,details")
-      .order("created_at", { ascending: false })
-      .limit(60),
   ]);
 
   let ordersRes = initialOrdersRes;
@@ -261,50 +258,10 @@ export async function getMetaPageData(
     }
   }
 
-  const webhookRows = (webhooksRes.data ?? []) as {
-    platform: string;
-    dashboard_id?: string | null;
-  }[];
-  const hasAnyDashboardWebhooks = webhookRows.some((w) => Boolean(w.dashboard_id));
-  const platformsOnActive = new Set(
-    webhookRows
-      .filter(
-        (w) =>
-          w.dashboard_id === activeDashboardId ||
-          (isDefaultDashboard && !w.dashboard_id),
-      )
-      .map((w) => w.platform),
+  const routingCtx = await loadOrderRoutingContext(supabase, undefined, rawOrders);
+  const orders = rawOrders.filter((o) =>
+    orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
   );
-  const platformsOnOthers = new Set(
-    webhookRows
-      .filter((w) => w.dashboard_id && w.dashboard_id !== activeDashboardId)
-      .map((w) => w.platform),
-  );
-
-  const testDashboardByShortId = new Map<string, string>();
-  for (const t of testsRes.data ?? []) {
-    const det = (t.details ?? {}) as Record<string, unknown>;
-    if (typeof det.dashboard_id === "string" && det.dashboard_id) {
-      testDashboardByShortId.set(String(t.id).slice(0, 8).toLowerCase(), det.dashboard_id);
-    }
-  }
-
-  const orders = rawOrders.filter((o) => {
-    if (!activeDashboardId) return true;
-    if (o.dashboard_id) {
-      return o.dashboard_id === activeDashboardId;
-    }
-    const shortId = extractTestShortId(o.utm_term, o.sck, o.xcod);
-    if (shortId && testDashboardByShortId.has(shortId)) {
-      return testDashboardByShortId.get(shortId) === activeDashboardId;
-    }
-    if (hasAnyDashboardWebhooks) {
-      if (!platformsOnActive.has(o.platform) && platformsOnOthers.has(o.platform)) {
-        return false;
-      }
-    }
-    return true;
-  });
 
   const products = Array.from(
     new Set(orders.map((o) => o.product_name).filter(Boolean)),

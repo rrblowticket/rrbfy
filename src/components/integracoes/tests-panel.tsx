@@ -43,7 +43,13 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
       const qs = dashboardId ? `?dashboardId=${encodeURIComponent(dashboardId)}` : "";
       const res = await fetch(`/api/tests${qs}`, { cache: "no-store" });
       const json = (await res.json()) as { ok?: boolean; tests?: TrackingTest[] };
-      if (json.ok && json.tests) setTests(json.tests);
+      if (json.ok && json.tests) {
+        const list = json.tests;
+        setTests(list);
+        setSelectedTest((prev) =>
+          prev ? list.find((t) => t.id === prev.id) ?? prev : null,
+        );
+      }
     } finally {
       setLoadingTests(false);
     }
@@ -66,6 +72,31 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
       cancelled = true;
     };
   }, [dashboardId]);
+
+  const hasPending = tests.some((t) => t.status === "pending");
+
+  useEffect(() => {
+    if (!hasPending) return;
+    let cancelled = false;
+    const qs = dashboardId ? `?dashboardId=${encodeURIComponent(dashboardId)}` : "";
+    const id = setInterval(() => {
+      fetch(`/api/tests${qs}`, { cache: "no-store" })
+        .then((r) => r.json())
+        .then((json: { ok?: boolean; tests?: TrackingTest[] }) => {
+          if (cancelled || !json.ok || !json.tests) return;
+          const list = json.tests;
+          setTests(list);
+          setSelectedTest((prev) =>
+            prev ? list.find((t) => t.id === prev.id) ?? prev : null,
+          );
+        })
+        .catch(() => null);
+    }, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [dashboardId, hasPending]);
 
   async function createTest(mode: "open" | "copy") {
     setError(null);
@@ -215,15 +246,23 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
           title="Últimos testes"
           description="Clique em um teste para ver o resultado detalhado"
           action={
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={fetchTests}
-              disabled={loadingTests}
-            >
-              <RefreshCw className={loadingTests ? "animate-spin" : ""} />
-              Atualizar
-            </Button>
+            <div className="flex items-center gap-2">
+              {hasPending && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-chart-amber/30 bg-chart-amber/10 px-2 py-1 text-[11px] font-medium text-chart-amber">
+                  <Loader2 className="size-3 animate-spin" />
+                  Verificando a cada 5s…
+                </span>
+              )}
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={fetchTests}
+                disabled={loadingTests}
+              >
+                <RefreshCw className={loadingTests ? "animate-spin" : ""} />
+                Atualizar
+              </Button>
+            </div>
           }
         />
         <div className="p-5">

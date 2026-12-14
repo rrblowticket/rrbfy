@@ -35,7 +35,9 @@ export async function GET(request: Request) {
 
   let pxQuery = supabase
     .from("pixels_config")
-    .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code,delivery_method,domain_verified,dashboard_id")
+    .select(
+      "id,name,pixel_id,platform,product_name,status,access_token,test_event_code,delivery_method,domain_verified,dashboard_id,nickname,lead_enabled,atc_enabled,ic_enabled,ic_rule_type,ic_button_text,purchase_send_mode,purchase_value_mode",
+    )
     .eq("user_id", user.id)
     .order("created_at", { ascending: false });
 
@@ -45,16 +47,27 @@ export async function GET(request: Request) {
     pxQuery = pxQuery.eq("dashboard_id", dashboardId);
   }
 
-  const [accountsRes, webhooksRes, pixelsRes, dashboardsRes] = await Promise.all([
-    accQuery,
-    whQuery,
-    pxQuery,
-    supabase
-      .from("dashboards")
-      .select("id,name,wizard_step,ad_platforms,strategies,scripts_installed,utms_confirmed,diagnostic_status")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: true }),
-  ]);
+  const sharedHotmartQuery = supabase
+    .from("webhooks_config")
+    .select("id,name,secret_token,client_id,client_secret,status")
+    .eq("user_id", user.id)
+    .eq("platform", "hotmart")
+    .eq("status", "active")
+    .order("created_at", { ascending: false })
+    .limit(5);
+
+  const [accountsRes, webhooksRes, pixelsRes, dashboardsRes, sharedHotmartRes] =
+    await Promise.all([
+      accQuery,
+      whQuery,
+      pxQuery,
+      supabase
+        .from("dashboards")
+        .select("id,name,wizard_step,ad_platforms,strategies,scripts_installed,utms_confirmed,diagnostic_status")
+        .eq("user_id", user.id)
+        .order("created_at", { ascending: true }),
+      sharedHotmartQuery,
+    ]);
 
   let accountsData: Record<string, unknown>[] = [];
   if (accountsRes.error) {
@@ -111,12 +124,25 @@ export async function GET(request: Request) {
 
   let pixelsData: Record<string, unknown>[] = [];
   if (pixelsRes.error) {
-    const fallbackPx = await supabase
+    let fallbackPxQuery = supabase
       .from("pixels_config")
-      .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code")
+      .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code,dashboard_id")
       .eq("user_id", user.id)
       .order("created_at", { ascending: false });
-    pixelsData = (fallbackPx.data ?? []) as Record<string, unknown>[];
+    if (dashboardId) {
+      fallbackPxQuery = fallbackPxQuery.eq("dashboard_id", dashboardId);
+    }
+    const fallbackPx = await fallbackPxQuery;
+    if (fallbackPx.error) {
+      const basePx = await supabase
+        .from("pixels_config")
+        .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code")
+        .eq("user_id", user.id)
+        .order("created_at", { ascending: false });
+      pixelsData = (basePx.data ?? []) as Record<string, unknown>[];
+    } else {
+      pixelsData = (fallbackPx.data ?? []) as Record<string, unknown>[];
+    }
   } else {
     pixelsData = (pixelsRes.data ?? []) as Record<string, unknown>[];
   }
@@ -134,7 +160,27 @@ export async function GET(request: Request) {
     delivery_method: (p.delivery_method as string | undefined) ?? "both",
     domain_verified: Boolean(p.domain_verified),
     dashboard_id: (p.dashboard_id as string | null) ?? null,
+    nickname: (p.nickname as string | null) ?? null,
+    lead_enabled: Boolean(p.lead_enabled),
+    atc_enabled: Boolean(p.atc_enabled),
+    ic_enabled: p.ic_enabled !== false,
+    ic_rule_type: (p.ic_rule_type as string | undefined) ?? "contains_text",
+    ic_button_text: (p.ic_button_text as string | undefined) ?? "QUERO APROVEITAR",
+    purchase_send_mode: (p.purchase_send_mode as string | undefined) ?? "approved_only",
+    purchase_value_mode: (p.purchase_value_mode as string | undefined) ?? "sale_value",
   }));
+
+  const sharedHotmartRows = (sharedHotmartRes.data ?? []) as {
+    id: string;
+    name: string;
+    secret_token: string;
+    client_id?: string | null;
+    client_secret?: string | null;
+  }[];
+  const preferredHotmart =
+    sharedHotmartRows.find((w) => w.client_id && w.client_secret) ??
+    sharedHotmartRows[0] ??
+    null;
 
   return NextResponse.json({
     ok: true,
@@ -142,6 +188,14 @@ export async function GET(request: Request) {
     webhooks,
     pixels,
     dashboards: dashboardsRes.data ?? [],
+    sharedHotmart: {
+      connected: Boolean(preferredHotmart),
+      hasApiCredentials: Boolean(
+        preferredHotmart?.client_id && preferredHotmart?.client_secret,
+      ),
+      name: preferredHotmart ? String(preferredHotmart.name) : null,
+      secret_token: preferredHotmart ? String(preferredHotmart.secret_token) : null,
+    },
   });
 }
 
@@ -355,6 +409,72 @@ export async function POST(request: Request) {
         data = baseRes.data;
         error = baseRes.error;
       }
+    }
+
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true, pixel: data });
+  }
+
+  if (action === "update_pixel") {
+    const id = String(body.id ?? "").trim();
+    const name = String(body.name ?? "").trim();
+    const pixelId = String(body.pixel_id ?? "").trim();
+    const accessToken = String(body.access_token ?? "").trim();
+    const nickname = String(body.nickname ?? "").trim() || null;
+    const productName = String(body.product_name ?? "").trim() || null;
+    const deliveryMethod = String(body.delivery_method ?? "both");
+
+    if (!id || !name || !pixelId) {
+      return NextResponse.json(
+        { ok: false, error: "Informe o ID do registro, nome e ID do Pixel Meta." },
+        { status: 400 },
+      );
+    }
+
+    const fullPatch: Record<string, unknown> = {
+      name,
+      pixel_id: pixelId,
+      nickname,
+      product_name: productName,
+      delivery_method: deliveryMethod,
+      lead_enabled: Boolean(body.lead_enabled),
+      atc_enabled: Boolean(body.atc_enabled),
+      ic_enabled: body.ic_enabled !== false,
+      ic_rule_type: String(body.ic_rule_type ?? "contains_text"),
+      ic_button_text: String(body.ic_button_text ?? "QUERO APROVEITAR"),
+      purchase_send_mode: String(body.purchase_send_mode ?? "approved_only"),
+      purchase_value_mode: String(body.purchase_value_mode ?? "sale_value"),
+    };
+    if (accessToken) {
+      fullPatch.access_token = accessToken;
+    }
+
+    let { data, error } = await supabase
+      .from("pixels_config")
+      .update(fullPatch)
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .select("id,name,pixel_id,platform,product_name,status")
+      .single();
+
+    if (error) {
+      const minimalPatch: Record<string, unknown> = {
+        name,
+        pixel_id: pixelId,
+        product_name: productName,
+      };
+      if (accessToken) {
+        minimalPatch.access_token = accessToken;
+      }
+      const fallback = await supabase
+        .from("pixels_config")
+        .update(minimalPatch)
+        .eq("id", id)
+        .eq("user_id", user.id)
+        .select("id,name,pixel_id,platform,product_name,status")
+        .single();
+      data = fallback.data;
+      error = fallback.error;
     }
 
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });

@@ -6,6 +6,7 @@ import {
   resolveActiveDashboard,
 } from "@/lib/data/active-dashboard";
 import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
+import { syncHotmartSalesForUser } from "@/lib/webhooks/hotmart-sync";
 
 const GRAPH_VERSION = "v21.0";
 const SAO_PAULO_TZ = "America/Sao_Paulo";
@@ -98,8 +99,18 @@ export async function POST(request: Request) {
     /* optional body */
   }
 
-  // Always repair historical Hotmart orders so net commissions stay accurate
-  await repairHotmartOrdersForUser(supabase, user.id);
+  // Run Hotmart official API sync and commission repair alongside Meta Ads sync
+  const hotmartPromise = syncHotmartSalesForUser(supabase, user.id, {
+    since,
+    until,
+    force: true,
+  }).catch((e) => ({
+    connected: false,
+    synced: 0,
+    validatedTests: 0,
+    error: e instanceof Error ? e.message : "Erro ao sincronizar Hotmart.",
+  }));
+  const repairPromise = repairHotmartOrdersForUser(supabase, user.id);
 
   // 1. Buscar contas Meta ativas do dashboard selecionado
   const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(
@@ -110,6 +121,7 @@ export async function POST(request: Request) {
     await loadDashboardAdAccounts(supabase, activeDashboardId, isDefaultDashboard);
 
   if (notMigrated) {
+    await Promise.all([hotmartPromise, repairPromise]);
     return NextResponse.json(
       { ok: false, error: "Tabela ad_accounts não encontrada." },
       { status: 500 },
@@ -137,11 +149,15 @@ export async function POST(request: Request) {
   }
 
   if (accountsToSync.length === 0) {
+    const [hotmartRes] = await Promise.all([hotmartPromise, repairPromise]);
     return NextResponse.json({
       ok: true,
       syncedAccounts: 0,
       syncedRows: 0,
       syncedAt: new Date().toISOString(),
+      hotmartConnected: hotmartRes.connected,
+      hotmartSynced: hotmartRes.synced,
+      hotmartError: hotmartRes.error,
       message: "Nenhuma conta Meta Ads selecionada neste dashboard.",
     });
   }
@@ -261,11 +277,16 @@ export async function POST(request: Request) {
     }
   }
 
+  const [hotmartRes] = await Promise.all([hotmartPromise, repairPromise]);
+
   return NextResponse.json({
     ok: errors.length === 0,
     syncedAccounts: accountsToSync.length,
     syncedRows: totalRows,
     syncedAt: new Date().toISOString(),
+    hotmartConnected: hotmartRes.connected,
+    hotmartSynced: hotmartRes.synced,
+    hotmartError: hotmartRes.error,
     errors,
   });
 }

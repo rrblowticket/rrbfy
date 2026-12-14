@@ -57,6 +57,13 @@ type WebhookItem = {
   hottok_masked: string | null;
 };
 
+type SharedHotmartInfo = {
+  connected: boolean;
+  hasApiCredentials: boolean;
+  name: string | null;
+  secret_token: string | null;
+};
+
 type DashboardWizardRow = {
   id: string;
   name: string;
@@ -135,7 +142,7 @@ export function IntegrationsWizard() {
 }
 
 function DashboardIntegrationsWizard() {
-  const { current } = useDashboards();
+  const { current, markUpdated } = useDashboards();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const origin = useOrigin();
@@ -155,6 +162,12 @@ function DashboardIntegrationsWizard() {
   const trackedAccountId = selectedMetaAccounts.length === 1 ? selectedMetaAccounts[0].id : "";
   const [webhooks, setWebhooks] = useState<WebhookItem[]>([]);
   const [pixels, setPixels] = useState<PixelConfigItem[]>([]);
+  const [sharedHotmart, setSharedHotmart] = useState<SharedHotmartInfo | null>(null);
+  const [hotmartSyncing, setHotmartSyncing] = useState(false);
+  const [hotmartSyncResult, setHotmartSyncResult] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   // Modal Meta OAuth / Multi-login
   const [metaModalOpen, setMetaModalOpen] = useState(false);
@@ -199,11 +212,13 @@ function DashboardIntegrationsWizard() {
         webhooks?: WebhookItem[];
         pixels?: PixelConfigItem[];
         dashboards?: DashboardWizardRow[];
+        sharedHotmart?: SharedHotmartInfo;
       };
       if (json.ok) {
         setAccounts(json.accounts ?? []);
         setWebhooks(json.webhooks ?? []);
         setPixels(json.pixels ?? []);
+        setSharedHotmart(json.sharedHotmart ?? null);
 
         const dash =
           (json.dashboards ?? []).find((d) => d.id === current.id) ??
@@ -238,12 +253,14 @@ function DashboardIntegrationsWizard() {
           webhooks?: WebhookItem[];
           pixels?: PixelConfigItem[];
           dashboards?: DashboardWizardRow[];
+          sharedHotmart?: SharedHotmartInfo;
         }) => {
           if (cancelled) return;
           if (json.ok) {
             setAccounts(json.accounts ?? []);
             setWebhooks(json.webhooks ?? []);
             setPixels(json.pixels ?? []);
+            setSharedHotmart(json.sharedHotmart ?? null);
 
             const dash =
               (json.dashboards ?? []).find((d) => d.id === current.id) ??
@@ -433,6 +450,49 @@ function DashboardIntegrationsWizard() {
       method: "DELETE",
     });
     await loadAll();
+  }
+
+  async function syncHotmartNow() {
+    setHotmartSyncing(true);
+    setHotmartSyncResult(null);
+    try {
+      const res = await fetch("/api/hotmart/sync", { method: "POST" });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        connected?: boolean;
+        synced?: number;
+        validatedTests?: number;
+        error?: string | null;
+      };
+      if (!res.ok || json.error) {
+        setHotmartSyncResult({
+          ok: false,
+          text: json.error ?? "Erro ao consultar a API oficial da Hotmart.",
+        });
+      } else if (!json.connected) {
+        setHotmartSyncResult({
+          ok: false,
+          text: "Client ID e Client Secret da Hotmart não estão configurados no webhook.",
+        });
+      } else {
+        const extraTest =
+          json.validatedTests && json.validatedTests > 0
+            ? ` (${json.validatedTests} teste(s) validado(s))`
+            : "";
+        setHotmartSyncResult({
+          ok: true,
+          text: `API Hotmart sincronizada: ${json.synced ?? 0} pedido(s) verificado(s)${extraTest}.`,
+        });
+        markUpdated();
+      }
+    } catch {
+      setHotmartSyncResult({
+        ok: false,
+        text: "Falha de conexão ao sincronizar Hotmart.",
+      });
+    } finally {
+      setHotmartSyncing(false);
+    }
   }
 
   const scriptTag = `<script src="${origin || "https://seu-dominio.vercel.app"}/api/utm-script.js" async></script>`;
@@ -824,29 +884,103 @@ function DashboardIntegrationsWizard() {
             title="Conecte uma fonte de vendas"
             description="Cadastre o webhook da Hotmart (versão 2.0.0) ou de outro checkout para atribuir suas vendas."
             action={
-              <Button
-                size="sm"
-                onClick={() => {
-                  setCreatedWebhook(null);
-                  setWhError(null);
-                  setWhModalOpen(true);
-                }}
-              >
-                <Plus /> Adicionar Webhook
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                {(webhooks.some((w) => w.platform === "hotmart") ||
+                  sharedHotmart?.connected) && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={syncHotmartNow}
+                    disabled={hotmartSyncing}
+                  >
+                    <RefreshCw className={hotmartSyncing ? "animate-spin" : ""} />
+                    Sincronizar Hotmart agora
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setCreatedWebhook(null);
+                    setWhError(null);
+                    setWhModalOpen(true);
+                  }}
+                >
+                  <Plus /> Adicionar Webhook
+                </Button>
+              </div>
             }
           />
           <div className="space-y-4 p-5">
-            {webhooks.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line bg-app/60 p-8 text-center">
-                <ShoppingCart className="mx-auto mb-2 size-7 text-positive" />
-                <p className="text-sm font-medium text-fg">
-                  Nenhum webhook cadastrado
-                </p>
-                <p className="mt-1 text-xs text-muted">
-                  Clique em <strong>Adicionar Webhook</strong>, selecione <strong>Hotmart</strong> e preencha Client ID, Client Secret e Hottok.
-                </p>
+            {hotmartSyncResult && (
+              <div
+                className={cn(
+                  "rounded-xl border px-3.5 py-2.5 text-xs",
+                  hotmartSyncResult.ok
+                    ? "border-positive/30 bg-positive/10 text-positive"
+                    : "border-negative/30 bg-negative/10 text-negative",
+                )}
+              >
+                {hotmartSyncResult.text}
               </div>
+            )}
+
+            {webhooks.length === 0 ? (
+              sharedHotmart?.connected ? (
+                <div className="rounded-xl border border-positive/30 bg-positive/5 p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <CheckCircle2 className="size-4 text-positive" />
+                      <span className="text-sm font-semibold text-fg">
+                        Hotmart integrada automaticamente nesta conta
+                      </span>
+                      <Badge tone="positive">Ativo</Badge>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={syncHotmartNow}
+                      disabled={hotmartSyncing}
+                    >
+                      <RefreshCw className={hotmartSyncing ? "animate-spin" : ""} />
+                      Sincronizar Hotmart agora
+                    </Button>
+                  </div>
+                  <p className="mt-2 text-xs leading-relaxed text-muted">
+                    O webhook <strong className="text-fg">{sharedHotmart.name ?? "Hotmart"}</strong>{" "}
+                    {sharedHotmart.hasApiCredentials
+                      ? "e as credenciais da API oficial da Hotmart já estão ativos nesta conta. "
+                      : "já está ativo nesta conta. "}
+                    As vendas dos produtos, campanhas Meta e testes deste dashboard serão roteadas para cá automaticamente.
+                  </p>
+                  {sharedHotmart.secret_token && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-app px-3 py-2">
+                      <code className="truncate font-mono text-xs text-positive-bright">
+                        {webhookUrl({
+                          platform: "hotmart",
+                          secret_token: sharedHotmart.secret_token,
+                        })}
+                      </code>
+                      <CopyBtn
+                        text={webhookUrl({
+                          platform: "hotmart",
+                          secret_token: sharedHotmart.secret_token,
+                        })}
+                        label="Copiar URL"
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-line bg-app/60 p-8 text-center">
+                  <ShoppingCart className="mx-auto mb-2 size-7 text-positive" />
+                  <p className="text-sm font-medium text-fg">
+                    Nenhum webhook cadastrado
+                  </p>
+                  <p className="mt-1 text-xs text-muted">
+                    Clique em <strong>Adicionar Webhook</strong>, selecione <strong>Hotmart</strong> e preencha Client ID, Client Secret e Hottok.
+                  </p>
+                </div>
+              )
             ) : (
               <div className="space-y-3">
                 {webhooks.map((w) => (

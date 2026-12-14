@@ -6,6 +6,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
@@ -18,6 +19,27 @@ import { isSupabaseConfigured } from "@/lib/supabase/env";
 const LS_DASHBOARDS = "rrbfy:dashboards";
 const LS_CURRENT = "rrbfy:current-dashboard";
 export const DASHBOARD_COOKIE = "rrbfy_dashboard";
+
+function readStoredSyncTime(dashboardId: string | null): number | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(`rrbfy:last-sync:${dashboardId ?? "default"}`);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSyncTime(dashboardId: string | null, ts: number) {
+  if (typeof window === "undefined") return;
+  try {
+    sessionStorage.setItem(`rrbfy:last-sync:${dashboardId ?? "default"}`, String(ts));
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
 
 function readDashboardCookie(): string | null {
   if (typeof document === "undefined") return null;
@@ -133,6 +155,59 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   const [refreshing, setRefreshing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [csvExporter, setCsvExporter] = useState<(() => void) | null>(null);
+  const syncInFlightRef = useRef(false);
+
+  const runSyncForDashboard = useCallback(
+    async (targetDashboardId: string | null) => {
+      if (syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      setRefreshing(true);
+      setSyncMessage(null);
+      try {
+        const res = await fetch("/api/meta/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dashboardId: targetDashboardId }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          syncedRows?: number;
+          hotmartConnected?: boolean;
+          hotmartSynced?: number;
+          hotmartError?: string | null;
+          error?: string;
+          errors?: string[];
+        };
+        if (!res.ok) {
+          setSyncMessage(json.error ?? "Erro ao sincronizar dados.");
+        } else if (json.errors?.length) {
+          setSyncMessage(json.errors[0]);
+        } else if (json.hotmartError) {
+          setSyncMessage(`Aviso Hotmart: ${json.hotmartError}`);
+        } else {
+          const metaCount = Number(json.syncedRows ?? 0);
+          const hotmartCount = Number(json.hotmartSynced ?? 0);
+          const parts: string[] = [];
+          if (metaCount > 0) parts.push(`${metaCount} linha(s) Meta`);
+          if (json.hotmartConnected && hotmartCount > 0) {
+            parts.push(`${hotmartCount} pedido(s) Hotmart`);
+          }
+          if (parts.length > 0) {
+            setSyncMessage(`${parts.join(" · ")} sincronizado(s).`);
+          }
+        }
+      } catch {
+        setSyncMessage("Falha de conexão ao sincronizar.");
+      } finally {
+        const nowTs = Date.now();
+        writeStoredSyncTime(targetDashboardId, nowTs);
+        setLastUpdated(nowTs);
+        router.refresh();
+        setRefreshing(false);
+        syncInFlightRef.current = false;
+      }
+    },
+    [router],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -145,32 +220,52 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         list.find((d) => d.id === fromCookie) ??
         list.find((d) => d.isDefault) ??
         list[0];
+      const resolvedId = initial?.id ?? null;
       setDashboards(list);
       setSource(source);
-      setCurrentId(initial?.id ?? null);
-      if (initial?.id) {
-        localStorage.setItem(LS_CURRENT, initial.id);
-        writeDashboardCookie(initial.id);
-        if (fromCookie !== initial.id) {
+      setCurrentId(resolvedId);
+      if (resolvedId) {
+        localStorage.setItem(LS_CURRENT, resolvedId);
+        writeDashboardCookie(resolvedId);
+        if (fromCookie !== resolvedId) {
           router.refresh();
         }
       }
-      setLastUpdated(Date.now());
+      const storedTs = readStoredSyncTime(resolvedId);
+      setLastUpdated(storedTs);
       setLoading(false);
+      if (!storedTs || Date.now() - storedTs > 90_000) {
+        void runSyncForDashboard(resolvedId);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [router]);
+  }, [router, runSyncForDashboard]);
+
+  useEffect(() => {
+    if (loading || !currentId) return;
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void runSyncForDashboard(currentId);
+      }
+    }, 120_000);
+    return () => clearInterval(id);
+  }, [loading, currentId, runSyncForDashboard]);
 
   const selectDashboard = useCallback(
     (id: string) => {
       setCurrentId(id);
       localStorage.setItem(LS_CURRENT, id);
       writeDashboardCookie(id);
+      const storedTs = readStoredSyncTime(id);
+      setLastUpdated(storedTs);
       router.refresh();
+      if (!storedTs || Date.now() - storedTs > 90_000) {
+        void runSyncForDashboard(id);
+      }
     },
-    [router],
+    [router, runSyncForDashboard],
   );
 
   const persistLocal = (list: Dashboard[]) =>
@@ -219,39 +314,16 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   );
 
   const markUpdated = useCallback(() => {
-    setLastUpdated(Date.now());
+    const nowTs = Date.now();
+    writeStoredSyncTime(currentId, nowTs);
+    setLastUpdated(nowTs);
     router.refresh();
-  }, [router]);
-
-  const refresh = useCallback(async () => {
-    setRefreshing(true);
-    setSyncMessage(null);
-    try {
-      const res = await fetch("/api/meta/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dashboardId: currentId }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        syncedRows?: number;
-        error?: string;
-        errors?: string[];
-      };
-      if (!res.ok) {
-        setSyncMessage(json.error ?? "Erro ao sincronizar Meta Ads.");
-      } else if (json.errors?.length) {
-        setSyncMessage(json.errors[0]);
-      } else if (typeof json.syncedRows === "number" && json.syncedRows > 0) {
-        setSyncMessage(`${json.syncedRows} linha(s) sincronizada(s).`);
-      }
-    } catch {
-      setSyncMessage("Falha de conexão ao sincronizar.");
-    } finally {
-      setLastUpdated(Date.now());
-      router.refresh();
-      setRefreshing(false);
-    }
   }, [currentId, router]);
+
+  const refresh = useCallback(
+    () => runSyncForDashboard(currentId),
+    [currentId, runSyncForDashboard],
+  );
 
   const registerCsvExport = useCallback((fn: (() => void) | null) => {
     setCsvExporter(() => fn);
