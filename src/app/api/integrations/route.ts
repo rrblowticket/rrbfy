@@ -326,6 +326,45 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true, webhook: data });
   }
 
+  if (action === "update_webhook") {
+    const id = String(body.id ?? "").trim();
+    const name = String(body.name ?? "").trim();
+    const clientId = String(body.client_id ?? "").trim();
+    const clientSecret = String(body.client_secret ?? "").trim();
+    const hottok = String(body.hottok ?? "").trim();
+
+    if (!id) {
+      return NextResponse.json(
+        { ok: false, error: "ID do webhook não informado." },
+        { status: 400 },
+      );
+    }
+
+    const patch: Record<string, unknown> = {};
+    if (name) patch.name = name;
+    if (clientId) patch.client_id = clientId;
+    if (clientSecret) patch.client_secret = clientSecret;
+    if (hottok) patch.hottok = hottok;
+
+    if (Object.keys(patch).length === 0) {
+      return NextResponse.json(
+        { ok: false, error: "Preencha ao menos um campo para atualizar." },
+        { status: 400 },
+      );
+    }
+
+    const { data, error } = await supabase
+      .from("webhooks_config")
+      .update(patch)
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .select("id,platform,name,secret_token,status,created_at,client_id")
+      .single();
+
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true, webhook: data });
+  }
+
   if (action === "create_pixel") {
     const name = String(body.name ?? "").trim();
     const pixelId = String(body.pixel_id ?? "").trim();

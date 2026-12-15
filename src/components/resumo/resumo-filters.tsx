@@ -134,10 +134,16 @@ export function ResumoFilterBar({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-base font-semibold text-fg">Resumo</h1>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5">
           <span className="hidden text-xs text-muted sm:inline" aria-live="polite">
             {relativeTime(lastUpdated, now)}
           </span>
+          <Link
+            href="/diagnostico"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-elevated px-3.5 text-xs font-medium text-fg transition-colors hover:border-primary/40 hover:bg-surface"
+          >
+            Ver Diagnóstico
+          </Link>
           <button
             type="button"
             onClick={refresh}

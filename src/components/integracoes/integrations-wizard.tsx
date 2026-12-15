@@ -14,6 +14,7 @@ import {
   Link2,
   Loader2,
   Megaphone,
+  Pencil,
   Plus,
   RefreshCw,
   ShoppingCart,
@@ -180,6 +181,7 @@ function DashboardIntegrationsWizard() {
 
   // Modal Webhook Hotmart / Checkout
   const [whModalOpen, setWhModalOpen] = useState(false);
+  const [editingWebhookId, setEditingWebhookId] = useState<string | null>(null);
   const [whPlatform, setWhPlatform] = useState("hotmart");
   const [whName, setWhName] = useState("Hotmart");
   const [whClientId, setWhClientId] = useState("");
@@ -383,21 +385,45 @@ function DashboardIntegrationsWizard() {
     }
   }
 
+  function openEditWebhook(w: WebhookItem) {
+    setEditingWebhookId(w.id);
+    setWhPlatform(w.platform);
+    setWhName(w.name);
+    setWhClientId(w.client_id ?? "");
+    setWhClientSecret("");
+    setWhHottok("");
+    setWhError(null);
+    setCreatedWebhook(null);
+    setWhModalOpen(true);
+  }
+
   async function saveWebhook() {
     setWhError(null);
     setSaving(true);
+    const isEditing = Boolean(editingWebhookId);
     const res = await fetch("/api/integrations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "create_webhook",
-        platform: whPlatform,
-        name: whName,
-        client_id: whClientId,
-        client_secret: whClientSecret,
-        hottok: whHottok,
-        dashboard_id: current?.id ?? null,
-      }),
+      body: JSON.stringify(
+        isEditing
+          ? {
+              action: "update_webhook",
+              id: editingWebhookId,
+              name: whName,
+              client_id: whClientId,
+              client_secret: whClientSecret,
+              hottok: whHottok,
+            }
+          : {
+              action: "create_webhook",
+              platform: whPlatform,
+              name: whName,
+              client_id: whClientId,
+              client_secret: whClientSecret,
+              hottok: whHottok,
+              dashboard_id: current?.id ?? null,
+            },
+      ),
     });
     const json = (await res.json()) as {
       ok?: boolean;
@@ -406,10 +432,17 @@ function DashboardIntegrationsWizard() {
     };
     setSaving(false);
     if (!res.ok || !json.ok || !json.webhook) {
-      setWhError(json.error ?? "Erro ao criar webhook.");
+      setWhError(
+        json.error ?? (isEditing ? "Erro ao atualizar webhook." : "Erro ao criar webhook."),
+      );
       return;
     }
-    setCreatedWebhook(json.webhook);
+    if (isEditing) {
+      setWhModalOpen(false);
+      setEditingWebhookId(null);
+    } else {
+      setCreatedWebhook(json.webhook);
+    }
     setWhClientId("");
     setWhClientSecret("");
     setWhHottok("");
@@ -900,6 +933,12 @@ function DashboardIntegrationsWizard() {
                 <Button
                   size="sm"
                   onClick={() => {
+                    setEditingWebhookId(null);
+                    setWhPlatform("hotmart");
+                    setWhName("Hotmart");
+                    setWhClientId("");
+                    setWhClientSecret("");
+                    setWhHottok("");
                     setCreatedWebhook(null);
                     setWhError(null);
                     setWhModalOpen(true);
@@ -997,14 +1036,24 @@ function DashboardIntegrationsWizard() {
                         <Badge tone="primary">{w.platform.toUpperCase()}</Badge>
                         <Badge tone="positive">Ativo</Badge>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => deleteItem("webhook", w.id)}
-                        className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
-                        aria-label={`Remover ${w.name}`}
-                      >
-                        <Trash2 className="size-4" />
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openEditWebhook(w)}
+                        >
+                          <Pencil className="size-3.5" /> Editar credenciais
+                        </Button>
+                        <button
+                          type="button"
+                          onClick={() => deleteItem("webhook", w.id)}
+                          className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
+                          aria-label={`Remover ${w.name}`}
+                        >
+                          <Trash2 className="size-4" />
+                        </button>
+                      </div>
                     </div>
 
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-app px-3 py-2">
@@ -1404,10 +1453,15 @@ function DashboardIntegrationsWizard() {
         >
           <div className="card w-full max-w-lg animate-pop-in overflow-hidden">
             <div className="flex items-center justify-between border-b border-line px-5 py-4">
-              <h2 className="text-base font-semibold text-fg">Adicionar Webhook</h2>
+              <h2 className="text-base font-semibold text-fg">
+                {editingWebhookId ? "Editar credenciais do Webhook" : "Adicionar Webhook"}
+              </h2>
               <button
                 type="button"
-                onClick={() => setWhModalOpen(false)}
+                onClick={() => {
+                  setWhModalOpen(false);
+                  setEditingWebhookId(null);
+                }}
                 className="grid size-8 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
               >
                 <X className="size-4" />
@@ -1440,34 +1494,48 @@ function DashboardIntegrationsWizard() {
                 )}
 
                 <div className="flex justify-end border-t border-line pt-3">
-                  <Button onClick={() => setWhModalOpen(false)}>Finalizar</Button>
+                  <Button
+                    onClick={() => {
+                      setWhModalOpen(false);
+                      setEditingWebhookId(null);
+                    }}
+                  >
+                    Finalizar
+                  </Button>
                 </div>
               </div>
             ) : (
               <div className="space-y-4 p-5">
-                <div>
-                  <label className="label">Plataforma</label>
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                    {CHECKOUT_PLATFORMS.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => {
-                          setWhPlatform(p.id);
-                          setWhName(p.label);
-                        }}
-                        className={cn(
-                          "rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors",
-                          whPlatform === p.id
-                            ? "border-primary bg-primary/15 text-fg"
-                            : "border-line bg-elevated/40 text-muted hover:text-fg",
-                        )}
-                      >
-                        {p.label}
-                      </button>
-                    ))}
+                {editingWebhookId ? (
+                  <div className="flex items-center justify-between rounded-lg border border-line bg-elevated/40 px-3 py-2 text-xs">
+                    <span className="text-muted">Plataforma</span>
+                    <Badge tone="primary">{whPlatform.toUpperCase()}</Badge>
                   </div>
-                </div>
+                ) : (
+                  <div>
+                    <label className="label">Plataforma</label>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                      {CHECKOUT_PLATFORMS.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            setWhPlatform(p.id);
+                            setWhName(p.label);
+                          }}
+                          className={cn(
+                            "rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors",
+                            whPlatform === p.id
+                              ? "border-primary bg-primary/15 text-fg"
+                              : "border-line bg-elevated/40 text-muted hover:text-fg",
+                          )}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div>
                   <label className="label">Nome</label>
@@ -1493,25 +1561,45 @@ function DashboardIntegrationsWizard() {
                       />
                     </div>
                     <div>
-                      <label className="label">Client Secret</label>
+                      <label className="label">
+                        Client Secret
+                        {editingWebhookId && (
+                          <span className="ml-1 font-normal text-muted">
+                            (deixe vazio para manter atual)
+                          </span>
+                        )}
+                      </label>
                       <input
                         type="password"
                         className="input"
                         value={whClientSecret}
                         onChange={(e) => setWhClientSecret(e.target.value)}
-                        placeholder="Cole o Client Secret (será mascarado)"
+                        placeholder={
+                          editingWebhookId
+                            ? "Deixe vazio para manter o Client Secret atual"
+                            : "Cole o Client Secret (será mascarado)"
+                        }
                       />
                     </div>
                     <div>
                       <label className="label">
                         Token / Hottok (Webhook → Autenticação → Hottok de verificação)
+                        {editingWebhookId && (
+                          <span className="ml-1 font-normal text-muted">
+                            (deixe vazio para manter atual)
+                          </span>
+                        )}
                       </label>
                       <input
                         type="password"
                         className="input"
                         value={whHottok}
                         onChange={(e) => setWhHottok(e.target.value)}
-                        placeholder="Cole o Hottok"
+                        placeholder={
+                          editingWebhookId
+                            ? "Deixe vazio para manter o Hottok atual"
+                            : "Cole o Hottok"
+                        }
                       />
                     </div>
                   </>
@@ -1524,11 +1612,17 @@ function DashboardIntegrationsWizard() {
                 )}
 
                 <div className="flex justify-end gap-2 border-t border-line pt-3">
-                  <Button variant="secondary" onClick={() => setWhModalOpen(false)}>
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setWhModalOpen(false);
+                      setEditingWebhookId(null);
+                    }}
+                  >
                     Cancelar
                   </Button>
                   <Button onClick={saveWebhook} disabled={saving}>
-                    <Link2 /> Adicionar Webhook
+                    <Link2 /> {editingWebhookId ? "Salvar credenciais" : "Adicionar Webhook"}
                   </Button>
                 </div>
               </div>

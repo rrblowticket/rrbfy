@@ -17,6 +17,7 @@ import {
   Search,
   Settings2,
   ShoppingCart,
+  Stethoscope,
   Workflow,
   type LucideIcon,
 } from "lucide-react";
@@ -34,7 +35,10 @@ export type NavSection = { title?: string; items: NavItem[] };
 /** Sidebar navigation — order and labels match the product spec exactly. */
 export const NAV_SECTIONS: NavSection[] = [
   {
-    items: [{ label: "Resumo", href: "/resumo", icon: LayoutDashboard }],
+    items: [
+      { label: "Resumo", href: "/resumo", icon: LayoutDashboard },
+      { label: "Diagnóstico", href: "/diagnostico", icon: Stethoscope },
+    ],
   },
   {
     title: "Plataformas",

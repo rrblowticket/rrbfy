@@ -27,11 +27,67 @@ type MetaInsightRow = {
   spend?: string;
   impressions?: string;
   reach?: string;
+  clicks?: string;
   inline_link_clicks?: string;
+  outbound_clicks?: MetaAction[] | string | number;
   cpm?: string;
   ctr?: string;
   cpc?: string;
   actions?: MetaAction[];
+  action_values?: MetaAction[];
+  video_play_actions?: MetaAction[];
+  video_thruplay_watched_actions?: MetaAction[];
+  video_avg_time_watched_actions?: MetaAction[];
+  video_p25_watched_actions?: MetaAction[];
+  video_p50_watched_actions?: MetaAction[];
+  video_p75_watched_actions?: MetaAction[];
+  video_p95_watched_actions?: MetaAction[];
+  video_p100_watched_actions?: MetaAction[];
+};
+
+type MetaAdEnrichment = {
+  effective_status: string | null;
+  paused_at: string | null;
+  budget: number;
+  budget_type: "CBO" | "ABO" | null;
+  creative_format: "video" | "image" | "carousel" | null;
+  thumbnail_url: string | null;
+};
+
+type MetaAdApiNode = {
+  id: string;
+  effective_status?: string;
+  status?: string;
+  updated_time?: string;
+  adset?: {
+    id?: string;
+    daily_budget?: string;
+    lifetime_budget?: string;
+  };
+  campaign?: {
+    id?: string;
+    daily_budget?: string;
+    lifetime_budget?: string;
+  };
+  creative?: {
+    id?: string;
+    thumbnail_url?: string;
+    image_url?: string;
+    video_id?: string;
+    object_story_spec?: {
+      video_data?: {
+        video_id?: string;
+        image_url?: string;
+      };
+      link_data?: {
+        picture?: string;
+        child_attachments?: unknown[];
+      };
+      photo_data?: {
+        url?: string;
+      };
+    };
+  };
 };
 
 function formatDateInTZ(d: Date): string {
@@ -56,6 +112,142 @@ function extractAction(actions: MetaAction[] | undefined, types: string[]): numb
     if (found) return Math.round(Number(found.value) || 0);
   }
   return 0;
+}
+
+function extractActionDecimal(actions: MetaAction[] | undefined, types: string[]): number {
+  if (!actions) return 0;
+  for (const t of types) {
+    const found = actions.find((a) => a.action_type === t);
+    if (found) {
+      const n = Number(found.value);
+      return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+    }
+  }
+  return 0;
+}
+
+function extractNullableInt(raw: MetaAction[] | string | number | undefined): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "number" || typeof raw === "string") {
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.round(n) : null;
+  }
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const preferred =
+    raw.find((item) => item.action_type === "video_view" || item.action_type === "outbound_click") ??
+    raw[0];
+  const n = Number(preferred?.value);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+
+function extractNullableDecimal(raw: MetaAction[] | undefined): number | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const preferred = raw.find((item) => item.action_type === "video_view") ?? raw[0];
+  const n = Number(preferred?.value);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+}
+
+function extractActionNullableInt(actions: MetaAction[] | undefined, type: string): number | null {
+  if (!actions) return null;
+  const found = actions.find((a) => a.action_type === type);
+  if (!found) return null;
+  const n = Number(found.value);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+
+function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  if (err.code === "42703" || err.code === "PGRST204") return true;
+  const msg = err.message ?? "";
+  return /column .* does not exist/i.test(msg) || /schema cache/i.test(msg);
+}
+
+async function fetchAdsMetadata(
+  accountId: string,
+  accessToken: string,
+): Promise<Map<string, MetaAdEnrichment>> {
+  const map = new Map<string, MetaAdEnrichment>();
+  try {
+    const url = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/act_${accountId}/ads`);
+    url.searchParams.set(
+      "fields",
+      "id,effective_status,status,updated_time,adset{id,daily_budget,lifetime_budget},campaign{id,daily_budget,lifetime_budget},creative{id,thumbnail_url,image_url,video_id,object_story_spec}",
+    );
+    url.searchParams.set("limit", "500");
+    url.searchParams.set("access_token", accessToken);
+
+    let nextUrl: string | null = url.toString();
+    let pages = 0;
+
+    while (nextUrl && pages < 5) {
+      pages += 1;
+      const res = await fetch(nextUrl, { cache: "no-store" });
+      if (!res.ok) break;
+      const json = (await res.json()) as {
+        data?: MetaAdApiNode[];
+        paging?: { next?: string };
+        error?: { message?: string };
+      };
+      if (json.error || !json.data) break;
+
+      for (const ad of json.data) {
+        if (!ad.id) continue;
+        const effectiveStatus = ad.effective_status ?? ad.status ?? null;
+        const campBudgetCents = Number(
+          ad.campaign?.daily_budget ?? ad.campaign?.lifetime_budget ?? 0,
+        );
+        const adsetBudgetCents = Number(
+          ad.adset?.daily_budget ?? ad.adset?.lifetime_budget ?? 0,
+        );
+        let budgetType: "CBO" | "ABO" | null = null;
+        let budget = 0;
+        if (Number.isFinite(campBudgetCents) && campBudgetCents > 0) {
+          budgetType = "CBO";
+          budget = Math.round(campBudgetCents) / 100;
+        } else if (Number.isFinite(adsetBudgetCents) && adsetBudgetCents > 0) {
+          budgetType = "ABO";
+          budget = Math.round(adsetBudgetCents) / 100;
+        }
+
+        const spec = ad.creative?.object_story_spec;
+        let creativeFormat: "video" | "image" | "carousel" | null = null;
+        if (ad.creative?.video_id || spec?.video_data) {
+          creativeFormat = "video";
+        } else if (spec?.link_data?.child_attachments && spec.link_data.child_attachments.length > 0) {
+          creativeFormat = "carousel";
+        } else if (
+          ad.creative?.thumbnail_url ||
+          ad.creative?.image_url ||
+          spec?.link_data ||
+          spec?.photo_data
+        ) {
+          creativeFormat = "image";
+        }
+
+        const thumbnailUrl =
+          ad.creative?.thumbnail_url ??
+          ad.creative?.image_url ??
+          spec?.video_data?.image_url ??
+          spec?.link_data?.picture ??
+          spec?.photo_data?.url ??
+          null;
+
+        map.set(ad.id, {
+          effective_status: effectiveStatus,
+          paused_at: effectiveStatus === "PAUSED" ? (ad.updated_time ?? null) : null,
+          budget,
+          budget_type: budgetType,
+          creative_format: creativeFormat,
+          thumbnail_url: thumbnailUrl,
+        });
+      }
+
+      nextUrl = json.paging?.next ?? null;
+    }
+  } catch {
+    /* Optional enrichment: insights sync must still succeed if ads metadata fails */
+  }
+  return map;
 }
 
 function normalizeAccountId(raw: string): string {
@@ -172,12 +364,29 @@ export async function POST(request: Request) {
     "spend",
     "impressions",
     "reach",
+    "clicks",
     "inline_link_clicks",
+    "outbound_clicks",
     "actions",
+    "action_values",
+    "video_play_actions",
+    "video_thruplay_watched_actions",
+    "video_avg_time_watched_actions",
+    "video_p25_watched_actions",
+    "video_p50_watched_actions",
+    "video_p75_watched_actions",
+    "video_p95_watched_actions",
+    "video_p100_watched_actions",
     "cpm",
     "ctr",
     "cpc",
   ].join(",");
+
+  const purchaseActionTypes = [
+    "offsite_conversion.fb_pixel_purchase",
+    "purchase",
+    "omni_purchase",
+  ];
 
   let totalRows = 0;
   const errors: string[] = [];
@@ -194,6 +403,7 @@ export async function POST(request: Request) {
     firstUrl.searchParams.set("access_token", acc.access_token);
 
     try {
+      const adsMetaPromise = fetchAdsMetadata(acc.account_id, acc.access_token);
       const insights: MetaInsightRow[] = [];
       let nextUrl: string | null = firstUrl.toString();
       let pageCount = 0;
@@ -217,6 +427,8 @@ export async function POST(request: Request) {
         nextUrl = json.paging?.next ?? null;
       }
 
+      const adsMeta = await adsMetaPromise;
+
       if (insights.length > 0) {
         const dates = Array.from(new Set(insights.map((r) => r.date_start)));
         await supabase
@@ -225,45 +437,95 @@ export async function POST(request: Request) {
           .eq("ad_account_id", acc.id)
           .in("date", dates);
 
-        const payload = insights.map((r) => ({
-          ad_account_id: acc.id,
-          date: r.date_start,
-          hour: 0,
-          campaign_id: r.campaign_id,
-          campaign_name: r.campaign_name,
-          adset_id: r.adset_id ?? null,
-          adset_name: r.adset_name ?? null,
-          ad_id: r.ad_id ?? null,
-          ad_name: r.ad_name ?? null,
-          status: "ACTIVE",
-          budget: 0,
-          spend: Number(r.spend ?? 0),
-          impressions: Number(r.impressions ?? 0),
-          reach: Number(r.reach ?? 0),
-          link_clicks:
-            Number(r.inline_link_clicks ?? 0) ||
-            extractAction(r.actions, ["link_click"]),
-          landing_page_views: extractAction(r.actions, [
-            "landing_page_view",
-            "omni_landing_page_view",
-          ]),
-          cpm: Number(r.cpm ?? 0),
-          ctr: Number(r.ctr ?? 0),
-          cpc: Number(r.cpc ?? 0),
-          add_to_cart: extractAction(r.actions, ["add_to_cart", "omni_add_to_cart"]),
-          initiate_checkout: extractAction(r.actions, [
-            "initiate_checkout",
-            "omni_initiated_checkout",
-            "offsite_conversion.fb_pixel_initiate_checkout",
-          ]),
-        }));
+        const basePayload: Record<string, unknown>[] = [];
+        const fullPayload: Record<string, unknown>[] = [];
 
-        const { error: insErr } = await supabase.from("meta_metrics").insert(payload);
+        for (const r of insights) {
+          const meta = r.ad_id ? adsMeta.get(r.ad_id) : undefined;
+          const videoPlays = extractNullableInt(r.video_play_actions);
+          const thruplays = extractNullableInt(r.video_thruplay_watched_actions);
+          const videoAvgTimeSec = extractNullableDecimal(r.video_avg_time_watched_actions);
+          const videoP25 = extractNullableInt(r.video_p25_watched_actions);
+          const videoP50 = extractNullableInt(r.video_p50_watched_actions);
+          const videoP75 = extractNullableInt(r.video_p75_watched_actions);
+          const videoP95 = extractNullableInt(r.video_p95_watched_actions);
+          const videoP100 = extractNullableInt(r.video_p100_watched_actions);
+          const rawVideo3s = extractActionNullableInt(r.actions, "video_view");
+          const hasVideoSignals =
+            videoPlays !== null ||
+            thruplays !== null ||
+            videoP25 !== null ||
+            meta?.creative_format === "video";
+          const video3sViews = rawVideo3s ?? (hasVideoSignals ? 0 : null);
+
+          const baseRow: Record<string, unknown> = {
+            ad_account_id: acc.id,
+            date: r.date_start,
+            hour: 0,
+            campaign_id: r.campaign_id,
+            campaign_name: r.campaign_name,
+            adset_id: r.adset_id ?? null,
+            adset_name: r.adset_name ?? null,
+            ad_id: r.ad_id ?? null,
+            ad_name: r.ad_name ?? null,
+            status: meta?.effective_status ?? "ACTIVE",
+            budget: meta?.budget ?? 0,
+            spend: Number(r.spend ?? 0),
+            impressions: Number(r.impressions ?? 0),
+            reach: Number(r.reach ?? 0),
+            link_clicks:
+              Number(r.inline_link_clicks ?? 0) ||
+              extractAction(r.actions, ["link_click"]),
+            landing_page_views: extractAction(r.actions, [
+              "landing_page_view",
+              "omni_landing_page_view",
+            ]),
+            cpm: Number(r.cpm ?? 0),
+            ctr: Number(r.ctr ?? 0),
+            cpc: Number(r.cpc ?? 0),
+            add_to_cart: extractAction(r.actions, ["add_to_cart", "omni_add_to_cart"]),
+            initiate_checkout: extractAction(r.actions, [
+              "initiate_checkout",
+              "omni_initiated_checkout",
+              "offsite_conversion.fb_pixel_initiate_checkout",
+            ]),
+          };
+
+          basePayload.push(baseRow);
+          fullPayload.push({
+            ...baseRow,
+            total_clicks: Number(r.clicks ?? 0),
+            outbound_clicks: extractNullableInt(r.outbound_clicks),
+            video_plays: videoPlays,
+            video_3s_views: video3sViews,
+            thruplays,
+            video_avg_time_sec: videoAvgTimeSec,
+            video_p25: videoP25,
+            video_p50: videoP50,
+            video_p75: videoP75,
+            video_p95: videoP95,
+            video_p100: videoP100,
+            meta_purchases: extractAction(r.actions, purchaseActionTypes),
+            meta_purchase_value: extractActionDecimal(r.action_values, purchaseActionTypes),
+            effective_status: meta?.effective_status ?? null,
+            paused_at: meta?.paused_at ?? null,
+            budget_type: meta?.budget_type ?? null,
+            creative_format: meta?.creative_format ?? (hasVideoSignals ? "video" : null),
+            thumbnail_url: meta?.thumbnail_url ?? null,
+            video_duration_sec: null,
+          });
+        }
+
+        let { error: insErr } = await supabase.from("meta_metrics").insert(fullPayload);
+        if (isMissingColumnError(insErr)) {
+          const retry = await supabase.from("meta_metrics").insert(basePayload);
+          insErr = retry.error;
+        }
         if (insErr) {
           errors.push(`${acc.name}: ${insErr.message}`);
           continue;
         }
-        totalRows += payload.length;
+        totalRows += basePayload.length;
       }
 
       await supabase
