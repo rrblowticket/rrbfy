@@ -1,4 +1,8 @@
-import { extractTestShortId, parseTrackingString } from "@/lib/tracking/sck";
+import {
+  extractTestShortId,
+  parseTrackingString,
+  pickBestTrackingString,
+} from "@/lib/tracking/sck";
 import { rootCheckoutKey } from "@/lib/webhooks/normalize";
 import type {
   ConsolidatedCheckout,
@@ -122,6 +126,13 @@ export type DecodedUtms = {
   hasAnyTracking: boolean;
 };
 
+function preferRicherUtm(directVal: string | null, pipeVal: string | null): string | null {
+  if (!directVal) return pipeVal;
+  if (!pipeVal) return directVal;
+  if (!splitMetaPart(directVal).id && splitMetaPart(pipeVal).id) return pipeVal;
+  return directVal;
+}
+
 export function decodeAndParseUtms(input: {
   utmSource?: string | null;
   utmCampaign?: string | null;
@@ -133,15 +144,25 @@ export function decodeAndParseUtms(input: {
 }): DecodedUtms {
   const decodedSck = safeDecodeUriValue(input.sck);
   const decodedXcod = safeDecodeUriValue(input.xcod);
-  const parsedFromPipe = parseTrackingString(decodedSck ?? decodedXcod);
+  const bestTracking = pickBestTrackingString(decodedXcod, decodedSck);
+  const parsedFromPipe = parseTrackingString(bestTracking);
 
-  const utmSource = safeDecodeUriValue(input.utmSource) ?? safeDecodeUriValue(parsedFromPipe.utmSource);
-  const utmCampaign =
-    safeDecodeUriValue(input.utmCampaign) ?? safeDecodeUriValue(parsedFromPipe.utmCampaign);
-  const utmMedium = safeDecodeUriValue(input.utmMedium) ?? safeDecodeUriValue(parsedFromPipe.utmMedium);
-  const utmContent =
-    safeDecodeUriValue(input.utmContent) ?? safeDecodeUriValue(parsedFromPipe.utmContent);
-  const utmTerm = safeDecodeUriValue(input.utmTerm) ?? safeDecodeUriValue(parsedFromPipe.utmTerm);
+  const utmSource =
+    safeDecodeUriValue(input.utmSource) ?? safeDecodeUriValue(parsedFromPipe.utmSource);
+  const utmCampaign = preferRicherUtm(
+    safeDecodeUriValue(input.utmCampaign),
+    safeDecodeUriValue(parsedFromPipe.utmCampaign),
+  );
+  const utmMedium = preferRicherUtm(
+    safeDecodeUriValue(input.utmMedium),
+    safeDecodeUriValue(parsedFromPipe.utmMedium),
+  );
+  const utmContent = preferRicherUtm(
+    safeDecodeUriValue(input.utmContent),
+    safeDecodeUriValue(parsedFromPipe.utmContent),
+  );
+  const utmTerm =
+    safeDecodeUriValue(input.utmTerm) ?? safeDecodeUriValue(parsedFromPipe.utmTerm);
 
   const campaign = splitMetaPart(utmCampaign);
   const adset = splitMetaPart(utmMedium);

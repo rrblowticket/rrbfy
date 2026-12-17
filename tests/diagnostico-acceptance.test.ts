@@ -18,6 +18,12 @@ import type {
   HotmartChannelHealthSummary,
 } from "@/lib/diagnostico/types";
 import { resolveHotmartBasicCandidates } from "@/lib/webhooks/hotmart-sync";
+import {
+  parseTrackingString,
+  pickBestTrackingString,
+} from "@/lib/tracking/sck";
+import { auditMetaAdNode } from "@/lib/tracking/meta-ad-utm-audit";
+import { normalizePayload } from "@/lib/webhooks/normalize";
 
 const HEALTHY_HOTMART: HotmartChannelHealthSummary = {
   api: {
@@ -628,4 +634,141 @@ test("Cenário 12: Economia unitária inviável, modo custo parcial e isolamento
   // Templates Renave na Prática & Carro Usado Sem Cilada vêm desativados por padrão e nunca acoplam dashboards
   assert.equal(REFERENCE_TEMPLATES.renave_na_pratica.isReferenceActivated, false);
   assert.equal(REFERENCE_TEMPLATES.carro_usado_sem_cilada.isReferenceActivated, false);
+});
+
+test("Cenário 13: parseTrackingString resiste a pipes no nome, utm_term ausente e URI-encoding (%7C)", () => {
+  const piped = parseTrackingString(
+    "FB|[CBO] | Vistoria|1202100001|01 | Aberto|1202100002|AD_07N|1202100003|Instagram_Reels",
+  );
+  assert.equal(piped.utmSource, "FB");
+  assert.equal(piped.utmCampaign, "[CBO] | Vistoria|1202100001");
+  assert.equal(piped.utmMedium, "01 | Aberto|1202100002");
+  assert.equal(piped.utmContent, "AD_07N|1202100003");
+  assert.equal(piped.utmTerm, "Instagram_Reels");
+
+  const noTerm = parseTrackingString(
+    "FB|Camp|1202100001|Adset|1202100002|Ad|1202100003",
+  );
+  assert.equal(noTerm.utmSource, "FB");
+  assert.equal(noTerm.utmCampaign, "Camp|1202100001");
+  assert.equal(noTerm.utmMedium, "Adset|1202100002");
+  assert.equal(noTerm.utmContent, "Ad|1202100003");
+  assert.equal(noTerm.utmTerm, null);
+
+  const encoded = parseTrackingString(
+    "FB%7CCamp%7C1202100001%7CAdset%7C1202100002%7CAd%7C1202100003%7CReels",
+  );
+  assert.equal(encoded.utmSource, "FB");
+  assert.equal(encoded.utmCampaign, "Camp|1202100001");
+  assert.equal(encoded.utmMedium, "Adset|1202100002");
+  assert.equal(encoded.utmContent, "Ad|1202100003");
+  assert.equal(encoded.utmTerm, "Reels");
+});
+
+test("Cenário 14: pickBestTrackingString e normalizePayload priorizam xcod completo sobre sck truncado", () => {
+  const truncatedSck = "FB|CampanhaMuitoLongaDeVistori";
+  const fullXcod =
+    "FB|CampanhaMuitoLongaDeVistoria|1202100001|Conjunto Aberto|1202100002|AD_07N_VIDEO_V1|1202100003|Instagram_Feed";
+
+  assert.equal(pickBestTrackingString(truncatedSck, fullXcod), fullXcod);
+
+  const normalized = normalizePayload("hotmart", {
+    event: "PURCHASE_APPROVED",
+    data: {
+      product: { name: "Carro Usado Sem Cilada" },
+      purchase: {
+        transaction: "HP987654321",
+        status: "APPROVED",
+        price: { value: 29.9 },
+        payment: { type: "PIX" },
+        origin: {
+          sck: truncatedSck,
+          xcod: fullXcod,
+        },
+      },
+    },
+  });
+
+  assert.ok(normalized);
+  assert.equal(normalized.utmSource, "FB");
+  assert.equal(normalized.utmCampaign, "CampanhaMuitoLongaDeVistoria|1202100001");
+  assert.equal(normalized.utmMedium, "Conjunto Aberto|1202100002");
+  assert.equal(normalized.utmContent, "AD_07N_VIDEO_V1|1202100003");
+  assert.equal(normalized.utmTerm, "Instagram_Feed");
+});
+
+test("Cenário 15: auditMetaAdNode detecta url_tags vazio, '?' inicial quebrando UTM e configuração válida", () => {
+  const emptyTags = auditMetaAdNode(
+    {
+      id: "ad-empty",
+      name: "AD_07N_VIDEO_V1",
+      effective_status: "ACTIVE",
+      campaign: { id: "c1", name: "Campanha Teste" },
+      creative: {
+        url_tags: "",
+        object_story_spec: {
+          video_data: {
+            call_to_action: {
+              value: { link: "https://carrousadosemcilada.vercel.app/" },
+            },
+          },
+        },
+      },
+    },
+    true,
+  );
+  assert.equal(emptyTags.status, "error");
+  assert.equal(emptyTags.hasAllRequiredUtms, false);
+  assert.deepEqual(emptyTags.missingParams, [
+    "utm_source",
+    "utm_campaign",
+    "utm_medium",
+    "utm_content",
+  ]);
+
+  const leadingQuestion = auditMetaAdNode(
+    {
+      id: "ad-q",
+      name: "AD_02N_VIDEO_V1",
+      effective_status: "ACTIVE",
+      creative: {
+        url_tags:
+          "?utm_source=FB&utm_campaign={{campaign.name}}|{{campaign.id}}&utm_medium={{adset.name}}|{{adset.id}}&utm_content={{ad.name}}|{{ad.id}}&utm_term={{placement}}",
+        object_story_spec: {
+          video_data: {
+            call_to_action: {
+              value: { link: "https://carrousadosemcilada.vercel.app/" },
+            },
+          },
+        },
+      },
+    },
+    true,
+  );
+  assert.equal(leadingQuestion.status, "error");
+  assert.equal(leadingQuestion.hasLeadingQuestionMarkInTags, true);
+
+  const validAd = auditMetaAdNode(
+    {
+      id: "ad-ok",
+      name: "AD_09N_VIDEO_V1",
+      effective_status: "ACTIVE",
+      creative: {
+        url_tags:
+          "utm_source=FB&utm_campaign={{campaign.name}}|{{campaign.id}}&utm_medium={{adset.name}}|{{adset.id}}&utm_content={{ad.name}}|{{ad.id}}&utm_term={{placement}}",
+        object_story_spec: {
+          video_data: {
+            call_to_action: {
+              value: { link: "https://carrousadosemcilada.vercel.app/" },
+            },
+          },
+        },
+      },
+    },
+    true,
+  );
+  assert.equal(validAd.status, "ok");
+  assert.equal(validAd.hasAllRequiredUtms, true);
+  assert.equal(validAd.hasDynamicIdMacros, true);
+  assert.equal(validAd.destinationHost, "carrousadosemcilada.vercel.app");
 });

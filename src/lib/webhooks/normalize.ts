@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { parseTrackingString } from "@/lib/tracking/sck";
+import { parseTrackingString, pickBestTrackingString } from "@/lib/tracking/sck";
 
 export type OrderStatus =
   | "approved"
@@ -181,8 +181,12 @@ export function normalizePayload(
     const buyer = (data.buyer ?? {}) as Record<string, unknown>;
     const price = (purchase.price ?? {}) as Record<string, unknown>;
     const payment = (purchase.payment ?? {}) as Record<string, unknown>;
-    const origin = (purchase.origin ?? {}) as Record<string, unknown>;
-    const tracking = (purchase.tracking ?? {}) as Record<string, unknown>;
+    const rawPurchaseOrigin = (purchase.origin ?? {}) as Record<string, unknown>;
+    const rawDataOrigin = (data.origin ?? {}) as Record<string, unknown>;
+    const origin = { ...rawDataOrigin, ...rawPurchaseOrigin };
+    const rawPurchaseTracking = (purchase.tracking ?? {}) as Record<string, unknown>;
+    const rawDataTracking = (data.tracking ?? {}) as Record<string, unknown>;
+    const tracking = { ...rawDataTracking, ...rawPurchaseTracking };
 
     // Evaluate purchase.status first because body.event can be PURCHASE_DELAYED / PURCHASE_BILLET_PRINTED / etc.
     const status = mapStatus(purchase.status) ?? mapStatus(body.event);
@@ -236,11 +240,7 @@ export function normalizePayload(
     const xcod = str(origin.xcod) ?? str(tracking.external_code);
     const sck = str(origin.sck) ?? str(tracking.source_sck);
     const src = str(origin.src) ?? str(tracking.source);
-    const trackingStr =
-      (sck && sck.includes("|") ? sck : null) ??
-      (xcod && xcod.includes("|") ? xcod : null) ??
-      sck ??
-      xcod;
+    const trackingStr = pickBestTrackingString(xcod, sck, src);
     const parsed = parseTrackingString(trackingStr);
 
     return {
@@ -251,11 +251,27 @@ export function normalizePayload(
       paymentMethod: mapPayment(payment.type ?? payment.method),
       grossAmount: gross,
       netAmount: net,
-      utmSource: parsed.utmSource ?? src,
-      utmCampaign: parsed.utmCampaign,
-      utmMedium: parsed.utmMedium,
-      utmContent: parsed.utmContent,
-      utmTerm: parsed.utmTerm,
+      utmSource:
+        parsed.utmSource ??
+        str(origin.utm_source) ??
+        str(tracking.utm_source) ??
+        src,
+      utmCampaign:
+        parsed.utmCampaign ??
+        str(origin.utm_campaign) ??
+        str(tracking.utm_campaign),
+      utmMedium:
+        parsed.utmMedium ??
+        str(origin.utm_medium) ??
+        str(tracking.utm_medium),
+      utmContent:
+        parsed.utmContent ??
+        str(origin.utm_content) ??
+        str(tracking.utm_content),
+      utmTerm:
+        parsed.utmTerm ??
+        str(origin.utm_term) ??
+        str(tracking.utm_term),
       xcod,
       sck,
       customerEmail: str(buyer.email),
@@ -391,7 +407,8 @@ export function normalizePayload(
 
 /**
  * Re-parses stored raw Hotmart payloads in `webhook_events` to fix historical orders
- * that previously stored `commissions[0]` (`MARKETPLACE` fee) instead of `PRODUCER` commission.
+ * that previously stored `commissions[0]` (`MARKETPLACE` fee) instead of `PRODUCER` commission
+ * or missed/truncated UTMs from `xcod`/`sck`.
  */
 export async function repairHotmartOrdersForUser(
   supabase: SupabaseClient,
@@ -401,7 +418,7 @@ export async function repairHotmartOrdersForUser(
     .from("webhook_events")
     .select("payload,created_at")
     .eq("platform", "hotmart")
-    .order("created_at", { ascending: true })
+    .order("created_at", { ascending: false })
     .limit(250);
 
   if (userId) {
@@ -411,14 +428,55 @@ export async function repairHotmartOrdersForUser(
   const { data: events } = await evQuery;
   if (!events || events.length === 0) return 0;
 
-  const expectedByExternalId = new Map<string, { gross: number; net: number }>();
-  for (const ev of events) {
+  const hasMetaId = (v: string | null | undefined) =>
+    Boolean(v && /(?:^|\|)\d{8,}$/.test(v.trim()));
+  const pickUtm = (
+    prevVal: string | null | undefined,
+    nextVal: string | null | undefined,
+  ) => {
+    if (!nextVal) return prevVal ?? null;
+    if (!prevVal) return nextVal;
+    if (!hasMetaId(prevVal) && hasMetaId(nextVal)) return nextVal;
+    return prevVal;
+  };
+
+  type ExpectedOrderState = {
+    gross: number;
+    net: number;
+    utmSource: string | null;
+    utmCampaign: string | null;
+    utmMedium: string | null;
+    utmContent: string | null;
+    utmTerm: string | null;
+    xcod: string | null;
+    sck: string | null;
+  };
+
+  const expectedByExternalId = new Map<string, ExpectedOrderState>();
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
     if (!ev.payload || typeof ev.payload !== "object") continue;
     const normalized = normalizePayload("hotmart", ev.payload as Record<string, unknown>);
     if (!normalized) continue;
+    const prev = expectedByExternalId.get(normalized.externalOrderId);
     expectedByExternalId.set(normalized.externalOrderId, {
       gross: normalized.grossAmount,
       net: normalized.netAmount,
+      utmSource: prev?.utmSource ?? normalized.utmSource ?? null,
+      utmCampaign: pickUtm(prev?.utmCampaign, normalized.utmCampaign),
+      utmMedium: pickUtm(prev?.utmMedium, normalized.utmMedium),
+      utmContent: pickUtm(prev?.utmContent, normalized.utmContent),
+      utmTerm: prev?.utmTerm ?? normalized.utmTerm ?? null,
+      xcod:
+        pickBestTrackingString(normalized.xcod, prev?.xcod) ??
+        normalized.xcod ??
+        prev?.xcod ??
+        null,
+      sck:
+        pickBestTrackingString(normalized.sck, prev?.sck) ??
+        normalized.sck ??
+        prev?.sck ??
+        null,
     });
   }
 
@@ -426,8 +484,11 @@ export async function repairHotmartOrdersForUser(
 
   let ordQuery = supabase
     .from("sales_orders")
-    .select("id,external_order_id,gross_amount,net_amount")
+    .select(
+      "id,external_order_id,gross_amount,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,xcod,sck",
+    )
     .eq("platform", "hotmart")
+    .order("created_at", { ascending: false })
     .limit(250);
 
   if (userId) {
@@ -441,15 +502,55 @@ export async function repairHotmartOrdersForUser(
   for (const order of orders) {
     const expected = expectedByExternalId.get(String(order.external_order_id));
     if (!expected) continue;
+    const updates: Record<string, unknown> = {};
     const curNet = Number(order.net_amount ?? 0);
     const curGross = Number(order.gross_amount ?? 0);
+    if (Math.abs(curNet - expected.net) >= 0.01) {
+      updates.net_amount = expected.net;
+    }
+    if (Math.abs(curGross - expected.gross) >= 0.01) {
+      updates.gross_amount = expected.gross;
+    }
+
+    const curSource = str(order.utm_source);
+    const curCampaign = str(order.utm_campaign);
+    const curMedium = str(order.utm_medium);
+    const curContent = str(order.utm_content);
+    const curTerm = str(order.utm_term);
+    const curXcod = str(order.xcod);
+    const curSck = str(order.sck);
+
+    if (!curSource && expected.utmSource) updates.utm_source = expected.utmSource;
     if (
-      Math.abs(curNet - expected.net) >= 0.01 ||
-      Math.abs(curGross - expected.gross) >= 0.01
+      expected.utmCampaign &&
+      (!curCampaign || (!hasMetaId(curCampaign) && hasMetaId(expected.utmCampaign)))
     ) {
+      updates.utm_campaign = expected.utmCampaign;
+    }
+    if (
+      expected.utmMedium &&
+      (!curMedium || (!hasMetaId(curMedium) && hasMetaId(expected.utmMedium)))
+    ) {
+      updates.utm_medium = expected.utmMedium;
+    }
+    if (
+      expected.utmContent &&
+      (!curContent || (!hasMetaId(curContent) && hasMetaId(expected.utmContent)))
+    ) {
+      updates.utm_content = expected.utmContent;
+    }
+    if (!curTerm && expected.utmTerm) updates.utm_term = expected.utmTerm;
+    if (expected.xcod && (!curXcod || (!curXcod.includes("|") && expected.xcod.includes("|")))) {
+      updates.xcod = expected.xcod;
+    }
+    if (expected.sck && (!curSck || (!curSck.includes("|") && expected.sck.includes("|")))) {
+      updates.sck = expected.sck;
+    }
+
+    if (Object.keys(updates).length > 0) {
       const { error } = await supabase
         .from("sales_orders")
-        .update({ gross_amount: expected.gross, net_amount: expected.net })
+        .update(updates)
         .eq("id", order.id);
       if (!error) repaired += 1;
     }

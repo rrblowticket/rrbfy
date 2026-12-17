@@ -30,6 +30,10 @@ import { Button } from "@/components/ui/button";
 import { PixelPanel, type PixelConfigItem } from "./pixel-panel";
 import { TestsPanel } from "./tests-panel";
 import { cn } from "@/lib/utils";
+import type { AdUtmAuditItem } from "@/lib/tracking/meta-ad-utm-audit";
+
+const META_UTM_TEMPLATE =
+  "utm_source=FB&utm_campaign={{campaign.name}}|{{campaign.id}}&utm_medium={{adset.name}}|{{adset.id}}&utm_content={{ad.name}}|{{ad.id}}&utm_term={{placement}}";
 
 type AdAccountItem = {
   id: string;
@@ -200,6 +204,16 @@ function DashboardIntegrationsWizard() {
     issues: string[];
     checkedAds: number;
     checkedOrders: number;
+    metaLiveChecked?: boolean;
+    adAudits?: AdUtmAuditItem[];
+    orderSummary?: {
+      totalDashboardOrders: number;
+      syntheticTestOrdersCount: number;
+      realOrdersCount: number;
+      realWithFullUtmsCount: number;
+      realMissingUtmsCount: number;
+      emptyOriginFromHotmartCount: number;
+    };
   } | null>(null);
 
   const loadAll = useCallback(async (silent = true) => {
@@ -478,6 +492,16 @@ function DashboardIntegrationsWizard() {
       issues?: string[];
       checkedAds?: number;
       checkedOrders?: number;
+      metaLiveChecked?: boolean;
+      adAudits?: AdUtmAuditItem[];
+      orderSummary?: {
+        totalDashboardOrders: number;
+        syntheticTestOrdersCount: number;
+        realOrdersCount: number;
+        realWithFullUtmsCount: number;
+        realMissingUtmsCount: number;
+        emptyOriginFromHotmartCount: number;
+      };
     };
     setDiagLoading(false);
     if (json.ok && json.status) {
@@ -486,6 +510,9 @@ function DashboardIntegrationsWizard() {
         issues: json.issues ?? [],
         checkedAds: json.checkedAds ?? 0,
         checkedOrders: json.checkedOrders ?? 0,
+        metaLiveChecked: Boolean(json.metaLiveChecked),
+        adAudits: json.adAudits ?? [],
+        orderSummary: json.orderSummary,
       });
     }
   }
@@ -1274,33 +1301,162 @@ function DashboardIntegrationsWizard() {
             </div>
 
             {diagResult && (
-              <div
-                className={cn(
-                  "rounded-xl border p-4 text-xs",
-                  diagResult.status === "approved"
-                    ? "border-positive/30 bg-positive/10 text-positive"
-                    : diagResult.status === "warning"
-                      ? "border-chart-amber/30 bg-chart-amber/10 text-chart-amber"
-                      : "border-negative/30 bg-negative/10 text-negative",
+              <div className="space-y-4">
+                <div
+                  className={cn(
+                    "rounded-xl border p-4 text-xs",
+                    diagResult.status === "approved"
+                      ? "border-positive/30 bg-positive/10 text-positive"
+                      : diagResult.status === "warning"
+                        ? "border-chart-amber/30 bg-chart-amber/10 text-chart-amber"
+                        : "border-negative/30 bg-negative/10 text-negative",
+                  )}
+                >
+                  <p className="text-sm font-semibold">
+                    {diagResult.status === "approved"
+                      ? "Configuração aprovada!"
+                      : diagResult.status === "warning"
+                        ? "Aviso de configuração"
+                        : "Configuração incorreta"}
+                  </p>
+                  <p className="mt-1 opacity-90">
+                    Verificados {diagResult.checkedAds} anúncio(s)
+                    {diagResult.metaLiveChecked ? " (inspeção ao vivo no Meta Ads)" : ""} e{" "}
+                    {diagResult.checkedOrders} pedido(s) deste dashboard.
+                  </p>
+                  {diagResult.issues.length > 0 && (
+                    <ul className="mt-2 list-disc space-y-1 pl-4">
+                      {diagResult.issues.map((issue) => (
+                        <li key={issue}>{issue}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                {diagResult.orderSummary && (
+                  <div className="grid gap-2.5 sm:grid-cols-3">
+                    <div className="rounded-lg border border-line bg-app px-3.5 py-2.5">
+                      <p className="text-[11px] text-muted">Testes de funil validados</p>
+                      <p className="mt-0.5 font-mono text-base font-semibold text-fg">
+                        {diagResult.orderSummary.syntheticTestOrdersCount}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-line bg-app px-3.5 py-2.5">
+                      <p className="text-[11px] text-muted">Pedidos reais com UTM</p>
+                      <p className="mt-0.5 font-mono text-base font-semibold text-positive">
+                        {diagResult.orderSummary.realWithFullUtmsCount}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-line bg-app px-3.5 py-2.5">
+                      <p className="text-[11px] text-muted">Pedidos reais sem UTM</p>
+                      <p
+                        className={cn(
+                          "mt-0.5 font-mono text-base font-semibold",
+                          diagResult.orderSummary.realMissingUtmsCount > 0
+                            ? "text-chart-amber"
+                            : "text-fg",
+                        )}
+                      >
+                        {diagResult.orderSummary.realMissingUtmsCount}
+                      </p>
+                      {diagResult.orderSummary.emptyOriginFromHotmartCount > 0 && (
+                        <p className="mt-0.5 text-[10px] text-muted">
+                          {diagResult.orderSummary.emptyOriginFromHotmartCount} vieram da Hotmart sem sck/xcod
+                        </p>
+                      )}
+                    </div>
+                  </div>
                 )}
-              >
-                <p className="text-sm font-semibold">
-                  {diagResult.status === "approved"
-                    ? "Configuração aprovada!"
-                    : diagResult.status === "warning"
-                      ? "Aviso de configuração"
-                      : "Configuração incorreta"}
-                </p>
-                <p className="mt-1 opacity-90">
-                  Verificados {diagResult.checkedAds} registro(s) de anúncios e{" "}
-                  {diagResult.checkedOrders} pedido(s).
-                </p>
-                {diagResult.issues.length > 0 && (
-                  <ul className="mt-2 list-disc space-y-1 pl-4">
-                    {diagResult.issues.map((issue) => (
-                      <li key={issue}>{issue}</li>
-                    ))}
-                  </ul>
+
+                {diagResult.adAudits && diagResult.adAudits.length > 0 && (
+                  <div className="overflow-hidden rounded-xl border border-line bg-app">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
+                      <p className="text-xs font-semibold text-fg">
+                        Inspeção ao vivo dos anúncios no Meta Ads ({diagResult.adAudits.length})
+                      </p>
+                      <span className="text-[11px] text-muted">
+                        Parâmetros de URL (url_tags) por anúncio
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-line text-[11px] text-muted">
+                            <th className="px-3 py-2 font-medium">Anúncio / Campanha</th>
+                            <th className="px-3 py-2 font-medium">Status Meta</th>
+                            <th className="px-3 py-2 font-medium">Destino</th>
+                            <th className="px-3 py-2 font-medium">UTMs</th>
+                            <th className="px-3 py-2 font-medium">Diagnóstico</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-line">
+                          {diagResult.adAudits.map((ad) => (
+                            <tr key={ad.adId} className="align-top">
+                              <td className="px-3 py-2.5">
+                                <p className="font-medium text-fg">{ad.adName}</p>
+                                {ad.campaignName && (
+                                  <p className="text-[11px] text-muted">{ad.campaignName}</p>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5 whitespace-nowrap">
+                                <Badge
+                                  tone={ad.effectiveStatus === "ACTIVE" ? "primary" : "neutral"}
+                                >
+                                  {ad.effectiveStatus === "ACTIVE"
+                                    ? "ATIVO"
+                                    : `${ad.effectiveStatus}${ad.hadDelivery ? " · teve entrega" : ""}`}
+                                </Badge>
+                              </td>
+                              <td className="px-3 py-2.5 font-mono text-[11px] text-muted">
+                                {ad.destinationHost ?? "Link não exposto"}
+                              </td>
+                              <td className="px-3 py-2.5 whitespace-nowrap">
+                                <Badge
+                                  tone={
+                                    ad.status === "ok"
+                                      ? "positive"
+                                      : ad.status === "warning"
+                                        ? "warning"
+                                        : "negative"
+                                  }
+                                >
+                                  {ad.status === "ok"
+                                    ? "UTMs OK"
+                                    : ad.status === "warning"
+                                      ? "Atenção"
+                                      : ad.hasLeadingQuestionMarkInTags
+                                        ? "Erro no '?'"
+                                        : ad.hasSingleBraceMacroTypo
+                                          ? "Macro inválida"
+                                          : "Sem UTMs"}
+                                </Badge>
+                              </td>
+                              <td className="px-3 py-2.5 text-[11px] text-fg">
+                                {ad.diagnosisPtBr}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {diagResult.adAudits?.some((ad) => ad.status !== "ok") && (
+                  <div className="space-y-2 rounded-xl border border-line bg-app p-4 text-xs">
+                    <p className="font-medium text-fg">
+                      Correção rápida no Gerenciador de Anúncios (Meta Ads)
+                    </p>
+                    <p className="text-[11px] text-muted">
+                      Cole no campo &ldquo;Parâmetros de URL&rdquo; de cada anúncio listado acima (sem &ldquo;?&rdquo; no início) e publique a alteração no Gerenciador de Anúncios.
+                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-card p-3">
+                      <code className="font-mono text-[11px] break-all text-positive-bright">
+                        {META_UTM_TEMPLATE}
+                      </code>
+                      <CopyBtn text={META_UTM_TEMPLATE} label="Copiar UTMs" />
+                    </div>
+                  </div>
                 )}
               </div>
             )}
