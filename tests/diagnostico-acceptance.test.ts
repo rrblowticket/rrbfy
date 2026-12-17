@@ -543,14 +543,48 @@ test("Cenário 11: Guarda Hotmart 401 + vendas comerciais sem UTM protegem contr
   assert.equal(report401.summary.commercialNetRevenue, 84);
   assert.equal(report401.dataQuality.overallTrustLabel, "acao_necessaria_integracao");
 
-  // Testa resolução de credenciais Basic da Hotmart (inclui "Basic ..." colado no campo secret ou hottok)
-  const basicB64 = Buffer.from("cid-123:csec-456").toString("base64");
-  const candidates = resolveHotmartBasicCandidates(
-    "other-id",
-    `Basic ${basicB64}`,
-    basicB64,
+  // Quando o Webhook está healthy mesmo com API REST em 401 e não há vendas sem UTM ocultas,
+  // a Regra B normal funciona e o selo passa para leitura parcial (sem sequestrar todo o painel como erro crítico).
+  const reportWebhookHealthyApi401 = evaluateDiagnosticReport(
+    makeInput({
+      hotmartHealth: {
+        api: {
+          status: "auth_error",
+          httpStatus: 401,
+          message: "Full authentication is required to access this resource",
+        },
+        webhook: {
+          configured: true,
+          status: "healthy",
+          message: "Webhook ativo",
+          lastEventAt: "2026-12-14T15:00:00Z",
+        },
+      },
+      metaRows: [makeMetaRow({ spend: 95 })],
+      orders: [],
+    }),
   );
-  assert.ok(candidates.some((c) => c.basic === basicB64 && c.source === "secret_as_basic"));
+  const adHealthyWh = reportWebhookHealthyApi401.hierarchy[0].children[0].children[0];
+  assert.equal(adHealthyWh.ruleTriggered, "B");
+  assert.equal(adHealthyWh.recommendPause, true);
+  assert.equal(reportWebhookHealthyApi401.dataQuality.overallTrustLabel, "parcial");
+  const stage10 = reportWebhookHealthyApi401.stages.find((s) => s.id === "atribuicao_utm");
+  assert.equal(stage10?.status, "warning");
+
+  // Testa resolução de credenciais Basic da Hotmart (inclui "Basic ...", padding ausente, espaços, swapped e hottok)
+  const basicFull = Buffer.from("cid-123:csec-456").toString("base64");
+  const basicNoPad = basicFull.replace(/=+$/, "");
+  const candsFromSecret = resolveHotmartBasicCandidates("other-id", `  Basic   ${basicNoPad} `, null);
+  assert.ok(candsFromSecret.some((c) => c.basic === basicFull && c.source === "secret_as_basic"));
+
+  const candsFromId = resolveHotmartBasicCandidates(`Basic ${basicFull}`, "other-sec", null);
+  assert.ok(candsFromId.some((c) => c.basic === basicFull && c.source === "id_as_basic"));
+
+  const candsFromHottok = resolveHotmartBasicCandidates("", "", basicFull);
+  assert.ok(candsFromHottok.some((c) => c.basic === basicFull && c.source === "hottok_as_basic"));
+
+  const candsSwapped = resolveHotmartBasicCandidates("csec-456", "cid-123", null);
+  assert.ok(candsSwapped.some((c) => c.basic === basicFull && c.source === "swapped"));
 });
 
 test("Cenário 12: Economia unitária inviável, modo custo parcial e isolamento estrito entre dashboards", () => {

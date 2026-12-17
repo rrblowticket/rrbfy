@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import {
+  resolveHotmartBasicCandidates,
+  verifyHotmartCredentialsLive,
+} from "@/lib/webhooks/hotmart-sync";
 
 function maskSecret(val: string | null | undefined): string | null {
   if (!val) return null;
@@ -49,7 +53,7 @@ export async function GET(request: Request) {
 
   const sharedHotmartQuery = supabase
     .from("webhooks_config")
-    .select("id,name,secret_token,client_id,client_secret,status")
+    .select("id,name,secret_token,client_id,client_secret,hottok,status")
     .eq("user_id", user.id)
     .eq("platform", "hotmart")
     .eq("status", "active")
@@ -176,6 +180,7 @@ export async function GET(request: Request) {
     secret_token: string;
     client_id?: string | null;
     client_secret?: string | null;
+    hottok?: string | null;
   }[];
   const preferredHotmart =
     sharedHotmartRows.find((w) => w.client_id && w.client_secret) ??
@@ -190,10 +195,14 @@ export async function GET(request: Request) {
     dashboards: dashboardsRes.data ?? [],
     sharedHotmart: {
       connected: Boolean(preferredHotmart),
+      id: preferredHotmart ? String(preferredHotmart.id) : null,
       hasApiCredentials: Boolean(
         preferredHotmart?.client_id && preferredHotmart?.client_secret,
       ),
       name: preferredHotmart ? String(preferredHotmart.name) : null,
+      client_id: preferredHotmart?.client_id ? String(preferredHotmart.client_id) : null,
+      has_client_secret: Boolean(preferredHotmart?.client_secret),
+      has_hottok: Boolean(preferredHotmart?.hottok),
       secret_token: preferredHotmart ? String(preferredHotmart.secret_token) : null,
     },
   });
@@ -290,19 +299,38 @@ export async function POST(request: Request) {
   if (action === "create_webhook") {
     const platform = String(body.platform ?? "hotmart").toLowerCase();
     const name = String(body.name ?? "").trim();
-    const clientId = String(body.client_id ?? "").trim() || null;
-    const clientSecret = String(body.client_secret ?? "").trim() || null;
+    const rawBasicToken = String(body.basic_token ?? "").trim();
+    let clientId = String(body.client_id ?? "").trim() || null;
+    let clientSecret = String(body.client_secret ?? "").trim() || null;
     const hottok = String(body.hottok ?? "").trim() || null;
     const dashboardId = body.dashboard_id ? String(body.dashboard_id) : null;
 
     if (!name) {
       return NextResponse.json({ ok: false, error: "Informe o nome do webhook." }, { status: 400 });
     }
-    if (platform === "hotmart" && (!clientId || !clientSecret || !hottok)) {
+    if (platform === "hotmart" && !hottok) {
       return NextResponse.json(
-        { ok: false, error: "Para Hotmart, Client ID, Client Secret e Token (Hottok) são obrigatórios." },
+        { ok: false, error: "Para Hotmart, informe ao menos o Hottok de verificação do webhook." },
         { status: 400 },
       );
+    }
+
+    if (platform === "hotmart" && (rawBasicToken || clientId || clientSecret)) {
+      const cands = resolveHotmartBasicCandidates(
+        clientId ?? "",
+        rawBasicToken || (clientSecret ?? ""),
+        hottok,
+      );
+      const parsed = cands.find(
+        (c) =>
+          c.source === "secret_as_basic" ||
+          c.source === "id_as_basic" ||
+          c.source === "hottok_as_basic",
+      );
+      if (parsed) {
+        clientId = parsed.clientId;
+        clientSecret = parsed.clientSecret;
+      }
     }
 
     const secretToken = `wh_${crypto.randomUUID().replace(/-/g, "")}`;
@@ -329,8 +357,11 @@ export async function POST(request: Request) {
   if (action === "update_webhook") {
     const id = String(body.id ?? "").trim();
     const name = String(body.name ?? "").trim();
-    const clientId = String(body.client_id ?? "").trim();
-    const clientSecret = String(body.client_secret ?? "").trim();
+    const clearApiCredentials = Boolean(body.clear_api_credentials);
+    const verifyHotmart = Boolean(body.verify_hotmart);
+    const rawBasicToken = String(body.basic_token ?? "").trim();
+    let clientId = String(body.client_id ?? "").trim();
+    let clientSecret = String(body.client_secret ?? "").trim();
     const hottok = String(body.hottok ?? "").trim();
 
     if (!id) {
@@ -342,9 +373,60 @@ export async function POST(request: Request) {
 
     const patch: Record<string, unknown> = {};
     if (name) patch.name = name;
-    if (clientId) patch.client_id = clientId;
-    if (clientSecret) patch.client_secret = clientSecret;
     if (hottok) patch.hottok = hottok;
+
+    if (clearApiCredentials) {
+      patch.client_id = null;
+      patch.client_secret = null;
+    } else {
+      if (rawBasicToken) {
+        const parsed = resolveHotmartBasicCandidates("", rawBasicToken).find(
+          (c) => c.source === "secret_as_basic",
+        );
+        if (!parsed) {
+          return NextResponse.json(
+            { ok: false, error: "Token Basic inválido. Cole exatamente o código Basic completo gerado na Hotmart." },
+            { status: 400 },
+          );
+        }
+        clientId = parsed.clientId;
+        clientSecret = parsed.clientSecret;
+      } else if (clientId || clientSecret) {
+        const parsed = resolveHotmartBasicCandidates(clientId, clientSecret).find(
+          (c) => c.source === "secret_as_basic" || c.source === "id_as_basic",
+        );
+        if (parsed) {
+          clientId = parsed.clientId;
+          clientSecret = parsed.clientSecret;
+        }
+      }
+
+      if (verifyHotmart) {
+        const { data: existingRow } = await supabase
+          .from("webhooks_config")
+          .select("client_id,client_secret,hottok")
+          .eq("id", id)
+          .eq("user_id", user.id)
+          .maybeSingle();
+
+        const effId = clientId || String(existingRow?.client_id ?? "").trim();
+        const effSecret = clientSecret || String(existingRow?.client_secret ?? "").trim();
+        const effHottok = hottok || (existingRow?.hottok ? String(existingRow.hottok) : null);
+
+        const live = await verifyHotmartCredentialsLive(effId, effSecret, effHottok);
+        if (!live.ok) {
+          return NextResponse.json(
+            { ok: false, error: live.messagePtBr },
+            { status: 400 },
+          );
+        }
+        if (live.resolvedClientId) clientId = live.resolvedClientId;
+        if (live.resolvedClientSecret) clientSecret = live.resolvedClientSecret;
+      }
+
+      if (clientId) patch.client_id = clientId;
+      if (clientSecret) patch.client_secret = clientSecret;
+    }
 
     if (Object.keys(patch).length === 0) {
       return NextResponse.json(

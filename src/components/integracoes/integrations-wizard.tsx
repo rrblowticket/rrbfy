@@ -60,8 +60,10 @@ type WebhookItem = {
 
 type SharedHotmartInfo = {
   connected: boolean;
+  id?: string | null;
   hasApiCredentials: boolean;
   name: string | null;
+  client_id?: string | null;
   secret_token: string | null;
 };
 
@@ -226,7 +228,12 @@ function DashboardIntegrationsWizard() {
           (json.dashboards ?? []).find((d) => d.id === current.id) ??
           (json.dashboards ?? [])[0];
         if (dash) {
-          setStep(dash.wizard_step || 1);
+          const qsStep =
+            typeof window !== "undefined"
+              ? Number(new URLSearchParams(window.location.search).get("step") ?? "0")
+              : 0;
+          const validQsStep = qsStep >= 1 && qsStep <= 8 ? qsStep : null;
+          setStep(validQsStep ?? dash.wizard_step ?? 1);
           setAdPlatforms(dash.ad_platforms?.length ? dash.ad_platforms : ["meta"]);
           setStrategies(dash.strategies?.length ? dash.strategies : ["Página de Vendas"]);
           setScriptsInstalled(Boolean(dash.scripts_installed));
@@ -268,7 +275,12 @@ function DashboardIntegrationsWizard() {
               (json.dashboards ?? []).find((d) => d.id === current.id) ??
               (json.dashboards ?? [])[0];
             if (dash) {
-              setStep(dash.wizard_step || 1);
+              const qsStep =
+                typeof window !== "undefined"
+                  ? Number(new URLSearchParams(window.location.search).get("step") ?? "0")
+                  : 0;
+              const validQsStep = qsStep >= 1 && qsStep <= 8 ? qsStep : null;
+              setStep(validQsStep ?? dash.wizard_step ?? 1);
               setAdPlatforms(dash.ad_platforms?.length ? dash.ad_platforms : ["meta"]);
               setStrategies(dash.strategies?.length ? dash.strategies : ["Página de Vendas"]);
               setScriptsInstalled(Boolean(dash.scripts_installed));
@@ -974,15 +986,40 @@ function DashboardIntegrationsWizard() {
                       </span>
                       <Badge tone="positive">Ativo</Badge>
                     </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={syncHotmartNow}
-                      disabled={hotmartSyncing}
-                    >
-                      <RefreshCw className={hotmartSyncing ? "animate-spin" : ""} />
-                      Sincronizar Hotmart agora
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {sharedHotmart.id && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            openEditWebhook({
+                              id: sharedHotmart.id!,
+                              platform: "hotmart",
+                              name: sharedHotmart.name ?? "Hotmart",
+                              secret_token: sharedHotmart.secret_token ?? "",
+                              status: "active",
+                              created_at: "",
+                              client_id: sharedHotmart.client_id ?? null,
+                              has_client_secret: sharedHotmart.hasApiCredentials,
+                              client_secret_masked: null,
+                              has_hottok: true,
+                              hottok_masked: null,
+                            })
+                          }
+                        >
+                          <Pencil className="size-3.5" /> Editar credenciais
+                        </Button>
+                      )}
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={syncHotmartNow}
+                        disabled={hotmartSyncing}
+                      >
+                        <RefreshCw className={hotmartSyncing ? "animate-spin" : ""} />
+                        Sincronizar Hotmart agora
+                      </Button>
+                    </div>
                   </div>
                   <p className="mt-2 text-xs leading-relaxed text-muted">
                     O webhook <strong className="text-fg">{sharedHotmart.name ?? "Hotmart"}</strong>{" "}
@@ -1551,23 +1588,26 @@ function DashboardIntegrationsWizard() {
                   <>
                     <div>
                       <label className="label">
-                        Client ID (Produtos → Ferramentas → Credenciais Hotmart → API Hotmart)
+                        Client ID{" "}
+                        <span className="font-normal text-muted">
+                          (Opcional — apenas para histórico via API Hotmart de Produção)
+                        </span>
                       </label>
                       <input
                         className="input"
                         value={whClientId}
                         onChange={(e) => setWhClientId(e.target.value)}
-                        placeholder="Cole o Client ID da Hotmart"
+                        placeholder="Cole o Client ID de Produção (API Hotmart)"
                       />
                     </div>
                     <div>
                       <label className="label">
-                        Client Secret
-                        {editingWebhookId && (
-                          <span className="ml-1 font-normal text-muted">
-                            (deixe vazio para manter atual)
-                          </span>
-                        )}
+                        Client Secret{" "}
+                        <span className="font-normal text-muted">
+                          {editingWebhookId
+                            ? "(opcional — deixe vazio para manter atual ou cole o Basic)"
+                            : "(opcional — ou cole o Basic da API Hotmart)"}
+                        </span>
                       </label>
                       <input
                         type="password"
@@ -1577,7 +1617,7 @@ function DashboardIntegrationsWizard() {
                         placeholder={
                           editingWebhookId
                             ? "Deixe vazio para manter o Client Secret atual"
-                            : "Cole o Client Secret (será mascarado)"
+                            : "Cole o Client Secret ou o token Basic (será mascarado)"
                         }
                       />
                     </div>

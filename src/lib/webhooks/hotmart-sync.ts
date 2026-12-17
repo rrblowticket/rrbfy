@@ -92,21 +92,35 @@ export type HotmartAuthCandidate = {
   clientId: string;
   clientSecret: string;
   basic: string;
-  source: "standard" | "secret_as_basic" | "hottok_as_basic";
+  source:
+    | "standard"
+    | "swapped"
+    | "secret_as_basic"
+    | "id_as_basic"
+    | "hottok_as_basic";
 };
 
 function decodeBasicPair(raw: string): { id: string; secret: string; basic: string } | null {
-  const cleaned = raw.replace(/^basic\s+/i, "").trim();
-  if (!cleaned || cleaned.length < 12) return null;
+  const unquoted = raw.trim().replace(/^["']+|["']+$/g, "");
+  const withoutPrefix = unquoted.replace(/^basic\s+/i, "").replace(/\s+/g, "");
+  if (!withoutPrefix || withoutPrefix.length < 12) return null;
+  if (!/^[A-Za-z0-9+/=_-]+$/.test(withoutPrefix)) return null;
+  const standardB64 = withoutPrefix.replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (standardB64.length % 4)) % 4;
+  const padded = `${standardB64}${"=".repeat(padLen)}`;
   try {
-    const decoded = Buffer.from(cleaned, "base64").toString("utf8");
+    const decoded = Buffer.from(padded, "base64").toString("utf8");
     const sep = decoded.indexOf(":");
     if (sep <= 0) return null;
     const id = decoded.slice(0, sep).trim();
     const secret = decoded.slice(sep + 1).trim();
-    if (!id || !secret) return null;
-    if (Buffer.from(`${id}:${secret}`).toString("base64") !== cleaned) return null;
-    return { id, secret, basic: cleaned };
+    if (id.length < 4 || secret.length < 4) return null;
+    if (!/^[!-~]+$/.test(id) || !/^[!-~]+$/.test(secret)) return null;
+    return {
+      id,
+      secret,
+      basic: Buffer.from(`${id}:${secret}`).toString("base64"),
+    };
   } catch {
     return null;
   }
@@ -117,8 +131,8 @@ export function resolveHotmartBasicCandidates(
   clientSecret: string,
   hottok?: string | null,
 ): HotmartAuthCandidate[] {
-  const id = clientId.trim();
-  const secret = clientSecret.trim();
+  const id = clientId.trim().replace(/^["']+|["']+$/g, "");
+  const secret = clientSecret.trim().replace(/^["']+|["']+$/g, "");
   const candidates: HotmartAuthCandidate[] = [];
   const seen = new Set<string>();
 
@@ -130,17 +144,7 @@ export function resolveHotmartBasicCandidates(
     }
   };
 
-  if (id && secret) {
-    const basic1 = secret.toLowerCase().startsWith("basic ")
-      ? secret.slice(6).trim()
-      : Buffer.from(`${id}:${secret}`).toString("base64");
-    pushCandidate({
-      clientId: id,
-      clientSecret: secret,
-      basic: basic1,
-      source: "standard",
-    });
-
+  if (secret) {
     const parsedFromSecret = decodeBasicPair(secret);
     if (parsedFromSecret) {
       pushCandidate({
@@ -148,6 +152,18 @@ export function resolveHotmartBasicCandidates(
         clientSecret: parsedFromSecret.secret,
         basic: parsedFromSecret.basic,
         source: "secret_as_basic",
+      });
+    }
+  }
+
+  if (id) {
+    const parsedFromId = decodeBasicPair(id);
+    if (parsedFromId) {
+      pushCandidate({
+        clientId: parsedFromId.id,
+        clientSecret: parsedFromId.secret,
+        basic: parsedFromId.basic,
+        source: "id_as_basic",
       });
     }
   }
@@ -160,6 +176,29 @@ export function resolveHotmartBasicCandidates(
         clientSecret: parsedFromHottok.secret,
         basic: parsedFromHottok.basic,
         source: "hottok_as_basic",
+      });
+    }
+  }
+
+  if (
+    id &&
+    secret &&
+    !id.toLowerCase().startsWith("basic ") &&
+    !secret.toLowerCase().startsWith("basic ")
+  ) {
+    pushCandidate({
+      clientId: id,
+      clientSecret: secret,
+      basic: Buffer.from(`${id}:${secret}`).toString("base64"),
+      source: "standard",
+    });
+
+    if (id !== secret) {
+      pushCandidate({
+        clientId: secret,
+        clientSecret: id,
+        basic: Buffer.from(`${secret}:${id}`).toString("base64"),
+        source: "swapped",
       });
     }
   }
@@ -181,7 +220,13 @@ async function getHotmartAccessTokenWithMeta(
   clientId: string,
   clientSecret: string,
   hottok?: string | null,
-): Promise<{ token: string; expiresInSec: number; scopes: string | null }> {
+): Promise<{
+  token: string;
+  expiresInSec: number;
+  scopes: string | null;
+  resolvedClientId: string;
+  resolvedClientSecret: string;
+}> {
   const cacheKey = `${clientId.trim()}:${clientSecret.trim()}:${(hottok ?? "").trim()}`;
   const cached = tokenCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -189,6 +234,8 @@ async function getHotmartAccessTokenWithMeta(
       token: cached.token,
       expiresInSec: cached.expiresInSec,
       scopes: cached.scopes,
+      resolvedClientId: clientId.trim(),
+      resolvedClientSecret: clientSecret.trim(),
     };
   }
 
@@ -196,57 +243,176 @@ async function getHotmartAccessTokenWithMeta(
   let lastErr: HotmartOAuthError | null = null;
 
   for (const cand of candidates) {
-    const tokenUrl = new URL(HOTMART_OAUTH_URL);
-    tokenUrl.searchParams.set("grant_type", "client_credentials");
-    tokenUrl.searchParams.set("client_id", cand.clientId);
-    tokenUrl.searchParams.set("client_secret", cand.clientSecret);
+    const attemptUrls = [
+      (() => {
+        const u = new URL(HOTMART_OAUTH_URL);
+        u.searchParams.set("grant_type", "client_credentials");
+        u.searchParams.set("client_id", cand.clientId);
+        u.searchParams.set("client_secret", cand.clientSecret);
+        return u.toString();
+      })(),
+      (() => {
+        const u = new URL(HOTMART_OAUTH_URL);
+        u.searchParams.set("grant_type", "client_credentials");
+        return u.toString();
+      })(),
+    ];
 
-    const res = await fetch(tokenUrl.toString(), {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${cand.basic}`,
-        "Content-Type": "application/json",
-      },
-      cache: "no-store",
-      signal: AbortSignal.timeout(8000),
-    });
-
-    const json = (await res.json().catch(() => ({}))) as {
-      access_token?: string;
-      expires_in?: number;
-      scope?: string;
-      error_description?: string;
-      error?: string;
-    };
-
-    if (res.ok && json.access_token) {
-      const expiresInSec = Number(json.expires_in ?? 3600);
-      const ttlMs = Math.max(60_000, (expiresInSec - 60) * 1000);
-      const scopes = json.scope ?? null;
-      tokenCache.set(cacheKey, {
-        token: json.access_token,
-        expiresAt: Date.now() + ttlMs,
-        expiresInSec,
-        scopes,
+    let shouldStop = false;
+    for (const targetUrl of attemptUrls) {
+      const res = await fetch(targetUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${cand.basic}`,
+          "Content-Type": "application/json",
+        },
+        cache: "no-store",
+        signal: AbortSignal.timeout(8000),
       });
-      return { token: json.access_token, expiresInSec, scopes };
+
+      const json = (await res.json().catch(() => ({}))) as {
+        access_token?: string;
+        expires_in?: number;
+        scope?: string;
+        error_description?: string;
+        error?: string;
+      };
+
+      if (res.ok && json.access_token) {
+        const expiresInSec = Number(json.expires_in ?? 3600);
+        const ttlMs = Math.max(60_000, (expiresInSec - 60) * 1000);
+        const scopes = json.scope ?? null;
+        tokenCache.set(cacheKey, {
+          token: json.access_token,
+          expiresAt: Date.now() + ttlMs,
+          expiresInSec,
+          scopes,
+        });
+        return {
+          token: json.access_token,
+          expiresInSec,
+          scopes,
+          resolvedClientId: cand.clientId,
+          resolvedClientSecret: cand.clientSecret,
+        };
+      }
+
+      lastErr = new HotmartOAuthError(
+        json.error_description || json.error || `Erro OAuth Hotmart (${res.status})`,
+        res.status,
+        json.error ?? null,
+      );
+
+      if (res.status !== 401 && res.status !== 400) {
+        shouldStop = true;
+        break;
+      }
     }
 
-    lastErr = new HotmartOAuthError(
-      json.error_description || json.error || `Erro OAuth Hotmart (${res.status})`,
-      res.status,
-      json.error ?? null,
-    );
-
-    if (res.status !== 401 && res.status !== 400) {
-      break;
-    }
+    if (shouldStop) break;
   }
 
   throw (
     lastErr ??
     new HotmartOAuthError("Credenciais OAuth da Hotmart ausentes.", 401, "missing_credentials")
   );
+}
+
+export async function verifyHotmartCredentialsLive(
+  clientId: string,
+  clientSecret: string,
+  hottok?: string | null,
+): Promise<{
+  ok: boolean;
+  httpStatus: number | null;
+  messagePtBr: string;
+  resolvedClientId: string | null;
+  resolvedClientSecret: string | null;
+}> {
+  const candidates = resolveHotmartBasicCandidates(clientId, clientSecret, hottok);
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      messagePtBr:
+        "Informe Client ID e Client Secret (ou cole o token Basic da API Hotmart).",
+      resolvedClientId: null,
+      resolvedClientSecret: null,
+    };
+  }
+
+  tokenCache.delete(`${clientId.trim()}:${clientSecret.trim()}:${(hottok ?? "").trim()}`);
+
+  try {
+    const tokenMeta = await getHotmartAccessTokenWithMeta(clientId, clientSecret, hottok);
+    const testUrl = new URL(HOTMART_HISTORY_URL);
+    const now = Date.now();
+    testUrl.searchParams.set("start_date", String(now - 7 * 86_400_000));
+    testUrl.searchParams.set("end_date", String(now));
+    testUrl.searchParams.set("max_results", "1");
+
+    const probeRes = await fetch(testUrl.toString(), {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${tokenMeta.token}`,
+        "Content-Type": "application/json",
+      },
+      cache: "no-store",
+      signal: AbortSignal.timeout(6000),
+    });
+
+    if (probeRes.ok || probeRes.status === 204) {
+      return {
+        ok: true,
+        httpStatus: probeRes.status,
+        messagePtBr: "Conexão com a API Hotmart validada com sucesso.",
+        resolvedClientId: tokenMeta.resolvedClientId,
+        resolvedClientSecret: tokenMeta.resolvedClientSecret,
+      };
+    }
+
+    if (probeRes.status === 401 || probeRes.status === 403) {
+      return {
+        ok: false,
+        httpStatus: probeRes.status,
+        messagePtBr:
+          "Token emitido sem permissão de leitura em Vendas (401/403). Gere novas credenciais de Produção do tipo API Hotmart em Hotmart → Ferramentas → Credenciais Hotmart.",
+        resolvedClientId: null,
+        resolvedClientSecret: null,
+      };
+    }
+
+    return {
+      ok: false,
+      httpStatus: probeRes.status,
+      messagePtBr: `A API da Hotmart respondeu HTTP ${probeRes.status} ao consultar histórico.`,
+      resolvedClientId: null,
+      resolvedClientSecret: null,
+    };
+  } catch (e) {
+    if (e instanceof HotmartOAuthError) {
+      const isFullAuth = e.message.toLowerCase().includes("full authentication");
+      return {
+        ok: false,
+        httpStatus: e.httpStatus,
+        messagePtBr: isFullAuth
+          ? 'A Hotmart recusou essas credenciais de API ("Full authentication is required"). Use Client ID, Client Secret ou Basic de Produção gerados em Hotmart → Ferramentas → Credenciais Hotmart → API Hotmart (não use Sandbox nem Webhook/Hottok).'
+          : e.message,
+        resolvedClientId: null,
+        resolvedClientSecret: null,
+      };
+    }
+    return {
+      ok: false,
+      httpStatus: null,
+      messagePtBr:
+        e instanceof Error
+          ? e.message
+          : "Falha de rede ao testar as credenciais na Hotmart.",
+      resolvedClientId: null,
+      resolvedClientSecret: null,
+    };
+  }
 }
 
 async function getHotmartAccessToken(
@@ -788,7 +954,7 @@ export async function syncHotmartSalesForUser(
     connected: true,
     synced: upsertedCount,
     validatedTests,
-    error: firstError,
+    error: tokenMap.size > 0 ? null : firstError,
   };
 }
 
@@ -861,7 +1027,7 @@ export async function probeHotmartIntegrationHealth(
   const failedCount = events.filter((e) => e.status === "failed").length;
 
   let webhookStatus: HotmartChannelHealth["webhook"]["status"] = "unconfigured";
-  if (scopedWh.length > 0) {
+  if (scopedWh.length > 0 || whRows.length > 0) {
     if (!lastEventAt) {
       webhookStatus = "no_events";
     } else {
@@ -874,13 +1040,17 @@ export async function probeHotmartIntegrationHealth(
     status: "missing_credentials",
     httpStatus: null,
     messagePtBr:
-      "Client ID e Client Secret da API Hotmart não foram cadastrados em Integrações.",
+      "Client ID e Client Secret da API Hotmart não foram cadastrados (modo somente Webhook).",
     rawErrorCode: null,
     scopes: null,
     tokenExpiresInSec: null,
   };
 
-  const apiCred = scopedWh.find(
+  const scopedIds = new Set(scopedWh.map((w) => w.id));
+  const orderedCredRows = [
+    ...scopedWh,
+    ...whRows.filter((w) => !scopedIds.has(w.id)),
+  ].filter(
     (w) =>
       resolveHotmartBasicCandidates(
         w.client_id ?? "",
@@ -889,7 +1059,8 @@ export async function probeHotmartIntegrationHealth(
       ).length > 0,
   );
 
-  if (apiCred) {
+  for (const apiCred of orderedCredRows) {
+    let candidateHealth: HotmartChannelHealth["api"] | null = null;
     try {
       const tokenMeta = await getHotmartAccessTokenWithMeta(
         apiCred.client_id ?? "",
@@ -913,7 +1084,7 @@ export async function probeHotmartIntegrationHealth(
       });
 
       if (probeRes.ok || probeRes.status === 204) {
-        apiHealth = {
+        candidateHealth = {
           status: "healthy",
           httpStatus: probeRes.status,
           messagePtBr: "API oficial da Hotmart autenticada e respondendo normalmente.",
@@ -922,7 +1093,7 @@ export async function probeHotmartIntegrationHealth(
           tokenExpiresInSec: tokenMeta.expiresInSec,
         };
       } else if (probeRes.status === 429) {
-        apiHealth = {
+        candidateHealth = {
           status: "rate_limited",
           httpStatus: 429,
           messagePtBr:
@@ -932,17 +1103,17 @@ export async function probeHotmartIntegrationHealth(
           tokenExpiresInSec: tokenMeta.expiresInSec,
         };
       } else if (probeRes.status === 401 || probeRes.status === 403) {
-        apiHealth = {
+        candidateHealth = {
           status: "auth_error",
           httpStatus: probeRes.status,
           messagePtBr:
-            "Token emitido sem permissão de leitura em Vendas (401/403). Gere novas credenciais de Produção em Hotmart -> Ferramentas -> Credenciais Developers.",
+            "Token emitido sem permissão de leitura em Vendas (401/403). Gere novas credenciais de Produção em Hotmart → Ferramentas → Credenciais Hotmart.",
           rawErrorCode: "unauthorized",
           scopes: tokenMeta.scopes,
           tokenExpiresInSec: tokenMeta.expiresInSec,
         };
       } else {
-        apiHealth = {
+        candidateHealth = {
           status: "error",
           httpStatus: probeRes.status,
           messagePtBr: `API Hotmart retornou status HTTP ${probeRes.status}.`,
@@ -954,18 +1125,18 @@ export async function probeHotmartIntegrationHealth(
     } catch (e) {
       if (e instanceof HotmartOAuthError) {
         const isFullAuth = e.message.toLowerCase().includes("full authentication");
-        apiHealth = {
+        candidateHealth = {
           status: e.httpStatus === 429 ? "rate_limited" : "auth_error",
           httpStatus: e.httpStatus,
           messagePtBr: isFullAuth
-            ? 'Hotmart recusou autenticação ("Full authentication is required to access this resource"). Verifique Client ID, Client Secret de Produção ou se o Basic foi colado no campo certo.'
+            ? 'A API REST Hotmart recusou as credenciais ("Full authentication is required"). O Webhook em tempo real continua funcionando; ajuste ou desative a API se não precisar importar histórico.'
             : e.message,
           rawErrorCode: e.rawCode,
           scopes: null,
           tokenExpiresInSec: null,
         };
       } else {
-        apiHealth = {
+        candidateHealth = {
           status: "error",
           httpStatus: null,
           messagePtBr:
@@ -976,6 +1147,13 @@ export async function probeHotmartIntegrationHealth(
           scopes: null,
           tokenExpiresInSec: null,
         };
+      }
+    }
+
+    if (candidateHealth) {
+      apiHealth = candidateHealth;
+      if (candidateHealth.status === "healthy" || candidateHealth.status === "rate_limited") {
+        break;
       }
     }
   }
@@ -1001,9 +1179,12 @@ export async function probeHotmartIntegrationHealth(
   let summaryPtBr = "Fonte comercial Hotmart sincronizada.";
   if (apiHealth.status === "healthy" && webhookStatus === "healthy") {
     summaryPtBr = "API oficial e Webhooks ativos com conciliação completa.";
+  } else if (apiHealth.status === "missing_credentials" && webhookStatus === "healthy") {
+    summaryPtBr =
+      "Webhook Hotmart ativo em tempo real (modo somente Webhook; API de histórico opcional não configurada).";
   } else if (apiHealth.status !== "healthy" && webhookStatus === "healthy") {
     summaryPtBr =
-      "Webhooks ativos mantendo pedidos em dia, porém a API REST Hotmart precisa de ajuste de credenciais para histórico/atrasos.";
+      "Webhooks ativos mantendo pedidos e testes em tempo real; a API REST Hotmart opcional retornou erro apenas para histórico/atrasos.";
   } else if (apiHealth.status === "healthy" && webhookStatus !== "healthy") {
     summaryPtBr =
       "API REST Hotmart ativa. Webhooks ainda sem eventos recentes nesta conta.";
@@ -1019,7 +1200,7 @@ export async function probeHotmartIntegrationHealth(
     api: apiHealth,
     webhook: {
       status: webhookStatus,
-      activeWebhooksCount: scopedWh.length,
+      activeWebhooksCount: Math.max(scopedWh.length, whRows.length),
       lastEventAt,
       processedCount,
       failedCount,

@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  X,
 } from "lucide-react";
 import { useDashboards } from "@/components/providers/dashboard-provider";
 import { Card, Badge } from "@/components/ui/card";
@@ -63,8 +64,15 @@ const TRUST_BADGE: Record<
 export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
   const router = useRouter();
   const { current } = useDashboards();
-  const { report, filters, accounts, experiments, migration008Applied, telemetryTokenId } =
-    data;
+  const {
+    report,
+    filters,
+    accounts,
+    experiments,
+    migration008Applied,
+    telemetryTokenId,
+    activeHotmartWebhook,
+  } = data;
 
   const [tab, setTab] = useState<SubTab>("visao_geral");
   const [mode, setMode] = useState<DiagnosticExperienceMode>(filters.mode);
@@ -75,6 +83,16 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
   const [view, setView] = useState<AttributionViewMode>(filters.view);
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
+
+  const [hotmartModalOpen, setHotmartModalOpen] = useState(false);
+  const [hotmartClientId, setHotmartClientId] = useState(
+    activeHotmartWebhook?.clientId ?? "",
+  );
+  const [hotmartClientSecret, setHotmartClientSecret] = useState("");
+  const [hotmartBasicToken, setHotmartBasicToken] = useState("");
+  const [hotmartSaving, setHotmartSaving] = useState(false);
+  const [hotmartModalError, setHotmartModalError] = useState<string | null>(null);
+  const [hotmartModalSuccess, setHotmartModalSuccess] = useState<string | null>(null);
 
   const showAdvanced = mode === "avancado";
 
@@ -132,7 +150,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
     };
     if (json.hotmartError) {
       setSyncMsg(
-        `Meta Ads sincronizado (${json.syncedRows ?? 0} linhas). Hotmart: ${json.hotmartError}`,
+        `Meta Ads sincronizado (${json.syncedRows ?? 0} linhas). O Webhook em tempo real continua ativo; na API de histórico da Hotmart: ${json.hotmartError}`,
       );
     } else {
       setSyncMsg(
@@ -140,6 +158,82 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
       );
     }
     router.refresh();
+  }
+
+  function openHotmartModal() {
+    setHotmartClientId(activeHotmartWebhook?.clientId ?? "");
+    setHotmartClientSecret("");
+    setHotmartBasicToken("");
+    setHotmartModalError(null);
+    setHotmartModalSuccess(null);
+    setHotmartModalOpen(true);
+  }
+
+  async function saveHotmartApiFix(actionMode: "verify" | "clear") {
+    if (!activeHotmartWebhook?.id) return;
+    setHotmartSaving(true);
+    setHotmartModalError(null);
+    setHotmartModalSuccess(null);
+
+    const res = await fetch("/api/integrations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        actionMode === "clear"
+          ? {
+              action: "update_webhook",
+              id: activeHotmartWebhook.id,
+              clear_api_credentials: true,
+            }
+          : {
+              action: "update_webhook",
+              id: activeHotmartWebhook.id,
+              verify_hotmart: true,
+              client_id: hotmartClientId,
+              client_secret: hotmartClientSecret,
+              basic_token: hotmartBasicToken,
+            },
+      ),
+    }).catch(() => null);
+
+    setHotmartSaving(false);
+
+    if (!res) {
+      setHotmartModalError("Falha de rede ao salvar credenciais.");
+      return;
+    }
+
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+    };
+
+    if (!res.ok || !json.ok) {
+      setHotmartModalError(
+        json.error ?? "Não foi possível validar as credenciais na API Hotmart.",
+      );
+      return;
+    }
+
+    if (actionMode === "clear") {
+      setHotmartModalSuccess(
+        "Modo somente Webhook ativado. Seu Webhook em tempo real continua recebendo vendas e testes normalmente.",
+      );
+      setTimeout(() => {
+        setHotmartModalOpen(false);
+        router.refresh();
+      }, 900);
+      return;
+    }
+
+    setHotmartModalSuccess(
+      "API oficial da Hotmart validada com sucesso! Atualizando histórico…",
+    );
+    await fetch("/api/hotmart/sync", { method: "POST" }).catch(() => null);
+    setTimeout(() => {
+      setHotmartModalOpen(false);
+      router.refresh();
+    }, 900);
   }
 
   const activeApproved =
@@ -172,6 +266,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
 
   const trustMeta = TRUST_BADGE[report.dataQuality.overallTrustLabel];
   const hotmartApiError = report.hotmartHealth.api.status === "auth_error";
+  const hotmartWebhookHealthy = report.hotmartHealth.webhook.status === "healthy";
 
   return (
     <div className="space-y-5">
@@ -333,34 +428,62 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
       {(hotmartApiError || !migration008Applied || report.hotmartHealth.webhook.status === "missing") && (
         <div className="space-y-2">
           {(hotmartApiError || report.hotmartHealth.webhook.status === "missing") && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-negative/35 bg-negative/10 px-4 py-3 text-xs">
+            <div
+              className={cn(
+                "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs",
+                hotmartWebhookHealthy && hotmartApiError
+                  ? "border-chart-amber/35 bg-chart-amber/10"
+                  : "border-negative/35 bg-negative/10",
+              )}
+            >
               <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2 font-semibold text-negative">
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center gap-2 font-semibold",
+                    hotmartWebhookHealthy && hotmartApiError
+                      ? "text-chart-amber"
+                      : "text-negative",
+                  )}
+                >
                   <AlertTriangle className="size-4 shrink-0" />
-                  <span>Saúde da Integração Hotmart</span>
+                  <span>
+                    {hotmartWebhookHealthy && hotmartApiError
+                      ? "Webhook Hotmart ativo · API opcional de histórico retornou 401"
+                      : "Saúde da Integração Hotmart"}
+                  </span>
                   <Badge tone={hotmartApiError ? "negative" : "positive"}>
                     API Hotmart: {hotmartApiError ? "Erro 401" : report.hotmartHealth.api.status}
                   </Badge>
                   <Badge
-                    tone={
-                      report.hotmartHealth.webhook.status === "healthy"
-                        ? "positive"
-                        : "warning"
-                    }
+                    tone={hotmartWebhookHealthy ? "positive" : "warning"}
                   >
                     Webhook: {report.hotmartHealth.webhook.status}
                   </Badge>
                 </div>
                 <p className="text-fg/90">{report.hotmartHealth.api.message}</p>
-                <p className="text-muted">{report.hotmartHealth.webhook.message}</p>
+                <p className="text-muted">
+                  {hotmartWebhookHealthy && hotmartApiError
+                    ? "Seu Webhook e os testes da página já estão funcionando em tempo real; este aviso afeta apenas a busca automática de histórico via API REST."
+                    : report.hotmartHealth.webhook.message}
+                </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Link
-                  href="/integracoes"
-                  className={buttonClasses({ variant: "secondary", size: "sm" })}
-                >
-                  <Plug /> Corrigir integração
-                </Link>
+                {activeHotmartWebhook ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={openHotmartModal}
+                  >
+                    <Plug /> Corrigir API Hotmart
+                  </Button>
+                ) : (
+                  <Link
+                    href="/integracoes?step=4"
+                    className={buttonClasses({ variant: "secondary", size: "sm" })}
+                  >
+                    <Plug /> Corrigir integração
+                  </Link>
+                )}
                 <Button size="sm" onClick={syncNow} disabled={syncing}>
                   <RefreshCw className={syncing ? "animate-spin" : ""} /> Sincronizar novamente
                 </Button>
@@ -680,6 +803,120 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
       )}
 
       {tab === "aprender" && <DiagnosticoLearnTab hypotheses={report.hypotheses} />}
+
+      {/* Modal inline: Corrigir credenciais da API Hotmart ou ativar modo somente Webhook */}
+      {hotmartModalOpen && activeHotmartWebhook && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setHotmartModalOpen(false)}
+        >
+          <div
+            className="card w-full max-w-lg animate-pop-in overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-line px-5 py-4">
+              <div>
+                <h2 className="text-base font-semibold text-fg">
+                  Ajustar API Hotmart ({activeHotmartWebhook.name})
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  A URL do seu Webhook e os testes em tempo real não serão alterados.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHotmartModalOpen(false)}
+                className="grid size-8 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5 text-xs">
+              <div className="rounded-lg border border-positive/30 bg-positive/10 p-3 leading-relaxed text-fg">
+                <strong className="text-positive">Webhook vs API Hotmart:</strong>{" "}
+                o teste em <em>Integrações → Testes</em> valida o <strong>Webhook</strong> em tempo real (que já está OK). O erro 401 ocorre apenas na <strong>API de Histórico</strong> (opcional). Para ativá-la, use as credenciais de <strong>Produção</strong> em{" "}
+                <em>Hotmart → Ferramentas → Credenciais Hotmart → Criar credencial → API Hotmart</em>.
+              </div>
+
+              <div>
+                <label className="label">Client ID (API Hotmart de Produção)</label>
+                <input
+                  className="input"
+                  value={hotmartClientId}
+                  onChange={(e) => setHotmartClientId(e.target.value)}
+                  placeholder="Cole o Client ID (ou use o campo Token Basic abaixo)"
+                />
+              </div>
+
+              <div>
+                <label className="label">Client Secret</label>
+                <input
+                  type="password"
+                  className="input"
+                  value={hotmartClientSecret}
+                  onChange={(e) => setHotmartClientSecret(e.target.value)}
+                  placeholder="Cole o Client Secret de Produção"
+                />
+              </div>
+
+              <div>
+                <label className="label">
+                  Token Basic completo (opcional — se preferir, cole só o Basic gerado na Hotmart)
+                </label>
+                <input
+                  type="password"
+                  className="input"
+                  value={hotmartBasicToken}
+                  onChange={(e) => setHotmartBasicToken(e.target.value)}
+                  placeholder="Ex.: Basic MTIzNDU2..."
+                />
+              </div>
+
+              {hotmartModalError && (
+                <p className="rounded-lg border border-negative/35 bg-negative/10 px-3 py-2 text-negative">
+                  {hotmartModalError}
+                </p>
+              )}
+
+              {hotmartModalSuccess && (
+                <p className="rounded-lg border border-positive/35 bg-positive/10 px-3 py-2 text-positive">
+                  {hotmartModalSuccess}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={hotmartSaving}
+                  onClick={() => saveHotmartApiFix("clear")}
+                >
+                  Usar apenas Webhook (desativar API)
+                </Button>
+
+                <div className="flex items-center gap-2">
+                  <Link
+                    href="/integracoes?step=4"
+                    className="px-2 py-1 text-[11px] font-medium text-muted underline hover:text-fg"
+                  >
+                    Abrir Integrações
+                  </Link>
+                  <Button
+                    size="sm"
+                    disabled={hotmartSaving}
+                    onClick={() => saveHotmartApiFix("verify")}
+                  >
+                    {hotmartSaving ? "Validando…" : "Testar e salvar API"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

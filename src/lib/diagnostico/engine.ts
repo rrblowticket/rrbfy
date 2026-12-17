@@ -1221,32 +1221,41 @@ function buildDiagnosticStages(params: {
   };
 
   // Stage 10: Atribuição, UTMs & Saúde da Integração
-  const hotmartBroken = hotmartHealth.api.status === "auth_error";
+  const hotmartApiErr = hotmartHealth.api.status === "auth_error";
+  const hotmartWebhookHealthy = hotmartHealth.webhook.status === "healthy";
+  const hotmartBlind = hotmartApiErr && !hotmartWebhookHealthy;
   const hasGap = summary.unattributedCheckoutsApproved > 0;
   const s10: DiagnosticStageResult = {
     id: "atribuicao_utm",
     order: 10,
     name: "10. Atribuição UTM e Saúde Hotmart (API + Webhook)",
     shortName: "Tracking",
-    status: hotmartBroken
+    status: hotmartBlind
       ? "critical"
-      : hasGap || (summary.divergenceMetaVsExactPct !== null && Math.abs(summary.divergenceMetaVsExactPct) >= 35)
+      : hotmartApiErr ||
+          hasGap ||
+          (summary.divergenceMetaVsExactPct !== null &&
+            Math.abs(summary.divergenceMetaVsExactPct) >= 35)
         ? "warning"
         : "healthy",
-    headline: hotmartBroken
-      ? "API Hotmart em erro de autenticação (401)"
-      : hasGap
-        ? `${summary.unattributedCheckoutsApproved} venda(s) na Hotmart sem UTM reconhecida`
-        : "Rastreamento UTM e canais Hotmart consistentes",
+    headline: hotmartBlind
+      ? "API Hotmart em erro 401 e Webhook sem eventos recentes"
+      : hotmartApiErr
+        ? hasGap
+          ? `${summary.unattributedCheckoutsApproved} venda(s) sem UTM · API de histórico com erro 401`
+          : "Webhook ativo em tempo real · API de histórico com erro 401"
+        : hasGap
+          ? `${summary.unattributedCheckoutsApproved} venda(s) na Hotmart sem UTM reconhecida`
+          : "Rastreamento UTM e canais Hotmart consistentes",
     primaryMetricLabel: "Cobertura UTM Exata",
     primaryMetricValue:
       summary.commercialCheckoutsApproved > 0
         ? `${Math.round((summary.exactCheckoutsApproved / summary.commercialCheckoutsApproved) * 100)}%`
-        : hotmartBroken
+        : hotmartBlind
           ? "Erro 401"
           : "100%",
     benchmarkText: `Meta Pixel: ${summary.metaPurchases ?? "—"} | UTM Exata: ${summary.exactCheckoutsApproved}`,
-    availability: hotmartBroken ? "integration_error" : "ok",
+    availability: hotmartBlind ? "integration_error" : "ok",
     explanation:
       "Compara estritamente as 3 visões: (A) UTM Exata vs (B) Fallback Comercial Hotmart vs (C) Pixel da Meta.",
     evidence: [
@@ -1591,6 +1600,8 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
 
   // Hierarchy: Campaign -> Adset -> Ad
   const hotmartApiError = input.hotmartHealth.api.status === "auth_error";
+  const hotmartWebhookHealthy = input.hotmartHealth.webhook.status === "healthy";
+  const hotmartCommercialBlind = hotmartApiError && !hotmartWebhookHealthy;
   const campGroups = new Map<string, DiagnosticRawMetaRow[]>();
   for (const r of input.metaRows) {
     const cid = r.campaignId || r.campaignName || "sem_campanha";
@@ -1658,7 +1669,7 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
           economics: adEcon,
           profile,
           unattributedCheckoutsCount: unattributedCheckouts.filter((c) => c.status === "approved").length,
-          hotmartApiError,
+          hotmartApiError: hotmartCommercialBlind,
           deliveryDaysCount: adDeliveryDays.size,
         });
         allFindings.push(adDecision.finding);
@@ -1723,7 +1734,7 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
           economics: asEcon,
           profile,
           unattributedCheckoutsCount: unattributedCheckouts.filter((c) => c.status === "approved").length,
-          hotmartApiError,
+          hotmartApiError: hotmartCommercialBlind,
           deliveryDaysCount: asDeliveryDays.size,
         });
         allFindings.push(asDecision.finding);
@@ -1789,7 +1800,7 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
       economics: campEcon,
       profile,
       unattributedCheckoutsCount: unattributedCheckouts.filter((c) => c.status === "approved").length,
-      hotmartApiError,
+      hotmartApiError: hotmartCommercialBlind,
       deliveryDaysCount: campDeliveryDays.size,
     });
     allFindings.push(campDecision.finding);
@@ -1838,7 +1849,7 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
     economics,
     profile,
     unattributedCheckoutsCount: unattributedCheckouts.filter((c) => c.status === "approved").length,
-    hotmartApiError,
+    hotmartApiError: hotmartCommercialBlind,
     deliveryDaysCount: deliveryDatesSet.size,
   });
 
@@ -1882,17 +1893,20 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
     input.hotmartHealth.api.status !== "connected"
   ) {
     historicalGapWarning = `Pedidos Hotmart estão cobertos apenas a partir de ${profile.commercialCoverageStart}. Dias anteriores (${input.since} a ${profile.commercialCoverageStart}) podem mostrar mídia sem compras por falta de cobertura histórica da API.`;
-  } else if (hotmartApiError) {
+  } else if (hotmartApiError && !hotmartWebhookHealthy) {
     historicalGapWarning =
-      "A API oficial da Hotmart está retornando erro 401; backfill histórico e conciliação direta podem estar incompletos.";
+      "A API oficial da Hotmart está retornando erro 401 e o Webhook não registrou eventos recentes.";
+  } else if (hotmartApiError && hotmartWebhookHealthy) {
+    historicalGapWarning =
+      "Webhook Hotmart ativo em tempo real; erro 401 afeta apenas a importação de histórico via API REST.";
   }
 
   const trustReasons: string[] = [];
   let overallTrustLabel: DiagnosticReport["dataQuality"]["overallTrustLabel"] = "confiavel";
 
-  if (hotmartApiError || !input.hotmartHealth.webhook.configured) {
+  if (hotmartCommercialBlind || !input.hotmartHealth.webhook.configured) {
     overallTrustLabel = "acao_necessaria_integracao";
-    if (hotmartApiError) trustReasons.push("API oficial da Hotmart retornou 401 (credenciais).");
+    if (hotmartCommercialBlind) trustReasons.push("API oficial da Hotmart retornou 401 e o webhook não registrou eventos recentes.");
     if (!input.hotmartHealth.webhook.configured) trustReasons.push("Webhook Hotmart não configurado neste usuário.");
   } else if (summary.impressions < profile.sufficiency.minImpressionsForRate) {
     overallTrustLabel = "amostra_insuficiente";

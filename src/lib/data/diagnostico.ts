@@ -10,6 +10,7 @@ import {
   orderBelongsToDashboard,
 } from "@/lib/data/order-routing";
 import { probeHotmartIntegrationHealth } from "@/lib/webhooks/hotmart-sync";
+import { extractTestShortId } from "@/lib/tracking/sck";
 import { evaluateDiagnosticReport } from "@/lib/diagnostico/engine";
 import { DEFAULT_FINANCIAL_PROFILE, normalizeProfile } from "@/lib/diagnostico/profiles";
 import type {
@@ -56,7 +57,24 @@ export type DiagnosticoPayload = {
   migration008Applied: boolean;
   telemetryTokenId: string | null;
   isDefaultDashboard: boolean;
+  activeHotmartWebhook: {
+    id: string;
+    name: string;
+    clientId: string | null;
+  } | null;
 };
+
+function isSyntheticFunnelTestOrder(o: {
+  utm_campaign: string | null;
+  utm_term: string | null;
+  sck: string | null;
+  xcod: string | null;
+}): boolean {
+  if (extractTestShortId(o.utm_term, o.sck, o.xcod)) return true;
+  return [o.utm_campaign, o.sck, o.xcod].some((v) =>
+    (v ?? "").includes("CampanhaTesteUtms"),
+  );
+}
 
 function formatDateInTZ(d: Date): string {
   return new Intl.DateTimeFormat("en-CA", {
@@ -221,6 +239,7 @@ export async function getDiagnosticoData(
       migration008Applied: true,
       telemetryTokenId: null,
       isDefaultDashboard: true,
+      activeHotmartWebhook: null,
     };
   }
 
@@ -256,6 +275,7 @@ export async function getDiagnosticoData(
       migration008Applied: true,
       telemetryTokenId: null,
       isDefaultDashboard,
+      activeHotmartWebhook: null,
     };
   }
 
@@ -320,12 +340,22 @@ export async function getDiagnosticoData(
         .limit(1)
         .maybeSingle();
 
-  const [dashRes, accResult, profRes, expRes, pixelRes] = await Promise.all([
+  const hotmartWhPromise = supabase
+    .from("webhooks_config")
+    .select("id,name,client_id,dashboard_id")
+    .eq("user_id", user.id)
+    .eq("platform", "hotmart")
+    .eq("status", "active")
+    .order("created_at", { ascending: false })
+    .limit(10);
+
+  const [dashRes, accResult, profRes, expRes, pixelRes, hotmartWhRes] = await Promise.all([
     dashPromise,
     accountsPromise,
     profPromise,
     expPromise,
     pixelPromise,
+    hotmartWhPromise,
   ]);
 
   const dashboardName =
@@ -614,16 +644,19 @@ export async function getDiagnosticoData(
   // Orders within window (+ attribution padding so window match works; filtered strictly later), PII-free
   const ordersSinceIso = `${addDays(since, -1)}T00:00:00.000Z`;
   const ordersUntilIso = `${addDays(until, 1)}T23:59:59.999Z`;
-  const ordersPromise = supabase
-    .from("sales_orders")
-    .select(
-      "id,platform,external_order_id,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,created_at",
-    )
-    .eq("user_id", user.id)
-    .gte("created_at", ordersSinceIso)
-    .lte("created_at", ordersUntilIso)
-    .order("created_at", { ascending: false })
-    .limit(5000);
+  const buildOrdersQuery = (withDash: boolean) =>
+    supabase
+      .from("sales_orders")
+      .select(
+        withDash
+          ? "id,platform,external_order_id,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,created_at,dashboard_id"
+          : "id,platform,external_order_id,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,created_at",
+      )
+      .eq("user_id", user.id)
+      .gte("created_at", ordersSinceIso)
+      .lte("created_at", ordersUntilIso)
+      .order("created_at", { ascending: false })
+      .limit(5000);
 
   const telemetryPromise = activeDashboardId
     ? supabase
@@ -653,17 +686,22 @@ export async function getDiagnosticoData(
     activeDashboardId,
   ).catch(() => null);
 
-  const [ordersRes, telemetryRes, rawHotmartHealth] = await Promise.all([
-    ordersPromise,
+  const [initialOrdersRes, telemetryRes, rawHotmartHealth] = await Promise.all([
+    buildOrdersQuery(true),
     telemetryPromise,
     hotmartPromise,
   ]);
+
+  let ordersRes = initialOrdersRes;
+  if (ordersRes.error && ordersRes.error.message.includes("dashboard_id")) {
+    ordersRes = await buildOrdersQuery(false);
+  }
 
   if (isMissingTableError(telemetryRes.error)) {
     migration008Applied = false;
   }
 
-  const allRawOrders = (ordersRes.data ?? []) as {
+  type RawDbOrderRow = {
     id: string;
     platform: string;
     external_order_id: string;
@@ -680,10 +718,15 @@ export async function getDiagnosticoData(
     sck: string | null;
     xcod: string | null;
     created_at: string;
-  }[];
+    dashboard_id?: string | null;
+  };
 
-  const routingCtx = await loadOrderRoutingContext(supabase, user.id, allRawOrders);
-  const scopedOrders: DiagnosticRawOrder[] = allRawOrders
+  const rawFetchedOrders = ((ordersRes.data ?? []) as unknown as RawDbOrderRow[]).filter(
+    (o) => !isSyntheticFunnelTestOrder(o),
+  );
+
+  const routingCtx = await loadOrderRoutingContext(supabase, user.id, rawFetchedOrders);
+  const scopedOrders: DiagnosticRawOrder[] = rawFetchedOrders
     .filter((o) =>
       orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
     )
@@ -763,6 +806,19 @@ export async function getDiagnosticoData(
     };
   }
 
+  const hotmartWhRows = (hotmartWhRes.data ?? []) as {
+    id: string;
+    name: string;
+    client_id: string | null;
+    dashboard_id?: string | null;
+  }[];
+  const preferredHotmartWh =
+    (activeDashboardId
+      ? hotmartWhRows.find((w) => w.dashboard_id === activeDashboardId)
+      : null) ??
+    hotmartWhRows[0] ??
+    null;
+
   const syncDates = filteredAccounts
     .map((a) => a.last_sync_at)
     .filter((d): d is string => Boolean(d))
@@ -801,5 +857,12 @@ export async function getDiagnosticoData(
     migration008Applied,
     telemetryTokenId: (pixelRes.data as { id?: string } | null)?.id ?? null,
     isDefaultDashboard,
+    activeHotmartWebhook: preferredHotmartWh
+      ? {
+          id: String(preferredHotmartWh.id),
+          name: String(preferredHotmartWh.name),
+          clientId: preferredHotmartWh.client_id ? String(preferredHotmartWh.client_id) : null,
+        }
+      : null,
   };
 }
