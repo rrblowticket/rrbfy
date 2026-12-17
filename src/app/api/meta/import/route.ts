@@ -114,10 +114,27 @@ export async function POST(request: Request) {
       cpc: Number(r.cpc || 0),
       add_to_cart: 0,
       initiate_checkout: 0,
+      ic_measured: false,
+      meta_purchases: null,
     };
   });
 
-  const { error: insErr } = await supabase.from("meta_metrics").insert(payload);
+  let { error: insErr } = await supabase.from("meta_metrics").insert(payload);
+  if (
+    insErr &&
+    (insErr.code === "42703" ||
+      insErr.code === "PGRST204" ||
+      /ic_measured|meta_purchases/i.test(insErr.message ?? ""))
+  ) {
+    const fallbackPayload = payload.map((row) => {
+      const copy: Record<string, unknown> = { ...row };
+      delete copy.ic_measured;
+      delete copy.meta_purchases;
+      return copy;
+    });
+    const retry = await supabase.from("meta_metrics").insert(fallbackPayload);
+    insErr = retry.error;
+  }
   if (insErr) {
     return NextResponse.json(
       { ok: false, error: insErr.message },

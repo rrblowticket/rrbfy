@@ -8,6 +8,7 @@ import {
   wilsonInterval95,
 } from "./math";
 import { computeProductEconomics, normalizeProfile } from "./profiles";
+import { evaluateDiagnosticV2 } from "./v2";
 import {
   ENGINE_VERSION,
   type AggregatedMetrics,
@@ -801,7 +802,39 @@ function classifyEntityRule(params: {
     };
   }
 
-  // Fallback healthy monitoring / between target and break-even
+  // Fallback when no rule triggered: distinguish 0 purchases vs proven profitable delivery
+  if (metrics.exactCheckoutsApproved === 0) {
+    return {
+      rule: "A",
+      recommendPause: false,
+      pauseReason: null,
+      sampleSufficient: false,
+      sampleWarning: "Ainda sem compras vinculadas para conclusão definitiva.",
+      finding: {
+        id: `finding-${level}-${id}-A-monitor`,
+        ruleCode: "A",
+        severity: "info",
+        title: "Em coleta — Ainda não há compras vinculadas para concluir",
+        summary: `${name} ainda não atingiu o limite de teste nem registrou compras confirmadas no período.`,
+        whyItHappened: [
+          metrics.ic > 0
+            ? `Gerou ${metrics.ic} início(s) de checkout sem compra vinculada até agora.`
+            : "Sem compras vinculadas e sem estouro do limite de teste por anúncio até o momento.",
+        ],
+        actionPlan: [
+          "Aguarde atingir a amostra mínima ou o teto configurado em Testes e limites antes de pausar.",
+        ],
+        metricsSnapshot: [
+          `Gasto: R$ ${metrics.spend.toFixed(2)}`,
+          `Vendas: ${metrics.exactCheckoutsApproved}`,
+        ],
+        scopeLevel: level,
+        scopeId: id,
+        scopeName: name,
+      },
+    };
+  }
+
   return {
     rule: "A",
     recommendPause: false,
@@ -812,13 +845,13 @@ function classifyEntityRule(params: {
       id: `finding-${level}-${id}-A-monitor`,
       ruleCode: "A",
       severity: "info",
-      title: "Regra A — Funil equilibrado em monitoramento",
+      title: "Funil equilibrado em monitoramento",
       summary: `${name} não apresenta gargalos críticos no momento; acompanhe evolução até consolidar lucro acima da meta.`,
       whyItHappened: [
         "Indicadores principais de leilão, página e checkout estão dentro das faixas aceitáveis para a amostra atual.",
       ],
       actionPlan: [
-        "Mantenha criativos e página em observação e registre novas variações na aba 'Testes & Limites'.",
+        "Mantenha criativos e página em observação e registre novas variações na aba 'Testes e limites'.",
       ],
       metricsSnapshot: [
         `Gasto: R$ ${metrics.spend.toFixed(2)}`,
@@ -842,8 +875,18 @@ function buildDiagnosticStages(params: {
     stagesCount: Record<string, number>;
     planClicks: Record<string, number>;
   };
+  icIsMeasured: boolean;
+  commercialIntegrationHealthy: boolean;
 }): DiagnosticStageResult[] {
-  const { summary, economics, profile, hotmartHealth, telemetrySummary } = params;
+  const {
+    summary,
+    economics,
+    profile,
+    hotmartHealth,
+    telemetrySummary,
+    icIsMeasured,
+    commercialIntegrationHealthy,
+  } = params;
   const b = profile.benchmarks;
   const s = profile.sufficiency;
 
@@ -1133,62 +1176,102 @@ function buildDiagnosticStages(params: {
   const s7: DiagnosticStageResult = {
     id: "intencao_checkout",
     order: 7,
-    name: "7. Intenção de Compra (LPV → Initiate Checkout)",
-    shortName: "IC",
-    status: !hasMeta
+    name: "7. Intenção de Compra (Visitas → Início de Checkout)",
+    shortName: "Checkout",
+    status: !icIsMeasured || !hasMeta
       ? "no_data"
       : summary.lpv < s.minLpvForCheckout
         ? "insufficient"
         : summary.icFromLpvRate !== null && summary.icFromLpvRate < b.pageToIcWarnLow
           ? "critical"
           : "healthy",
-    headline:
-      summary.icFromLpvRate !== null && summary.icFromLpvRate < b.pageToIcWarnLow
-        ? "Visitantes carregam a página mas não avançam para o checkout"
-        : "Conversão da página para Initiate Checkout saudável",
-    primaryMetricLabel: "LPV → IC",
-    primaryMetricValue: summary.icFromLpvRate !== null ? `${summary.icFromLpvRate}%` : "—",
+    headline: !icIsMeasured
+      ? "Evento de início de checkout não medido neste recorte"
+      : !hasMeta
+        ? "Sem entrega Meta no período selecionado"
+        : summary.lpv === 0
+          ? "Sem visitas carregadas para avaliar avanço ao checkout"
+          : summary.lpv < s.minLpvForCheckout
+            ? "Amostra inicial de visitas insuficiente para avaliar avanço ao checkout"
+            : summary.icFromLpvRate !== null && summary.icFromLpvRate < b.pageToIcWarnLow
+              ? "Visitantes carregam a página mas não avançam para o checkout"
+              : "Conversão da página para Início de Checkout saudável",
+    primaryMetricLabel: "Visitas → Início de Checkout",
+    primaryMetricValue: !icIsMeasured
+      ? "Evento não medido"
+      : summary.icFromLpvRate !== null
+        ? `${summary.icFromLpvRate}%`
+        : "—",
     benchmarkText: `Referência >= ${b.pageToIcWarnLow}%`,
-    availability: summary.icFromLpvRate !== null ? "ok" : "missing",
+    availability: icIsMeasured && summary.icFromLpvRate !== null ? "ok" : "missing",
     explanation:
       "Mede força combinada entre promessa da página, preço exibido e clareza do botão para o checkout.",
     evidence: [
-      `ICs Meta: ${summary.ic} | Carrinhos (ATC): ${summary.atc}`,
-      `Custo por IC: R$ ${summary.costPerIc?.toFixed(2) ?? "—"}`,
+      icIsMeasured
+        ? `Inícios de checkout Meta: ${summary.ic} | Carrinhos: ${summary.atc}`
+        : "Inícios de checkout: Evento não medido (ative no pixel ou importe CSV completo)",
+      `Custo por início de checkout: ${summary.costPerIc !== null ? `R$ ${summary.costPerIc.toFixed(2)}` : "—"}`,
     ],
   };
 
   // Stage 8: Conversão Checkout / Pagamento
+  const commercialBrokenNoSales = !commercialIntegrationHealthy && summary.exactCheckoutsApproved === 0;
   const s8: DiagnosticStageResult = {
     id: "conversao_checkout",
     order: 8,
-    name: "8. Conversão de Checkout e Pagamento (IC → Compra)",
-    shortName: "Checkout",
-    status: !hasMeta && summary.exactCheckoutsApproved === 0
+    name: "8. Conversão de Checkout e Pagamento (Início de Checkout → Compra)",
+    shortName: "Pagamento",
+    status: !icIsMeasured
       ? "no_data"
-      : summary.ic < s.minCheckoutsForSales && summary.exactCheckoutsApproved === 0
-        ? "insufficient"
-        : summary.exactIcToPurchaseRate !== null &&
-            summary.exactIcToPurchaseRate < b.icToPurchaseWarnLow
-          ? "critical"
-          : "healthy",
-    headline:
-      summary.exactIcToPurchaseRate !== null &&
-      summary.exactIcToPurchaseRate < b.icToPurchaseWarnLow
-        ? "Queda entre abertura do checkout e pagamento aprovado"
-        : "Conversão do checkout consistente",
-    primaryMetricLabel: "IC → Compra (UTM)",
-    primaryMetricValue:
-      summary.exactIcToPurchaseRate !== null ? `${summary.exactIcToPurchaseRate}%` : "—",
+      : summary.ic === 0
+        ? !hasMeta && summary.exactCheckoutsApproved === 0
+          ? "no_data"
+          : "insufficient"
+        : commercialBrokenNoSales
+          ? "no_data"
+          : summary.ic < s.minCheckoutsForSales && summary.exactCheckoutsApproved === 0
+            ? "insufficient"
+            : summary.exactIcToPurchaseRate !== null &&
+                summary.exactIcToPurchaseRate < b.icToPurchaseWarnLow
+              ? "critical"
+              : summary.exactIcToPurchaseRate !== null
+                ? "healthy"
+                : "insufficient",
+    headline: !icIsMeasured
+      ? "Evento de início de checkout não medido"
+      : summary.ic === 0
+        ? "Sem inícios de checkout para avaliar"
+        : commercialBrokenNoSales
+          ? "Fonte de vendas sem confirmação — fechamento indisponível"
+          : summary.ic < s.minCheckoutsForSales && summary.exactCheckoutsApproved === 0
+            ? "Poucos inícios de checkout para avaliar fechamento"
+            : summary.exactIcToPurchaseRate !== null &&
+                summary.exactIcToPurchaseRate < b.icToPurchaseWarnLow
+              ? "Queda entre abertura do checkout e pagamento aprovado"
+              : "Conversão do checkout consistente",
+    primaryMetricLabel: "Checkout → Compra (UTM)",
+    primaryMetricValue: !icIsMeasured
+      ? "Evento não medido"
+      : summary.ic === 0
+        ? "Sem inícios de checkout"
+        : summary.exactIcToPurchaseRate !== null && commercialIntegrationHealthy
+          ? `${summary.exactIcToPurchaseRate}%`
+          : "—",
     benchmarkText: `Referência >= ${b.icToPurchaseWarnLow}%`,
-    availability: summary.exactIcToPurchaseRate !== null ? "ok" : "missing",
+    availability: !icIsMeasured || summary.ic === 0
+      ? "missing"
+      : commercialBrokenNoSales
+        ? "integration_error"
+        : summary.exactIcToPurchaseRate !== null
+          ? "ok"
+          : "missing",
     explanation:
-      "Pix pendente fica separado e não entra como compra aprovada ou ROAS realizado.",
+      "Pix pendente fica separado e não entra como compra aprovada ou retorno realizado.",
     evidence: [
-      `Checkouts aprovados (UTM Exata): ${summary.exactCheckoutsApproved} | Pendentes (Pix/Boleto): ${summary.exactPendingPixCount} (R$ ${summary.exactPendingPixValue.toFixed(2)})`,
-      summary.exactWilsonIcToPurchase
-        ? `IC Wilson 95%: [${summary.exactWilsonIcToPurchase[0]}% .. ${summary.exactWilsonIcToPurchase[1]}%]`
-        : "Sem ICs suficientes para intervalo de confiança",
+      `Pedidos aprovados (UTM): ${commercialIntegrationHealthy ? summary.exactCheckoutsApproved : "—"} | Pendentes (Pix/Boleto): ${summary.exactPendingPixCount} (R$ ${summary.exactPendingPixValue.toFixed(2)})`,
+      summary.exactWilsonIcToPurchase && icIsMeasured && summary.ic > 0
+        ? `Intervalo de confiança 95%: [${summary.exactWilsonIcToPurchase[0]}% .. ${summary.exactWilsonIcToPurchase[1]}%]`
+        : "Sem inícios de checkout suficientes para avaliar conversão final",
     ],
   };
 
@@ -1207,16 +1290,16 @@ function buildDiagnosticStages(params: {
     headline:
       summary.exactCheckoutsApproved === 0
         ? "Sem checkouts aprovados na amostra para medir Order Bump"
-        : `Take-rate de Bump/Upsell: ${summary.exactBumpRate ?? 0}% (AOV R$ ${summary.exactAov?.toFixed(2) ?? "0,00"})`,
+        : `Take-rate de Bump/Upsell: ${summary.exactBumpRate ?? 0}% (Ticket R$ ${summary.exactAov?.toFixed(2) ?? "0,00"})`,
     primaryMetricLabel: "Ticket Médio Líquido",
     primaryMetricValue: summary.exactAov !== null ? `R$ ${summary.exactAov.toFixed(2)}` : "—",
-    benchmarkText: "Bumps consolidam receita no mesmo checkout sem inflar nº de clientes",
+    benchmarkText: "Adicionais aumentam receita do pedido sem duplicar nº de vendas",
     availability: summary.exactAov !== null ? "ok" : "insufficient_sample",
     explanation:
-      "Itens do mesmo carrinho compartilham o checkout raiz: aumentam receita líquida L e ROAS sem reduzir artificialmente o CPA.",
+      "Itens adicionais compartilham o mesmo pedido principal: aumentam a receita líquida sem reduzir artificialmente o custo por compra.",
     evidence: [
-      `Checkouts únicos: ${summary.exactCheckoutsApproved} | Itens vendidos: ${summary.exactItemsSold}`,
-      `Com bump/upsell: ${summary.exactBumpCheckouts} (${summary.exactBumpRate ?? 0}%)`,
+      `Pedidos únicos: ${summary.exactCheckoutsApproved} | Itens vendidos: ${summary.exactItemsSold}`,
+      `Com adicional (bump/upsell): ${summary.exactBumpCheckouts} (${summary.exactBumpRate ?? 0}%)`,
     ],
   };
 
@@ -1230,7 +1313,7 @@ function buildDiagnosticStages(params: {
     order: 10,
     name: "10. Atribuição UTM e Saúde Hotmart (API + Webhook)",
     shortName: "Tracking",
-    status: hotmartBlind
+    status: hotmartBlind || !commercialIntegrationHealthy
       ? "critical"
       : hotmartApiErr ||
           hasGap ||
@@ -1240,27 +1323,34 @@ function buildDiagnosticStages(params: {
         : "healthy",
     headline: hotmartBlind
       ? "API Hotmart em erro 401 e Webhook sem eventos recentes"
-      : hotmartApiErr
-        ? hasGap
-          ? `${summary.unattributedCheckoutsApproved} venda(s) sem UTM · API de histórico com erro 401`
-          : "Webhook ativo em tempo real · API de histórico com erro 401"
-        : hasGap
-          ? `${summary.unattributedCheckoutsApproved} venda(s) na Hotmart sem UTM reconhecida`
-          : "Rastreamento UTM e canais Hotmart consistentes",
+      : !commercialIntegrationHealthy
+        ? "Fonte de vendas sem confirmação no período"
+        : hotmartApiErr
+          ? hasGap
+            ? `${summary.unattributedCheckoutsApproved} venda(s) sem UTM · API de histórico com erro 401`
+            : "Webhook ativo em tempo real · API de histórico com erro 401"
+          : hasGap
+            ? `${summary.unattributedCheckoutsApproved} venda(s) na Hotmart sem anúncio identificado`
+            : summary.commercialCheckoutsApproved === 0
+              ? "Sem vendas aprovadas elegíveis no período para medir cobertura"
+              : "Rastreamento UTM e canais Hotmart consistentes",
     primaryMetricLabel: "Cobertura UTM Exata",
-    primaryMetricValue:
-      summary.commercialCheckoutsApproved > 0
-        ? `${Math.round((summary.exactCheckoutsApproved / summary.commercialCheckoutsApproved) * 100)}%`
-        : hotmartBlind
-          ? "Erro 401"
-          : "100%",
-    benchmarkText: `Meta Pixel: ${summary.metaPurchases ?? "—"} | UTM Exata: ${summary.exactCheckoutsApproved}`,
-    availability: hotmartBlind ? "integration_error" : "ok",
+    primaryMetricValue: hotmartBlind
+      ? "Erro 401"
+      : !commercialIntegrationHealthy && summary.commercialCheckoutsApproved === 0
+        ? "Sem confirmação"
+        : summary.commercialCheckoutsApproved > 0
+          ? `${summary.exactCheckoutsApproved} de ${summary.commercialCheckoutsApproved} (${Math.round((summary.exactCheckoutsApproved / summary.commercialCheckoutsApproved) * 100)}%)`
+          : "—",
+    benchmarkText: `Meta Pixel: ${summary.metaPurchases ?? "—"} | UTM Exata: ${commercialIntegrationHealthy ? summary.exactCheckoutsApproved : "—"}`,
+    availability: hotmartBlind || !commercialIntegrationHealthy ? "integration_error" : "ok",
     explanation:
-      "Compara estritamente as 3 visões: (A) UTM Exata vs (B) Fallback Comercial Hotmart vs (C) Pixel da Meta.",
+      "Compara as vendas vinculadas a anúncios (UTM/sck/xcod) com o total aprovado na plataforma de vendas.",
     evidence: [
       `API Hotmart: ${hotmartHealth.api.status} | Webhook: ${hotmartHealth.webhook.status}`,
-      `Receita UTM Exata: R$ ${summary.exactNetRevenue.toFixed(2)} | Comercial Total: R$ ${summary.commercialNetRevenue.toFixed(2)}`,
+      commercialIntegrationHealthy
+        ? `Receita vinculada: R$ ${summary.exactNetRevenue.toFixed(2)} | Comercial Total: R$ ${summary.commercialNetRevenue.toFixed(2)}`
+        : "Receita mantida em — até a integração comercial confirmar dados",
     ],
   };
 
@@ -1268,7 +1358,7 @@ function buildDiagnosticStages(params: {
   const s11: DiagnosticStageResult = {
     id: "unidade_economica",
     order: 11,
-    name: "11. Unidade Econômica (CPA Alvo, Break-Even e Margem)",
+    name: "11. Economia do Produto (Meta de Custo por Compra e Margem)",
     shortName: "Econômico",
     status: economics.isUnviable
       ? "critical"
@@ -1281,25 +1371,27 @@ function buildDiagnosticStages(params: {
             : "insufficient",
     headline: economics.isUnviable
       ? "Modelo financeiro inviável"
-      : economics.contributionResult === null
-        ? "Aguardando receita/mídia no período"
-        : economics.contributionResult >= 0
-          ? `Margem de contribuição positiva: R$ ${economics.contributionResult.toFixed(2)}`
-          : `Prejuízo de contribuição no período: R$ ${economics.contributionResult.toFixed(2)}`,
-    primaryMetricLabel: "CPA Break-even / Alvo",
+      : economics.cpaTarget === null
+        ? "Defina a meta de custo por compra para completar a triagem"
+        : economics.contributionResult === null
+          ? "Aguardando vendas confirmadas para calcular margem"
+          : economics.contributionResult >= 0
+            ? `Resultado após custos positivo: R$ ${economics.contributionResult.toFixed(2)}`
+            : `Resultado após custos negativo no período: R$ ${economics.contributionResult.toFixed(2)}`,
+    primaryMetricLabel: "Equilíbrio / Meta CPA",
     primaryMetricValue:
       economics.cpaBreakEven !== null
         ? `R$ ${economics.cpaBreakEven.toFixed(2)} / R$ ${economics.cpaTarget?.toFixed(2) ?? "—"}`
-        : "Configure L",
+        : "Definir meta de custo por compra",
     benchmarkText: economics.isPartialCostMode
-      ? "Modo custo parcial (C=0, F=1)"
-      : `C=R$ ${economics.additionalVariableCostC.toFixed(2)} | F=${economics.mediaCostMultiplierF}x`,
+      ? "Cálculo parcial (custos extras = 0, multiplicador = 1x)"
+      : `Custos extras=R$ ${economics.additionalVariableCostC.toFixed(2)} | Fator mídia=${economics.mediaCostMultiplierF}x`,
     availability: economics.cpaBreakEven !== null ? "ok" : "missing",
     explanation:
-      "Aplica CPA_be = (L - C) / F e CPA_alvo = (L*(1-m) - C) / F sobre a receita líquida real pós-taxas.",
+      "Calcula o limite máximo de custo por compra sem prejuízo (equilíbrio) e a meta desejada considerando margem e custos adicionais.",
     evidence: [
-      `ROAS líquido realizado: ${summary.exactRoas ?? "—"}x (Alvo: ${economics.roasTarget ?? "—"}x | Break-even: ${economics.roasBreakEven ?? "—"}x)`,
-      `Resultado contribuição: ${economics.contributionResult !== null ? `R$ ${economics.contributionResult.toFixed(2)}` : "—"} | ROI: ${economics.realizedRoi ?? "—"}`,
+      `Retorno líquido: ${summary.exactRoas ?? "—"}x (Alvo: ${economics.roasTarget ?? "—"}x | Equilíbrio: ${economics.roasBreakEven ?? "—"}x)`,
+      `Resultado após custos: ${economics.contributionResult !== null ? `R$ ${economics.contributionResult.toFixed(2)}` : "—"}`,
     ],
   };
 
@@ -1408,6 +1500,7 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
     reconciledOrders,
     input.metaRows,
     profile.attributionWindowDays,
+    input.organizationId || "org",
   );
 
   // Scope checkouts strictly into [since, until] inclusive
@@ -1642,7 +1735,10 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
       for (const [adKey, adRows] of adGroups.entries()) {
         if (adKey === "__no_ad__") continue;
         const adName = adRows[0]?.adName || adKey;
-        const adExact = exactAllPeriodCheckouts.filter((c) => c.matchedAdId === adKey);
+        const adAccId = adRows[0]?.adAccountId;
+        const adExact = exactAllPeriodCheckouts.filter(
+          (c) => c.matchedAdId === adKey && (!c.matchedAccountId || !adAccId || c.matchedAccountId === adAccId),
+        );
         const adMetrics = computeAggregatedMetrics({
           rows: adRows,
           exactCheckouts: adExact,
@@ -1866,12 +1962,40 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
     return a.id.localeCompare(b.id);
   });
 
+  const anyExplicitIcFalse = input.metaRows.some((r) => r.icMeasured === false);
+  const allIcNull =
+    input.metaRows.length > 0 &&
+    input.metaRows.every((r) => r.initiateCheckout === null || r.initiateCheckout === undefined);
+  const icIsMeasured =
+    !anyExplicitIcFalse &&
+    !allIcNull &&
+    !(input.icTrackingConfigured === false && summary.ic === 0);
+
+  const commercialIntegrationHealthy =
+    input.commercialIntegrationHealthy !== undefined
+      ? input.commercialIntegrationHealthy
+      : !hotmartCommercialBlind &&
+        (hotmartWebhookHealthy ||
+          input.hotmartHealth.api.status === "connected" ||
+          input.orders.length > 0);
+
   const stages = buildDiagnosticStages({
     summary,
     economics,
     profile,
     hotmartHealth: input.hotmartHealth,
     telemetrySummary,
+    icIsMeasured,
+    commercialIntegrationHealthy,
+  });
+
+  const v2 = evaluateDiagnosticV2({
+    input,
+    profile,
+    economics,
+    periodCheckouts,
+    exactMatchedCheckouts: exactAllPeriodCheckouts,
+    unattributedCheckouts,
   });
 
   const priorityFinding = sortedFindings.find((f) => f.severity === "priority") ?? accountDecision.finding;
@@ -1982,5 +2106,6 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
       overallTrustLabel,
       trustReasons,
     },
+    v2,
   };
 }

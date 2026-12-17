@@ -11,37 +11,34 @@ import {
 } from "@/lib/data/order-routing";
 import { probeHotmartIntegrationHealth } from "@/lib/webhooks/hotmart-sync";
 import { extractTestShortId } from "@/lib/tracking/sck";
+import { buildAdCompositeKey } from "@/lib/diagnostico/math";
 import { evaluateDiagnosticReport } from "@/lib/diagnostico/engine";
 import { DEFAULT_FINANCIAL_PROFILE, normalizeProfile } from "@/lib/diagnostico/profiles";
+import {
+  addDays,
+  formatDateInTZ,
+  resolveDiagnosticoFilters,
+  SAO_PAULO_TZ,
+  type DiagnosticoFilters,
+} from "@/lib/data/diagnostico-filters";
 import type {
-  AttributionViewMode,
   DiagnosticBenchmarks,
-  DiagnosticExperienceMode,
   DiagnosticExperimentRow,
   DiagnosticRawMetaRow,
   DiagnosticRawOrder,
   DiagnosticReport,
   DiagnosticSufficiency,
   DiagnosticTelemetryRow,
+  DiagnosticTestRound,
   HotmartChannelHealthSummary,
-  PeriodPreset,
   ProductFinancialProfileInput,
 } from "@/lib/diagnostico/types";
 
-const SAO_PAULO_TZ = "America/Sao_Paulo";
+export { resolveDiagnosticoFilters, type DiagnosticoFilters };
+
 const GRAPH_VERSION = "v21.0";
 
 const REACH_CACHE = new Map<string, { value: number | null; expiresAt: number }>();
-
-export type DiagnosticoFilters = {
-  preset: PeriodPreset;
-  from: string;
-  to: string;
-  conta: string;
-  view: AttributionViewMode;
-  mode: DiagnosticExperienceMode;
-  perfil: string;
-};
 
 export type DiagnosticoPayload = {
   report: DiagnosticReport;
@@ -54,7 +51,23 @@ export type DiagnosticoPayload = {
   }[];
   experiments: DiagnosticExperimentRow[];
   savedProfiles: ProductFinancialProfileInput[];
+  testRounds: DiagnosticTestRound[];
+  savedPreferences: Record<string, unknown> | null;
+  timezone: string;
+  lastActivePeriodRange: { from: string; to: string } | null;
+  filterOptions: {
+    campaigns: { id: string; name: string }[];
+    adsets: { id: string; name: string; campaignId: string }[];
+    ads: {
+      compositeKey: string;
+      adId: string;
+      name: string;
+      campaignId: string;
+      adsetId: string | null;
+    }[];
+  };
   migration008Applied: boolean;
+  migration009Applied: boolean;
   telemetryTokenId: string | null;
   isDefaultDashboard: boolean;
   activeHotmartWebhook: {
@@ -76,21 +89,6 @@ function isSyntheticFunnelTestOrder(o: {
   );
 }
 
-function formatDateInTZ(d: Date): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: SAO_PAULO_TZ,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(d);
-}
-
-function addDays(isoDate: string, days: number): string {
-  const [y, m, d] = isoDate.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dt.toISOString().slice(0, 10);
-}
-
 function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
   if (!err) return false;
   if (err.code === "42703" || err.code === "PGRST204") return true;
@@ -101,59 +99,6 @@ function isMissingTableError(err: { code?: string; message?: string } | null): b
   if (!err) return false;
   if (err.code === "42P01" || err.code === "PGRST205") return true;
   return /does not exist|schema cache/i.test(err.message ?? "");
-}
-
-export function resolveDiagnosticoFilters(
-  raw: Record<string, string | string[] | undefined>,
-): DiagnosticoFilters {
-  const pick = (k: string) => {
-    const v = raw[k];
-    return Array.isArray(v) ? v[0] : v;
-  };
-
-  const today = formatDateInTZ(new Date());
-  const rawPreset = pick("preset") ?? "last_7_delivery_days";
-  const allowedPresets: PeriodPreset[] = [
-    "last_3_delivery_days",
-    "last_7_delivery_days",
-    "last_30d",
-    "since_test_start",
-    "last_active_period",
-    "custom",
-  ];
-  const preset: PeriodPreset = allowedPresets.includes(rawPreset as PeriodPreset)
-    ? (rawPreset as PeriodPreset)
-    : "last_7_delivery_days";
-
-  const rawFrom = pick("from");
-  const rawTo = pick("to");
-  const from =
-    rawFrom && /^\d{4}-\d{2}-\d{2}$/.test(rawFrom) ? rawFrom : addDays(today, -6);
-  const to =
-    rawTo && /^\d{4}-\d{2}-\d{2}$/.test(rawTo) ? rawTo : today;
-
-  const rawView = pick("view") ?? "exact_utm";
-  const allowedViews: AttributionViewMode[] = [
-    "exact_utm",
-    "fallback_commercial",
-    "meta_pixel",
-  ];
-  const view: AttributionViewMode = allowedViews.includes(rawView as AttributionViewMode)
-    ? (rawView as AttributionViewMode)
-    : "exact_utm";
-
-  const rawMode = pick("mode") ?? "simples";
-  const mode: DiagnosticExperienceMode = rawMode === "avancado" ? "avancado" : "simples";
-
-  return {
-    preset,
-    from: from <= to ? from : to,
-    to: from <= to ? to : from,
-    conta: pick("conta") ?? "all",
-    view,
-    mode,
-    perfil: pick("perfil") ?? "default",
-  };
 }
 
 async function fetchDeduplicatedAccountReach(
@@ -229,6 +174,8 @@ export async function getDiagnosticoData(
       experiments: [],
       hotmartHealth: emptyHealth,
       activeAdAccountsCount: 0,
+      statusFilter: rawFilters.status,
+      isPartialDay: rawFilters.to >= today,
     });
     return {
       report,
@@ -236,7 +183,13 @@ export async function getDiagnosticoData(
       accounts: [],
       experiments: [],
       savedProfiles: [],
+      testRounds: [],
+      savedPreferences: null,
+      timezone: SAO_PAULO_TZ,
+      lastActivePeriodRange: null,
+      filterOptions: { campaigns: [], adsets: [], ads: [] },
       migration008Applied: true,
+      migration009Applied: true,
       telemetryTokenId: null,
       isDefaultDashboard: true,
       activeHotmartWebhook: null,
@@ -265,6 +218,8 @@ export async function getDiagnosticoData(
       experiments: [],
       hotmartHealth: emptyHealth,
       activeAdAccountsCount: 0,
+      statusFilter: rawFilters.status,
+      isPartialDay: rawFilters.to >= today,
     });
     return {
       report,
@@ -272,7 +227,13 @@ export async function getDiagnosticoData(
       accounts: [],
       experiments: [],
       savedProfiles: [],
+      testRounds: [],
+      savedPreferences: null,
+      timezone: SAO_PAULO_TZ,
+      lastActivePeriodRange: null,
+      filterOptions: { campaigns: [], adsets: [], ads: [] },
       migration008Applied: true,
+      migration009Applied: true,
       telemetryTokenId: null,
       isDefaultDashboard,
       activeHotmartWebhook: null,
@@ -328,17 +289,15 @@ export async function getDiagnosticoData(
   const pixelPromise = activeDashboardId
     ? supabase
         .from("pixels_config")
-        .select("id")
+        .select("id,status,ic_enabled")
         .eq("user_id", user.id)
         .eq("dashboard_id", activeDashboardId)
-        .limit(1)
-        .maybeSingle()
+        .limit(10)
     : supabase
         .from("pixels_config")
-        .select("id")
+        .select("id,status,ic_enabled")
         .eq("user_id", user.id)
-        .limit(1)
-        .maybeSingle();
+        .limit(10);
 
   const hotmartWhPromise = supabase
     .from("webhooks_config")
@@ -349,14 +308,61 @@ export async function getDiagnosticoData(
     .order("created_at", { ascending: false })
     .limit(10);
 
-  const [dashRes, accResult, profRes, expRes, pixelRes, hotmartWhRes] = await Promise.all([
-    dashPromise,
-    accountsPromise,
-    profPromise,
-    expPromise,
-    pixelPromise,
-    hotmartWhPromise,
-  ]);
+  const roundsPromise = activeDashboardId
+    ? supabase
+        .from("diagnostic_test_rounds")
+        .select("*")
+        .eq("user_id", user.id)
+        .eq("dashboard_id", activeDashboardId)
+        .order("started_at", { ascending: false })
+        .limit(50)
+    : supabase
+        .from("diagnostic_test_rounds")
+        .select("*")
+        .eq("user_id", user.id)
+        .order("started_at", { ascending: false })
+        .limit(50);
+
+  const prefsPromise = supabase
+    .from("diagnostic_user_preferences")
+    .select("preferences")
+    .eq("user_id", user.id)
+    .eq("dashboard_key", activeDashboardId ?? "default")
+    .maybeSingle();
+
+  const [dashRes, accResult, profRes, expRes, initialPixelRes, hotmartWhRes, roundsRes, prefsRes] =
+    await Promise.all([
+      dashPromise,
+      accountsPromise,
+      profPromise,
+      expPromise,
+      pixelPromise,
+      hotmartWhPromise,
+      roundsPromise,
+      prefsPromise,
+    ]);
+
+  let pixelRes: { data: { id: string; status?: string; ic_enabled?: boolean | null }[] | null } = {
+    data: (initialPixelRes.data ?? null) as
+      | { id: string; status?: string; ic_enabled?: boolean | null }[]
+      | null,
+  };
+  if (isMissingColumnError(initialPixelRes.error)) {
+    const fallbackPx = activeDashboardId
+      ? await supabase
+          .from("pixels_config")
+          .select("id,status")
+          .eq("user_id", user.id)
+          .eq("dashboard_id", activeDashboardId)
+          .limit(10)
+      : await supabase.from("pixels_config").select("id,status").eq("user_id", user.id).limit(10);
+    pixelRes = {
+      data: (fallbackPx.data ?? null) as { id: string; status?: string }[] | null,
+    };
+  }
+
+  let migration009Applied =
+    !isMissingTableError(roundsRes.error) && !isMissingTableError(prefsRes.error);
 
   const dashboardName =
     (dashRes.data as { name?: string } | null)?.name ?? "Dashboard Principal";
@@ -452,11 +458,80 @@ export async function getDiagnosticoData(
       }))
     : [];
 
-  // Resolve intelligent delivery window [since, until]
+  const testRounds: DiagnosticTestRound[] =
+    !roundsRes.error && roundsRes.data
+      ? (roundsRes.data as Record<string, unknown>[]).map((r) => ({
+          id: String(r.id),
+          dashboardId: r.dashboard_id ? String(r.dashboard_id) : null,
+          name: String(r.name ?? "Rodada"),
+          productKey: String(r.product_key ?? "default"),
+          productName: r.product_name ? String(r.product_name) : null,
+          accountId: r.account_id ? String(r.account_id) : null,
+          campaignId: r.campaign_id ? String(r.campaign_id) : null,
+          participantAdKeys: Array.isArray(r.participant_ad_keys)
+            ? r.participant_ad_keys.map(String)
+            : [],
+          startedAt: String(r.started_at ?? today).slice(0, 10),
+          endedAt: r.ended_at ? String(r.ended_at).slice(0, 10) : null,
+          status: (["running", "completed", "paused", "inconclusive"].includes(
+            String(r.status),
+          )
+            ? String(r.status)
+            : "running") as DiagnosticTestRound["status"],
+          cpaTarget:
+            r.cpa_target !== null && r.cpa_target !== undefined
+              ? Number(r.cpa_target)
+              : null,
+          adSpendLimit:
+            r.ad_spend_limit !== null && r.ad_spend_limit !== undefined
+              ? Number(r.ad_spend_limit)
+              : null,
+          totalSpendLimit:
+            r.total_spend_limit !== null && r.total_spend_limit !== undefined
+              ? Number(r.total_spend_limit)
+              : null,
+          plannedDailyBudgetPerAd:
+            r.planned_daily_budget_per_ad !== null &&
+            r.planned_daily_budget_per_ad !== undefined
+              ? Number(r.planned_daily_budget_per_ad)
+              : null,
+          plannedDays:
+            r.planned_days !== null && r.planned_days !== undefined
+              ? Number(r.planned_days)
+              : null,
+          hypothesis: r.hypothesis ? String(r.hypothesis) : null,
+          notes: r.notes ? String(r.notes) : null,
+          createdAt: r.created_at ? String(r.created_at) : undefined,
+        }))
+      : [];
+
+  const savedPreferences =
+    !prefsRes.error &&
+    prefsRes.data &&
+    typeof (prefsRes.data as { preferences?: unknown }).preferences === "object"
+      ? ((prefsRes.data as { preferences?: Record<string, unknown> }).preferences ?? null)
+      : null;
+
+  // Auto-resolve unambiguous single running test round unless explicitly overridden
+  const runningRounds = testRounds.filter((r) => r.status === "running");
+  const selectedRoundId: string | null =
+    rawFilters.rodada === "none"
+      ? null
+      : rawFilters.rodada !== "auto"
+        ? (testRounds.find((r) => r.id === rawFilters.rodada)?.id ?? null)
+        : runningRounds.length === 1
+          ? runningRounds[0].id
+          : null;
+  const selectedRound = selectedRoundId
+    ? (testRounds.find((r) => r.id === selectedRoundId) ?? null)
+    : null;
+
+  // Resolve intelligent delivery window [since, until] and last active range
   let since = rawFilters.from;
   let until = rawFilters.to;
+  let sortedDelivery: string[] = [];
 
-  if (rawFilters.preset !== "custom" && activeAccountIds.length > 0) {
+  if (activeAccountIds.length > 0) {
     const lookbackStart = addDays(today, -89);
     const { data: dateRows } = await supabase
       .from("meta_metrics")
@@ -471,30 +546,31 @@ export async function getDiagnosticoData(
         deliveryDatesSet.add(r.date);
       }
     }
-    const sortedDelivery = [...deliveryDatesSet].sort(); // ascending
+    sortedDelivery = [...deliveryDatesSet].sort(); // ascending
+  }
 
-    if (rawFilters.preset === "last_3_delivery_days") {
-      if (sortedDelivery.length > 0) {
-        const last3 = sortedDelivery.slice(-3);
-        since = last3[0];
-        until = last3[last3.length - 1];
-      } else {
-        since = addDays(today, -2);
-        until = today;
-      }
-    } else if (rawFilters.preset === "last_7_delivery_days") {
-      if (sortedDelivery.length > 0) {
-        const last7 = sortedDelivery.slice(-7);
-        since = last7[0];
-        until = last7[last7.length - 1];
-      } else {
-        since = addDays(today, -6);
-        until = today;
-      }
-    } else if (rawFilters.preset === "last_30d") {
-      since = addDays(today, -29);
-      until = today;
-    } else if (rawFilters.preset === "since_test_start") {
+  const lastActivePeriodRange =
+    sortedDelivery.length > 0
+      ? {
+          from: sortedDelivery[Math.max(0, sortedDelivery.length - 3)],
+          to: sortedDelivery[sortedDelivery.length - 1],
+        }
+      : null;
+
+  if (rawFilters.preset === "today") {
+    since = today;
+    until = today;
+  } else if (rawFilters.preset === "yesterday") {
+    const yesterday = addDays(today, -1);
+    since = yesterday;
+    until = yesterday;
+  } else if (rawFilters.preset === "last_30d") {
+    since = addDays(today, -29);
+    until = today;
+  } else if (rawFilters.preset === "since_test_start") {
+    if (selectedRound) {
+      since = selectedRound.startedAt;
+    } else {
       const runningStarts = experiments
         .filter((e) => e.outcomeStatus === "running" || e.outcomeStatus === "promising")
         .map((e) => e.startedAt)
@@ -507,60 +583,96 @@ export async function getDiagnosticoData(
       } else {
         since = addDays(today, -13);
       }
-      until = today;
-    } else if (rawFilters.preset === "last_active_period") {
-      if (sortedDelivery.length > 0) {
-        const latest = sortedDelivery[sortedDelivery.length - 1];
-        since = addDays(latest, -6);
-        until = latest;
-      } else {
-        since = addDays(today, -6);
-        until = today;
-      }
     }
-  } else if (rawFilters.preset === "last_30d") {
-    since = addDays(today, -29);
     until = today;
+    if (since > until) since = until;
+  } else if (rawFilters.preset === "last_3_delivery_days") {
+    if (sortedDelivery.length > 0) {
+      const last3 = sortedDelivery.slice(-3);
+      since = last3[0];
+      until = last3[last3.length - 1];
+    } else {
+      since = addDays(today, -2);
+      until = today;
+    }
+  } else if (rawFilters.preset === "last_7_delivery_days") {
+    if (sortedDelivery.length > 0) {
+      const last7 = sortedDelivery.slice(-7);
+      since = last7[0];
+      until = last7[last7.length - 1];
+    } else {
+      since = addDays(today, -6);
+      until = today;
+    }
+  } else if (rawFilters.preset === "last_active_period") {
+    if (sortedDelivery.length > 0) {
+      const latest = sortedDelivery[sortedDelivery.length - 1];
+      since = addDays(latest, -6);
+      until = latest;
+    } else {
+      since = addDays(today, -6);
+      until = today;
+    }
   }
 
   const resolvedFilters: DiagnosticoFilters = {
     ...rawFilters,
     from: since,
     to: until,
+    rodada: rawFilters.rodada === "auto" ? (selectedRoundId ?? "none") : rawFilters.rodada,
   };
 
-  // Query Meta Metrics (full 008 columns with fallback to 21 base columns)
-  let rawMetaRows: Record<string, unknown>[] = [];
-  if (activeAccountIds.length > 0) {
-    const fullMetaRes = await supabase
-      .from("meta_metrics")
-      .select(
-        "ad_account_id,date,campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,status,budget,spend,impressions,reach,link_clicks,landing_page_views,add_to_cart,initiate_checkout,total_clicks,outbound_clicks,video_plays,video_3s_views,thruplays,video_avg_time_sec,video_p25,video_p50,video_p75,video_p95,video_p100,meta_purchases,meta_purchase_value,effective_status,paused_at,budget_type,creative_format,thumbnail_url,video_duration_sec",
-      )
-      .in("ad_account_id", activeAccountIds)
-      .gte("date", since)
-      .lte("date", until);
+  const META_009_COLUMNS =
+    "ad_account_id,date,campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,status,budget,spend,impressions,reach,link_clicks,landing_page_views,add_to_cart,initiate_checkout,total_clicks,outbound_clicks,video_plays,video_3s_views,thruplays,video_avg_time_sec,video_p25,video_p50,video_p75,video_p95,video_p100,meta_purchases,meta_purchase_value,effective_status,paused_at,budget_type,creative_format,thumbnail_url,video_duration_sec,ic_measured";
+  const META_008_COLUMNS =
+    "ad_account_id,date,campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,status,budget,spend,impressions,reach,link_clicks,landing_page_views,add_to_cart,initiate_checkout,total_clicks,outbound_clicks,video_plays,video_3s_views,thruplays,video_avg_time_sec,video_p25,video_p50,video_p75,video_p95,video_p100,meta_purchases,meta_purchase_value,effective_status,paused_at,budget_type,creative_format,thumbnail_url,video_duration_sec";
+  const META_BASE_COLUMNS =
+    "ad_account_id,date,campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,status,budget,spend,impressions,reach,link_clicks,landing_page_views,add_to_cart,initiate_checkout";
 
-    if (isMissingColumnError(fullMetaRes.error)) {
-      migration008Applied = false;
-      const baseMetaRes = await supabase
-        .from("meta_metrics")
-        .select(
-          "ad_account_id,date,campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,status,budget,spend,impressions,reach,link_clicks,landing_page_views,add_to_cart,initiate_checkout",
-        )
-        .in("ad_account_id", activeAccountIds)
-        .gte("date", since)
-        .lte("date", until);
-      rawMetaRows = (baseMetaRes.data ?? []) as Record<string, unknown>[];
-    } else {
-      rawMetaRows = (fullMetaRes.data ?? []) as Record<string, unknown>[];
+  const fetchMetaRange = async (fromDate: string, toDate: string): Promise<Record<string, unknown>[]> => {
+    if (activeAccountIds.length === 0 || fromDate > toDate) return [];
+    const res009 = await supabase
+      .from("meta_metrics")
+      .select(META_009_COLUMNS)
+      .in("ad_account_id", activeAccountIds)
+      .gte("date", fromDate)
+      .lte("date", toDate);
+
+    if (!res009.error) {
+      return (res009.data ?? []) as unknown as Record<string, unknown>[];
     }
-  }
+    if (isMissingColumnError(res009.error)) {
+      if (/ic_measured/i.test(res009.error.message ?? "")) {
+        migration009Applied = false;
+      }
+      const res008 = await supabase
+        .from("meta_metrics")
+        .select(META_008_COLUMNS)
+        .in("ad_account_id", activeAccountIds)
+        .gte("date", fromDate)
+        .lte("date", toDate);
+      if (!res008.error) {
+        return (res008.data ?? []) as unknown as Record<string, unknown>[];
+      }
+      if (isMissingColumnError(res008.error)) {
+        migration008Applied = false;
+        const baseRes = await supabase
+          .from("meta_metrics")
+          .select(META_BASE_COLUMNS)
+          .in("ad_account_id", activeAccountIds)
+          .gte("date", fromDate)
+          .lte("date", toDate);
+        return (baseRes.data ?? []) as unknown as Record<string, unknown>[];
+      }
+    }
+    return [];
+  };
 
   const accById = new Map(metaAccounts.map((a) => [a.id, a]));
-  const metaRows: DiagnosticRawMetaRow[] = rawMetaRows.map((r) => {
+  const mapDbMetaRow = (r: Record<string, unknown>): DiagnosticRawMetaRow => {
     const accInfo = accById.get(String(r.ad_account_id));
     return {
+      organizationId: user.id,
       adAccountId: String(r.ad_account_id),
       adAccountName: accInfo?.name ?? null,
       currency: "BRL",
@@ -574,8 +686,7 @@ export async function getDiagnosticoData(
       status: r.status ? String(r.status) : null,
       effectiveStatus: r.effective_status ? String(r.effective_status) : null,
       pausedAt: r.paused_at ? String(r.paused_at) : null,
-      budget:
-        r.budget !== null && r.budget !== undefined ? Number(r.budget) : null,
+      budget: r.budget !== null && r.budget !== undefined ? Number(r.budget) : null,
       budgetType: r.budget_type ? String(r.budget_type) : null,
       creativeFormat: r.creative_format ? String(r.creative_format) : null,
       thumbnailUrl: r.thumbnail_url ? String(r.thumbnail_url) : null,
@@ -598,6 +709,10 @@ export async function getDiagnosticoData(
       landingPageViews: Number(r.landing_page_views ?? 0),
       addToCart: Number(r.add_to_cart ?? 0),
       initiateCheckout: Number(r.initiate_checkout ?? 0),
+      icMeasured:
+        r.ic_measured !== undefined && r.ic_measured !== null
+          ? Boolean(r.ic_measured)
+          : null,
       metaPurchases:
         r.meta_purchases !== null && r.meta_purchases !== undefined
           ? Number(r.meta_purchases)
@@ -624,7 +739,76 @@ export async function getDiagnosticoData(
       videoP95: r.video_p95 !== null && r.video_p95 !== undefined ? Number(r.video_p95) : null,
       videoP100: r.video_p100 !== null && r.video_p100 !== undefined ? Number(r.video_p100) : null,
     };
-  });
+  };
+
+  // Equal-duration previous period dates for Histórico comparison
+  const startMs = new Date(`${since}T00:00:00Z`).getTime();
+  const endMs = new Date(`${until}T00:00:00Z`).getTime();
+  const durationDays = Math.max(1, Math.round((endMs - startMs) / 86_400_000) + 1);
+  const prevUntil = addDays(since, -1);
+  const prevSince = addDays(prevUntil, -(durationDays - 1));
+
+  // Query current period, previous period, round history (if earlier than since), and earliest account date
+  const roundStartNeed =
+    selectedRound && selectedRound.startedAt < since ? selectedRound.startedAt : null;
+
+  const [rawMetaRows, rawPrevMetaRows, rawRoundHistoryRows, earliestMetaRes] = await Promise.all([
+    fetchMetaRange(since, until),
+    fetchMetaRange(prevSince, prevUntil),
+    roundStartNeed ? fetchMetaRange(roundStartNeed, until) : Promise.resolve([]),
+    activeAccountIds.length > 0
+      ? supabase
+          .from("meta_metrics")
+          .select("date")
+          .in("ad_account_id", activeAccountIds)
+          .order("date", { ascending: true })
+          .limit(1)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
+  const metaRows = rawMetaRows.map(mapDbMetaRow);
+  const previousPeriodMetaRows = rawPrevMetaRows.map(mapDbMetaRow);
+  const roundHistoryMetaRows = rawRoundHistoryRows.map(mapDbMetaRow);
+  const accountEarliestMetaDate =
+    (earliestMetaRes.data as { date?: string } | null)?.date ?? null;
+
+  // Build dropdown options across all period rows BEFORE narrowing entity filters
+  const campOptMap = new Map<string, string>();
+  const adsetOptMap = new Map<string, { id: string; name: string; campaignId: string }>();
+  const adOptMap = new Map<
+    string,
+    { compositeKey: string; adId: string; name: string; campaignId: string; adsetId: string | null }
+  >();
+  for (const r of metaRows) {
+    if (r.campaignId && !campOptMap.has(r.campaignId)) {
+      campOptMap.set(r.campaignId, r.campaignName);
+    }
+    if (r.adsetId && !adsetOptMap.has(r.adsetId)) {
+      adsetOptMap.set(r.adsetId, {
+        id: r.adsetId,
+        name: r.adsetName ?? r.adsetId,
+        campaignId: r.campaignId,
+      });
+    }
+    if (r.adId) {
+      const ck = buildAdCompositeKey(user.id, r.adAccountId, r.adId);
+      if (!adOptMap.has(ck)) {
+        adOptMap.set(ck, {
+          compositeKey: ck,
+          adId: r.adId,
+          name: r.adName ?? r.adId,
+          campaignId: r.campaignId,
+          adsetId: r.adsetId,
+        });
+      }
+    }
+  }
+  const filterOptions = {
+    campaigns: Array.from(campOptMap.entries()).map(([id, name]) => ({ id, name })),
+    adsets: Array.from(adsetOptMap.values()),
+    ads: Array.from(adOptMap.values()),
+  };
 
   // Deduplicated account reach (only when single Meta account selected with token & multi-day)
   let accountDeduplicatedReach: number | null = null;
@@ -641,9 +825,10 @@ export async function getDiagnosticoData(
     }
   }
 
-  // Orders within window (+ attribution padding so window match works; filtered strictly later), PII-free
-  const ordersSinceIso = `${addDays(since, -1)}T00:00:00.000Z`;
+  // Orders spanning [prevSince - 1d .. until + 1d] for current + previous comparison windows
+  const ordersSinceIso = `${addDays(prevSince < since ? prevSince : since, -1)}T00:00:00.000Z`;
   const ordersUntilIso = `${addDays(until, 1)}T23:59:59.999Z`;
+  const curOrdersStartIso = `${addDays(since, -1)}T00:00:00.000Z`;
   const buildOrdersQuery = (withDash: boolean) =>
     supabase
       .from("sales_orders")
@@ -666,7 +851,7 @@ export async function getDiagnosticoData(
         )
         .eq("user_id", user.id)
         .eq("dashboard_id", activeDashboardId)
-        .gte("occurred_at", ordersSinceIso)
+        .gte("occurred_at", curOrdersStartIso)
         .lte("occurred_at", ordersUntilIso)
         .limit(5000)
     : supabase
@@ -676,7 +861,7 @@ export async function getDiagnosticoData(
         )
         .eq("user_id", user.id)
         .is("dashboard_id", null)
-        .gte("occurred_at", ordersSinceIso)
+        .gte("occurred_at", curOrdersStartIso)
         .lte("occurred_at", ordersUntilIso)
         .limit(5000);
 
@@ -726,7 +911,7 @@ export async function getDiagnosticoData(
   );
 
   const routingCtx = await loadOrderRoutingContext(supabase, user.id, rawFetchedOrders);
-  const scopedOrders: DiagnosticRawOrder[] = rawFetchedOrders
+  const allScopedOrders: DiagnosticRawOrder[] = rawFetchedOrders
     .filter((o) =>
       orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
     )
@@ -748,6 +933,14 @@ export async function getDiagnosticoData(
       xcod: o.xcod,
       createdAt: o.created_at,
     }));
+
+  const scopedOrders = allScopedOrders.filter(
+    (o) => o.createdAt >= curOrdersStartIso && o.createdAt <= ordersUntilIso,
+  );
+  const prevEndIso = `${addDays(prevUntil, 1)}T23:59:59.999Z`;
+  const previousPeriodOrders = allScopedOrders.filter(
+    (o) => o.createdAt <= prevEndIso,
+  );
 
   const telemetryEvents: DiagnosticTelemetryRow[] =
     !telemetryRes.error && telemetryRes.data
@@ -819,11 +1012,35 @@ export async function getDiagnosticoData(
     hotmartWhRows[0] ??
     null;
 
+  const pixelList = pixelRes.data ?? [];
+  const activePixels = pixelList.filter((px) => !px.status || px.status === "active");
+  const icTrackingConfigured =
+    activePixels.length > 0
+      ? activePixels.some((px) => px.ic_enabled !== false)
+      : metaRows.some((r) => (r.initiateCheckout ?? 0) > 0 && r.icMeasured !== false);
+
+  const hotmartCommercialBlind =
+    hotmartHealth.api.status === "auth_error" && hotmartHealth.webhook.status !== "healthy";
+  const commercialIntegrationHealthy =
+    !hotmartCommercialBlind &&
+    (hotmartHealth.webhook.status === "healthy" ||
+      hotmartHealth.api.status === "connected" ||
+      scopedOrders.length > 0 ||
+      (hotmartHealth.webhook.configured && hotmartHealth.api.status !== "auth_error"));
+
   const syncDates = filteredAccounts
     .map((a) => a.last_sync_at)
     .filter((d): d is string => Boolean(d))
     .sort();
   const metaLastSyncAt = syncDates[syncDates.length - 1] ?? null;
+
+  const selectedAdKeys =
+    rawFilters.anuncio !== "all"
+      ? rawFilters.anuncio
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
 
   const report = evaluateDiagnosticReport({
     since,
@@ -841,6 +1058,20 @@ export async function getDiagnosticoData(
     accountDeduplicatedReach,
     metaLastSyncAt,
     activeAdAccountsCount: filteredAccounts.length,
+    organizationId: user.id,
+    icTrackingConfigured,
+    commercialIntegrationHealthy,
+    testRounds,
+    selectedRoundId,
+    roundHistoryMetaRows,
+    accountEarliestMetaDate,
+    previousPeriodMetaRows,
+    previousPeriodOrders,
+    statusFilter: rawFilters.status,
+    selectedCampaignId: rawFilters.campanha,
+    selectedAdsetId: rawFilters.conjunto,
+    selectedAdKeys,
+    isPartialDay: until >= today,
   });
 
   return {
@@ -854,8 +1085,14 @@ export async function getDiagnosticoData(
     })),
     experiments,
     savedProfiles,
+    testRounds,
+    savedPreferences,
+    timezone: SAO_PAULO_TZ,
+    lastActivePeriodRange,
+    filterOptions,
     migration008Applied,
-    telemetryTokenId: (pixelRes.data as { id?: string } | null)?.id ?? null,
+    migration009Applied,
+    telemetryTokenId: pixelList[0]?.id ?? null,
     isDefaultDashboard,
     activeHotmartWebhook: preferredHotmartWh
       ? {

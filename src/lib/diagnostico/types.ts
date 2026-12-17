@@ -1,4 +1,8 @@
-export const ENGINE_VERSION = "1.0.0" as const;
+import type { DiagnosticTestRound, DiagnosticV2Report } from "./v2";
+
+export type { DiagnosticTestRound, DiagnosticV2Report };
+
+export const ENGINE_VERSION = "2.0.0" as const;
 
 export type DataAvailabilityState =
   | "ok"
@@ -16,12 +20,18 @@ export type MetricValue<T = number | null> = {
 };
 
 export type PeriodPreset =
+  | "today"
+  | "yesterday"
   | "last_3_delivery_days"
   | "last_7_delivery_days"
   | "last_30d"
   | "since_test_start"
   | "last_active_period"
   | "custom";
+
+export type DiagnosticoMainTab = "diagnostico" | "historico" | "avancado";
+
+export type AdStatusFilter = "active" | "all_non_archived" | "with_archived" | "paused";
 
 export type AttributionViewMode =
   | "exact_utm"
@@ -59,6 +69,11 @@ export type DiagnosticBenchmarks = {
   roasGood: number;
   frequencyFatigueHigh: number;
   ctrFatigueMinPct: number;
+  cpcLinkWarnHigh?: number;
+  costPerVisitWarnHigh?: number;
+  hookRateBadLow?: number;
+  pageToIcBadLow?: number;
+  icToPurchaseBadLow?: number;
 };
 
 export type DiagnosticSufficiency = {
@@ -68,6 +83,9 @@ export type DiagnosticSufficiency = {
   minCheckoutsForSales: number;
   minSpendFactorOfCpa: number;
   minDeliveryDays: number;
+  minVisitsForPreliminaryCost?: number;
+  minOrdersForWinner?: number;
+  minSaleDaysForWinner?: number;
 };
 
 export type ProductFinancialProfileInput = {
@@ -134,6 +152,7 @@ export type ProductFinancialEconomics = {
 };
 
 export type DiagnosticRawMetaRow = {
+  organizationId?: string | null;
   adAccountId: string;
   adAccountName?: string | null;
   currency?: string | null;
@@ -160,7 +179,8 @@ export type DiagnosticRawMetaRow = {
   outboundClicks?: number | null;
   landingPageViews: number;
   addToCart: number;
-  initiateCheckout: number;
+  initiateCheckout: number | null;
+  icMeasured?: boolean | null;
   metaPurchases?: number | null;
   metaPurchaseValue?: number | null;
   videoPlays?: number | null;
@@ -294,6 +314,8 @@ export type ConsolidatedCheckout = {
   parsedAdName: string | null;
   parsedAdId: string | null;
   hasAnyUtmOrTracking: boolean;
+  matchedAccountId?: string | null;
+  matchedAdCompositeKey?: string | null;
   matchedCampaignId: string | null;
   matchedAdsetId: string | null;
   matchedAdId: string | null;
@@ -513,6 +535,20 @@ export type DiagnosticEvaluationInput = {
   accountDeduplicatedReach?: number | null;
   metaLastSyncAt?: string | null;
   activeAdAccountsCount: number;
+  organizationId?: string | null;
+  icTrackingConfigured?: boolean;
+  commercialIntegrationHealthy?: boolean;
+  testRounds?: DiagnosticTestRound[];
+  selectedRoundId?: string | null;
+  roundHistoryMetaRows?: DiagnosticRawMetaRow[];
+  accountEarliestMetaDate?: string | null;
+  previousPeriodMetaRows?: DiagnosticRawMetaRow[];
+  previousPeriodOrders?: DiagnosticRawOrder[];
+  statusFilter?: AdStatusFilter;
+  selectedCampaignId?: string | null;
+  selectedAdsetId?: string | null;
+  selectedAdKeys?: string[];
+  isPartialDay?: boolean;
 };
 
 export type DiagnosticReport = {
@@ -557,4 +593,5 @@ export type DiagnosticReport = {
     overallTrustLabel: "confiavel" | "parcial" | "amostra_insuficiente" | "acao_necessaria_integracao";
     trustReasons: string[];
   };
+  v2: DiagnosticV2Report;
 };

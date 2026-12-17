@@ -1,88 +1,146 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  AlertTriangle,
+  Activity,
   ArrowRight,
-  BookOpen,
-  CheckCircle2,
-  Database,
+  ChevronDown,
+  ChevronUp,
+  Download,
   FlaskConical,
+  HelpCircle,
+  History,
   Layers,
   Plug,
   RefreshCw,
-  ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   X,
 } from "lucide-react";
 import { useDashboards } from "@/components/providers/dashboard-provider";
-import { Card, Badge } from "@/components/ui/card";
-import { Button, buttonClasses } from "@/components/ui/button";
+import { Badge, Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import type { DiagnosticoPayload } from "@/lib/data/diagnostico";
+import { roundHalfUp } from "@/lib/diagnostico/math";
 import type {
+  AdStatusFilter,
   AttributionViewMode,
-  DiagnosticExperienceMode,
+  DiagnosticoMainTab,
   PeriodPreset,
 } from "@/lib/diagnostico/types";
-import { cn, formatCurrency, formatPercent, formatRoas } from "@/lib/utils";
-import { MetricHelpButton } from "./diagnostico-help";
+import type { CreativeDiagnosticRow } from "@/lib/diagnostico/v2";
+import { cn, formatInteger } from "@/lib/utils";
+import { DiagnosticoCreativesChart } from "./diagnostico-creatives-chart";
+import { DiagnosticoCreativeDrawer } from "./diagnostico-creative-drawer";
+import { DiagnosticoCreativesTable } from "./diagnostico-creatives-table";
 import { DiagnosticoFunnelAndDaily } from "./diagnostico-funnel-daily";
-import { DiagnosticoStagesGrid } from "./diagnostico-stages";
 import { DiagnosticoHierarchy } from "./diagnostico-hierarchy";
-import {
-  DiagnosticoLearnTab,
-  DiagnosticoTestsAndLimitsTab,
-} from "./diagnostico-learn-and-tests";
+import { DiagnosticoHistoryTab } from "./diagnostico-history-tab";
+import { DiagnosticoLearnTab } from "./diagnostico-learn-and-tests";
+import { DiagnosticoRoundsModal } from "./diagnostico-rounds-modal";
+import { DiagnosticoStagesGrid } from "./diagnostico-stages";
 
-type SubTab = "visao_geral" | "campanhas" | "testes" | "aprender";
-
-const PRESET_LABELS: { value: PeriodPreset; label: string }[] = [
-  { value: "last_3_delivery_days", label: "Últimos 3 dias com entrega" },
-  { value: "last_7_delivery_days", label: "Últimos 7 dias com entrega" },
-  { value: "last_30d", label: "Últimos 30 dias" },
-  { value: "since_test_start", label: "Desde início do teste" },
-  { value: "last_active_period", label: "Último período ativo" },
+const PERIOD_SHORTCUTS: { value: PeriodPreset; label: string }[] = [
+  { value: "today", label: "Hoje" },
+  { value: "yesterday", label: "Ontem" },
+  { value: "last_3_delivery_days", label: "Últimos 3d entrega" },
+  { value: "last_7_delivery_days", label: "Últimos 7d entrega" },
+  { value: "since_test_start", label: "Início do teste" },
   { value: "custom", label: "Personalizado" },
 ];
 
-const TRUST_BADGE: Record<
-  DiagnosticoPayload["report"]["dataQuality"]["overallTrustLabel"],
-  { label: string; tone: "positive" | "warning" | "lilac" | "negative" }
-> = {
-  confiavel: { label: "Leitura Confiável", tone: "positive" },
-  parcial: { label: "Leitura Parcial (ver notas)", tone: "warning" },
-  amostra_insuficiente: { label: "Amostra Inicial (Cautela)", tone: "lilac" },
-  acao_necessaria_integracao: {
-    label: "Atenção na Integração Hotmart",
-    tone: "negative",
-  },
+const CONFIDENCE_TONE: Record<"baixa" | "media" | "alta", "lilac" | "warning" | "positive"> = {
+  baixa: "lilac",
+  media: "warning",
+  alta: "positive",
 };
+
+function fmtBrl2(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return new Intl.NumberFormat("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+function fmtSyncTime(iso: string | null): string {
+  if (!iso) return "Aguardando sincronização";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "Recente";
+  return d.toLocaleString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
 
 export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
   const router = useRouter();
-  const { current } = useDashboards();
+  const { dashboards, current, selectDashboard } = useDashboards();
   const {
     report,
     filters,
     accounts,
     experiments,
-    migration008Applied,
+    testRounds,
+    filterOptions,
+    lastActivePeriodRange,
+    timezone,
+    migration009Applied,
     telemetryTokenId,
     activeHotmartWebhook,
   } = data;
 
-  const [tab, setTab] = useState<SubTab>("visao_geral");
-  const [mode, setMode] = useState<DiagnosticExperienceMode>(filters.mode);
-  const [preset, setPreset] = useState<PeriodPreset>(filters.preset);
-  const [from, setFrom] = useState(filters.from);
-  const [to, setTo] = useState(filters.to);
-  const [conta, setConta] = useState(filters.conta);
-  const [view, setView] = useState<AttributionViewMode>(filters.view);
+  const { v2 } = report;
+  const { fiveKpis, verdict, utmCoverage, activeRoundLedger } = v2;
+
+  const [isPending, startTransition] = useTransition();
+  const filterSeqRef = useRef(0);
+
+  // Optimistic filter override scoped strictly to current server filters object identity (race-safe)
+  const [localOverride, setLocalOverride] = useState<{
+    base: DiagnosticoPayload["filters"];
+    patch: Partial<DiagnosticoPayload["filters"]>;
+  }>({ base: filters, patch: {} });
+
+  const effectiveFilters =
+    localOverride.base === filters
+      ? { ...filters, ...localOverride.patch }
+      : filters;
+
+  const {
+    tab,
+    preset,
+    from,
+    to,
+    conta,
+    campanha,
+    conjunto,
+    anuncio,
+    status,
+    view,
+    rodada,
+    plataforma,
+    posicionamento,
+  } = effectiveFilters;
+
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
+  const [whyOpen, setWhyOpen] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const [selectedCreativeKey, setSelectedCreativeKey] = useState<string | null>(null);
+  const drawerTriggerRef = useRef<HTMLElement | null>(null);
+
+  const [limitsModalOpen, setLimitsModalOpen] = useState(false);
+  const [limitsInitialTab, setLimitsInitialTab] = useState<"meta" | "rodadas">("meta");
+
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [groupByMaterial, setGroupByMaterial] = useState(false);
 
   const [hotmartModalOpen, setHotmartModalOpen] = useState(false);
   const [hotmartClientId, setHotmartClientId] = useState(
@@ -94,32 +152,102 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
   const [hotmartModalError, setHotmartModalError] = useState<string | null>(null);
   const [hotmartModalSuccess, setHotmartModalSuccess] = useState<string | null>(null);
 
-  const showAdvanced = mode === "avancado";
+  function setDraftFilterPatch(patch: Partial<DiagnosticoPayload["filters"]>) {
+    setLocalOverride((prev) => ({
+      base: filters,
+      patch: prev.base === filters ? { ...prev.patch, ...patch } : patch,
+    }));
+  }
 
-  function applyQuery(next: {
-    preset?: PeriodPreset;
-    from?: string;
-    to?: string;
-    conta?: string;
-    view?: AttributionViewMode;
-    mode?: DiagnosticExperienceMode;
-  }) {
-    const p = next.preset ?? preset;
-    const f = next.from ?? from;
-    const t = next.to ?? to;
-    const c = next.conta ?? conta;
-    const v = next.view ?? view;
-    const m = next.mode ?? mode;
-    const params = new URLSearchParams();
-    params.set("preset", p);
-    if (p === "custom") {
-      params.set("from", f);
-      params.set("to", t);
+  function applyQuery(
+    next: Partial<{
+      tab: DiagnosticoMainTab;
+      preset: PeriodPreset;
+      from: string;
+      to: string;
+      conta: string;
+      campanha: string;
+      conjunto: string;
+      anuncio: string;
+      status: AdStatusFilter;
+      view: AttributionViewMode;
+      rodada: string;
+      plataforma: string;
+      posicionamento: string;
+    }>,
+  ) {
+    filterSeqRef.current += 1;
+    const merged = {
+      tab: next.tab ?? tab,
+      preset: next.preset ?? preset,
+      from: next.from ?? from,
+      to: next.to ?? to,
+      conta: next.conta ?? conta,
+      campanha: next.campanha ?? campanha,
+      conjunto: next.conjunto ?? conjunto,
+      anuncio: next.anuncio ?? anuncio,
+      status: next.status ?? status,
+      view: next.view ?? view,
+      rodada: next.rodada ?? rodada,
+      plataforma: next.plataforma ?? plataforma,
+      posicionamento: next.posicionamento ?? posicionamento,
+    };
+
+    setLocalOverride((prev) => ({
+      base: filters,
+      patch: prev.base === filters ? { ...prev.patch, ...next } : next,
+    }));
+
+    // Persist preference per user & dashboard safely without blocking
+    try {
+      const dashKey = report.dashboardId ?? "default";
+      localStorage.setItem(
+        `rrbfy:diagnostico:prefs:${dashKey}`,
+        JSON.stringify({
+          preset: merged.preset,
+          status: merged.status,
+          view: merged.view,
+          rodada: merged.rodada,
+        }),
+      );
+      void fetch("/api/diagnostico/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save_preferences",
+          dashboardId: report.dashboardId,
+          preferences: {
+            preset: merged.preset,
+            status: merged.status,
+            view: merged.view,
+            rodada: merged.rodada,
+          },
+        }),
+      }).catch(() => null);
+    } catch {
+      /* ignore localStorage failures */
     }
-    if (c !== "all") params.set("conta", c);
-    params.set("view", v);
-    params.set("mode", m);
-    router.push(`/diagnostico?${params.toString()}`);
+
+    const params = new URLSearchParams();
+    params.set("tab", merged.tab);
+    params.set("preset", merged.preset);
+    if (merged.preset === "custom") {
+      params.set("from", merged.from);
+      params.set("to", merged.to);
+    }
+    if (merged.conta !== "all") params.set("conta", merged.conta);
+    if (merged.campanha !== "all") params.set("campanha", merged.campanha);
+    if (merged.conjunto !== "all") params.set("conjunto", merged.conjunto);
+    if (merged.anuncio !== "all") params.set("anuncio", merged.anuncio);
+    if (merged.status !== "active") params.set("status", merged.status);
+    if (merged.view !== "exact_utm") params.set("view", merged.view);
+    if (merged.rodada && merged.rodada !== "auto") params.set("rodada", merged.rodada);
+    if (merged.plataforma !== "all") params.set("plataforma", merged.plataforma);
+    if (merged.posicionamento !== "all") params.set("posicionamento", merged.posicionamento);
+
+    startTransition(() => {
+      router.push(`/diagnostico?${params.toString()}`);
+    });
   }
 
   async function syncNow() {
@@ -142,15 +270,13 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
     }
 
     const json = (await res.json()) as {
-      ok?: boolean;
       syncedRows?: number;
       hotmartSynced?: number;
       hotmartError?: string | null;
-      message?: string;
     };
     if (json.hotmartError) {
       setSyncMsg(
-        `Meta Ads sincronizado (${json.syncedRows ?? 0} linhas). O Webhook em tempo real continua ativo; na API de histórico da Hotmart: ${json.hotmartError}`,
+        `Meta Ads sincronizado (${json.syncedRows ?? 0} linhas). Na API de histórico Hotmart: ${json.hotmartError}`,
       );
     } else {
       setSyncMsg(
@@ -158,6 +284,47 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
       );
     }
     router.refresh();
+  }
+
+  const wasDrawerOpenRef = useRef(false);
+  useEffect(() => {
+    if (selectedCreativeKey) {
+      wasDrawerOpenRef.current = true;
+    } else if (wasDrawerOpenRef.current) {
+      wasDrawerOpenRef.current = false;
+      drawerTriggerRef.current?.focus({ preventScroll: true });
+    }
+  }, [selectedCreativeKey]);
+
+  function openCreativeDrawer(creative: CreativeDiagnosticRow, triggerEl: HTMLElement | null) {
+    drawerTriggerRef.current = triggerEl;
+    setSelectedCreativeKey(creative.compositeKey);
+  }
+
+  function closeCreativeDrawer() {
+    setSelectedCreativeKey(null);
+  }
+
+  function handleVerdictPrimaryAction() {
+    const t = verdict.primaryActionTarget;
+    if (t.type === "open_ad" && t.adCompositeKey) {
+      const target = v2.creatives.find((c) => c.compositeKey === t.adCompositeKey);
+      if (target) openCreativeDrawer(target, null);
+    } else if (t.type === "open_limits") {
+      setLimitsInitialTab("meta");
+      setLimitsModalOpen(true);
+    } else if (t.type === "open_rounds") {
+      setLimitsInitialTab("rodadas");
+      setLimitsModalOpen(true);
+    } else if (t.type === "include_paused") {
+      applyQuery({ status: "all_non_archived" });
+    } else if (t.type === "open_hotmart") {
+      if (activeHotmartWebhook) {
+        openHotmartModal();
+      } else {
+        router.push("/integracoes?step=4");
+      }
+    }
   }
 
   function openHotmartModal() {
@@ -217,7 +384,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
 
     if (actionMode === "clear") {
       setHotmartModalSuccess(
-        "Modo somente Webhook ativado. Seu Webhook em tempo real continua recebendo vendas e testes normalmente.",
+        "Modo somente Webhook ativado. Seu Webhook em tempo real continua ativo.",
       );
       setTimeout(() => {
         setHotmartModalOpen(false);
@@ -226,9 +393,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
       return;
     }
 
-    setHotmartModalSuccess(
-      "API oficial da Hotmart validada com sucesso! Atualizando histórico…",
-    );
+    setHotmartModalSuccess("API oficial da Hotmart validada com sucesso! Atualizando…");
     await fetch("/api/hotmart/sync", { method: "POST" }).catch(() => null);
     setTimeout(() => {
       setHotmartModalOpen(false);
@@ -236,522 +401,745 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
     }, 900);
   }
 
-  const activeApproved =
-    report.attributionView === "fallback_commercial"
-      ? report.summary.commercialCheckoutsApproved
-      : report.attributionView === "meta_pixel"
-        ? (report.summary.metaPurchases ?? 0)
-        : report.summary.exactCheckoutsApproved;
+  function exportCreativesCsv() {
+    const header = [
+      "Criativo",
+      "Campanha",
+      "Conta",
+      "Status",
+      "Gasto (BRL)",
+      "Impressoes",
+      "CPM (BRL)",
+      "Cliques link",
+      "CTR (%)",
+      "CPC (BRL)",
+      "Visitas",
+      "Compras informadas",
+      "Situacao",
+    ];
+    const rows = v2.creatives.map((c) => [
+      c.adName,
+      c.campaignName,
+      c.adAccountName,
+      c.effectiveStatus,
+      c.spend.toFixed(2),
+      String(c.impressions),
+      c.cpm !== null ? c.cpm.toFixed(2) : "",
+      String(c.linkClicks),
+      c.ctrLink !== null ? c.ctrLink.toFixed(2) : "",
+      c.cpcLink !== null ? c.cpcLink.toFixed(2) : "",
+      String(c.visits),
+      c.reportedPurchases !== null ? String(c.reportedPurchases) : "",
+      c.decision.situation,
+    ]);
+    const csv = [header, ...rows]
+      .map((line) => line.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(";"))
+      .join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `diagnostico-criativos-${report.since}-a-${report.until}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
-  const activeRevenue =
-    report.attributionView === "fallback_commercial"
-      ? report.summary.commercialNetRevenue
-      : report.attributionView === "meta_pixel"
-        ? (report.summary.metaPurchaseValue ?? 0)
-        : report.summary.exactNetRevenue;
+  // Optional material grouping strictly inside Tab Avançado
+  const materialGroups = useMemo(() => {
+    if (!groupByMaterial) return [];
+    const map = new Map<
+      string,
+      {
+        name: string;
+        count: number;
+        spend: number;
+        impressions: number;
+        linkClicks: number;
+        visits: number;
+        purchases: number | null;
+      }
+    >();
+    for (const c of v2.creatives) {
+      const k = c.adName.trim().toLowerCase();
+      const cur = map.get(k) ?? {
+        name: c.adName,
+        count: 0,
+        spend: 0,
+        impressions: 0,
+        linkClicks: 0,
+        visits: 0,
+        purchases: c.reportedPurchases !== null ? 0 : null,
+      };
+      cur.count += 1;
+      cur.spend = roundHalfUp(cur.spend + c.spend, 2);
+      cur.impressions += c.impressions;
+      cur.linkClicks += c.linkClicks;
+      cur.visits += c.visits;
+      if (cur.purchases !== null && c.reportedPurchases !== null) {
+        cur.purchases += c.reportedPurchases;
+      } else if (c.reportedPurchases === null) {
+        cur.purchases = null;
+      }
+      map.set(k, cur);
+    }
+    return Array.from(map.values()).map((g) => ({
+      ...g,
+      cpm: g.impressions > 0 ? roundHalfUp((g.spend * 1000) / g.impressions, 2) : null,
+      ctr: g.impressions > 0 ? roundHalfUp((g.linkClicks / g.impressions) * 100, 2) : null,
+      cpc: g.linkClicks > 0 ? roundHalfUp(g.spend / g.linkClicks, 2) : null,
+    }));
+  }, [groupByMaterial, v2.creatives]);
 
-  const activeCpa =
-    report.attributionView === "fallback_commercial"
-      ? report.summary.commercialCpa
-      : report.attributionView === "meta_pixel"
-        ? report.summary.metaCpa
-        : report.summary.exactCpa;
+  const activeCreative = selectedCreativeKey
+    ? (v2.creatives.find((c) => c.compositeKey === selectedCreativeKey) ?? null)
+    : null;
 
-  const activeRoas =
-    report.attributionView === "fallback_commercial"
-      ? report.summary.commercialRoas
-      : report.attributionView === "meta_pixel"
-        ? report.summary.metaRoas
-        : report.summary.exactRoas;
+  const filteredAdsets = useMemo(
+    () =>
+      campanha === "all"
+        ? filterOptions.adsets
+        : filterOptions.adsets.filter((a) => a.campaignId === campanha),
+    [filterOptions.adsets, campanha],
+  );
 
-  const trustMeta = TRUST_BADGE[report.dataQuality.overallTrustLabel];
+  const filteredAds = useMemo(() => {
+    return filterOptions.ads.filter((a) => {
+      if (campanha !== "all" && a.campaignId !== campanha) return false;
+      if (conjunto !== "all" && a.adsetId !== conjunto) return false;
+      return true;
+    });
+  }, [filterOptions.ads, campanha, conjunto]);
+
   const hotmartApiError = report.hotmartHealth.api.status === "auth_error";
   const hotmartWebhookHealthy = report.hotmartHealth.webhook.status === "healthy";
+  const commercialBroken = !hotmartWebhookHealthy && hotmartApiError;
+  const commercialHealthy =
+    !commercialBroken &&
+    (fiveKpis.attributedSales !== null || report.hotmartHealth.api.status === "connected");
+  const isPartialDay = filters.to >= new Date().toISOString().slice(0, 10);
 
   return (
-    <div className="space-y-5">
-      {/* Barra Superior de Controles */}
-      <Card className="p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-base font-semibold text-fg">
-                Diagnóstico Consultivo de Funil & Unit Economics
-              </h1>
-              <Badge tone="primary">{report.dashboardName}</Badge>
-              <Badge tone={trustMeta.tone}>{trustMeta.label}</Badge>
-            </div>
-            <p className="mt-0.5 text-xs text-muted">
-              Período resolvido: <strong className="text-fg">{report.since}</strong> a{" "}
-              <strong className="text-fg">{report.until}</strong> ({report.deliveryDaysCount}{" "}
-              dia(s) com entrega em {report.calendarDaysCount} dia(s) corridos)
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Switch Simples vs Avançado */}
-            <div className="inline-flex rounded-lg border border-line bg-app p-0.5 text-xs">
+    <div className="space-y-3">
+      {/* Compact Header & 3-Tab Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-base font-bold text-fg">Diagnóstico por Criativo</h1>
+          <nav
+            aria-label="Seções do diagnóstico"
+            className="inline-flex rounded-lg border border-line bg-surface p-0.5"
+          >
+            {(
+              [
+                { id: "diagnostico", label: "Diagnóstico", icon: Activity },
+                { id: "historico", label: "Histórico", icon: History },
+                { id: "avancado", label: "Avançado", icon: Layers },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
               <button
+                key={id}
                 type="button"
-                onClick={() => {
-                  setMode("simples");
-                  applyQuery({ mode: "simples" });
-                }}
+                onClick={() => applyQuery({ tab: id })}
                 className={cn(
-                  "rounded-md px-2.5 py-1 font-medium transition-colors",
-                  mode === "simples" ? "bg-primary text-white" : "text-muted hover:text-fg",
+                  "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                  tab === id
+                    ? "bg-primary text-white"
+                    : "text-muted hover:bg-elevated hover:text-fg",
                 )}
               >
-                Modo Simples
+                <Icon className="size-3.5" /> {label}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("avancado");
-                  applyQuery({ mode: "avancado" });
-                }}
-                className={cn(
-                  "rounded-md px-2.5 py-1 font-medium transition-colors",
-                  mode === "avancado" ? "bg-primary text-white" : "text-muted hover:text-fg",
-                )}
-              >
-                Modo Avançado
-              </button>
-            </div>
+            ))}
+          </nav>
+          {isPending && (
+            <span className="text-[11px] text-primary">Atualizando recorte…</span>
+          )}
+        </div>
 
-            <Button size="sm" onClick={syncNow} disabled={syncing}>
-              <RefreshCw className={syncing ? "animate-spin" : ""} />
-              {syncing ? "Sincronizando…" : "Sincronizar agora"}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setLimitsInitialTab("meta");
+              setLimitsModalOpen(true);
+            }}
+          >
+            <FlaskConical className="size-3.5" /> Testes e limites
+          </Button>
+          {hotmartApiError && activeHotmartWebhook && (
+            <Button variant="danger" size="sm" onClick={openHotmartModal}>
+              <Plug className="size-3.5" /> Corrigir Hotmart
             </Button>
-          </div>
+          )}
+          <Button variant="primary" size="sm" onClick={syncNow} disabled={syncing}>
+            <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} />
+            {syncing ? "Sincronizando…" : "Sincronizar agora"}
+          </Button>
         </div>
+      </div>
 
-        {/* Filtros de Janela de Entrega, Conta e Visão de Atribuição */}
-        <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-line pt-3.5 text-xs">
-          <div>
-            <label className="label">Janela de entrega</label>
-            <select
-              className="input h-8 w-auto text-xs"
-              value={preset}
-              onChange={(e) => {
-                const next = e.target.value as PeriodPreset;
-                setPreset(next);
-                if (next !== "custom") applyQuery({ preset: next });
-              }}
-            >
-              {PRESET_LABELS.map((p) => (
-                <option key={p.value} value={p.value}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {preset === "custom" && (
-            <>
-              <div>
-                <label className="label">De</label>
-                <input
-                  type="date"
-                  className="input h-8 text-xs"
-                  value={from}
-                  onChange={(e) => setFrom(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="label">Até</label>
-                <input
-                  type="date"
-                  className="input h-8 text-xs"
-                  value={to}
-                  onChange={(e) => setTo(e.target.value)}
-                />
-              </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => applyQuery({ preset: "custom", from, to })}
-              >
-                Aplicar datas
-              </Button>
-            </>
-          )}
-
-          <div>
-            <label className="label">Conta Meta</label>
-            <select
-              className="input h-8 w-auto text-xs"
-              value={conta}
-              onChange={(e) => {
-                setConta(e.target.value);
-                applyQuery({ conta: e.target.value });
-              }}
-            >
-              <option value="all">Todas do dashboard ({accounts.length})</option>
-              {accounts.map((acc) => (
-                <option key={acc.id} value={acc.id}>
-                  {acc.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <div className="flex items-center gap-1">
-              <label className="label">Visão de atribuição</label>
-              <MetricHelpButton metricKey="attribution_views" label="3 visões" />
-            </div>
-            <select
-              className="input h-8 w-auto text-xs"
-              value={view}
-              onChange={(e) => {
-                const next = e.target.value as AttributionViewMode;
-                setView(next);
-                applyQuery({ view: next });
-              }}
-            >
-              <option value="exact_utm">(A) UTM Exata (utm / sck / xcod)</option>
-              <option value="fallback_commercial">(B) Fallback Comercial Total</option>
-              <option value="meta_pixel">(C) Pixel da Meta</option>
-            </select>
-          </div>
-        </div>
-
-        {syncMsg && (
-          <p className="mt-3 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-xs text-fg">
-            {syncMsg}
-          </p>
-        )}
-      </Card>
-
-      {/* Banner Saúde de Integração Dual-Channel (API Hotmart vs Webhook vs Migração 008) */}
-      {(hotmartApiError || !migration008Applied || report.hotmartHealth.webhook.status === "missing") && (
-        <div className="space-y-2">
-          {(hotmartApiError || report.hotmartHealth.webhook.status === "missing") && (
-            <div
-              className={cn(
-                "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs",
-                hotmartWebhookHealthy && hotmartApiError
-                  ? "border-chart-amber/35 bg-chart-amber/10"
-                  : "border-negative/35 bg-negative/10",
-              )}
-            >
-              <div className="space-y-1">
-                <div
-                  className={cn(
-                    "flex flex-wrap items-center gap-2 font-semibold",
-                    hotmartWebhookHealthy && hotmartApiError
-                      ? "text-chart-amber"
-                      : "text-negative",
-                  )}
-                >
-                  <AlertTriangle className="size-4 shrink-0" />
-                  <span>
-                    {hotmartWebhookHealthy && hotmartApiError
-                      ? "Webhook Hotmart ativo · API opcional de histórico retornou 401"
-                      : "Saúde da Integração Hotmart"}
-                  </span>
-                  <Badge tone={hotmartApiError ? "negative" : "positive"}>
-                    API Hotmart: {hotmartApiError ? "Erro 401" : report.hotmartHealth.api.status}
-                  </Badge>
-                  <Badge
-                    tone={hotmartWebhookHealthy ? "positive" : "warning"}
-                  >
-                    Webhook: {report.hotmartHealth.webhook.status}
-                  </Badge>
-                </div>
-                <p className="text-fg/90">{report.hotmartHealth.api.message}</p>
-                <p className="text-muted">
-                  {hotmartWebhookHealthy && hotmartApiError
-                    ? "Seu Webhook e os testes da página já estão funcionando em tempo real; este aviso afeta apenas a busca automática de histórico via API REST."
-                    : report.hotmartHealth.webhook.message}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {activeHotmartWebhook ? (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={openHotmartModal}
-                  >
-                    <Plug /> Corrigir API Hotmart
-                  </Button>
-                ) : (
-                  <Link
-                    href="/integracoes?step=4"
-                    className={buttonClasses({ variant: "secondary", size: "sm" })}
-                  >
-                    <Plug /> Corrigir integração
-                  </Link>
-                )}
-                <Button size="sm" onClick={syncNow} disabled={syncing}>
-                  <RefreshCw className={syncing ? "animate-spin" : ""} /> Sincronizar novamente
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {!migration008Applied && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-chart-amber/35 bg-chart-amber/10 px-4 py-2.5 text-xs text-fg">
-              <div className="flex items-center gap-2">
-                <Database className="size-4 shrink-0 text-chart-amber" />
-                <span>
-                  Algumas colunas/tabelas da migração{" "}
-                  <code className="font-mono text-chart-amber">
-                    supabase/migrations/008_diagnostico_module.sql
-                  </code>{" "}
-                  ainda não foram aplicadas no Supabase. O Diagnóstico continua rodando normalmente em modo compatibilidade.
-                </span>
-              </div>
-            </div>
-          )}
+      {syncMsg && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-xs text-fg">
+          <span>{syncMsg}</span>
+          <button type="button" onClick={() => setSyncMsg(null)} aria-label="Fechar aviso">
+            <X className="size-3.5" />
+          </button>
         </div>
       )}
 
-      {/* PRIMEIRA DOBRA: 1 Gargalo Prioritário + até 3 Ações + Confiabilidade */}
-      <div className="grid gap-4 xl:grid-cols-12">
-        <Card className="border-primary/30 bg-gradient-to-br from-surface to-elevated/40 p-5 xl:col-span-7">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-primary">
-                <Sparkles className="size-3.5" /> Gargalo Prioritário ({report.priorityFinding.scopeName})
-              </span>
-              <h2 className="mt-1 text-base font-bold text-fg">
-                {report.priorityFinding.title}
-              </h2>
-            </div>
-            <MetricHelpButton metricKey="rules_af" label="Como decidimos?" />
-          </div>
-
-          <p className="mt-2 text-xs leading-relaxed text-fg/90">
-            {report.priorityFinding.summary}
-          </p>
-
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <div className="rounded-lg border border-line bg-app/60 p-3 text-xs">
-              <p className="font-semibold text-fg">Por que aconteceu</p>
-              <ul className="mt-1.5 list-disc space-y-1 pl-4 text-muted">
-                {report.priorityFinding.whyItHappened.map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-              </ul>
-            </div>
-            <div className="rounded-lg border border-positive/30 bg-positive/5 p-3 text-xs">
-              <p className="font-semibold text-positive">O que fazer agora</p>
-              <ul className="mt-1.5 list-disc space-y-1 pl-4 text-fg/90">
-                {report.priorityFinding.actionPlan.map((a, i) => (
-                  <li key={i}>{a}</li>
-                ))}
-              </ul>
-            </div>
-          </div>
-        </Card>
-
-        {/* Até 3 ações secundárias + Resumo de Fontes */}
-        <Card className="p-5 xl:col-span-5">
-          <div className="flex items-center justify-between border-b border-line pb-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">
-              Ações Prioritárias & Fontes de Dados
-            </h3>
-            <span className="inline-flex items-center gap-1 text-[11px] text-positive">
-              <ShieldCheck className="size-3.5" /> Modo Somente Leitura
+      {/* A. COMPACT FILTERS + RESOLVED SCOPE STRIP */}
+      <Card className="p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Produto */}
+          {dashboards.length > 1 ? (
+            <select
+              aria-label="Filtrar por produto"
+              className="select h-8 w-auto min-w-[130px] text-xs"
+              value={current?.id ?? report.dashboardId ?? ""}
+              onChange={(e) => {
+                if (e.target.value) selectDashboard(e.target.value);
+              }}
+            >
+              {dashboards.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="inline-flex h-8 items-center rounded-lg border border-line bg-elevated/40 px-2.5 text-xs font-medium text-fg">
+              {report.dashboardName}
             </span>
+          )}
+
+          {/* Conta Meta */}
+          <select
+            aria-label="Filtrar por conta Meta"
+            className="select h-8 w-auto min-w-[130px] max-w-[190px] text-xs"
+            value={conta}
+            onChange={(e) =>
+              applyQuery({ conta: e.target.value, campanha: "all", conjunto: "all", anuncio: "all" })
+            }
+          >
+            <option value="all">Todas as contas ({accounts.length})</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+
+          {/* Campanha */}
+          <select
+            aria-label="Filtrar por campanha"
+            className="select h-8 w-auto min-w-[140px] max-w-[200px] text-xs"
+            value={campanha}
+            onChange={(e) =>
+              applyQuery({ campanha: e.target.value, conjunto: "all", anuncio: "all" })
+            }
+          >
+            <option value="all">Todas campanhas</option>
+            {filterOptions.campaigns.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+
+          {/* Período */}
+          <select
+            aria-label="Selecionar período"
+            className="select h-8 w-auto text-xs"
+            value={preset}
+            onChange={(e) => applyQuery({ preset: e.target.value as PeriodPreset })}
+          >
+            {PERIOD_SHORTCUTS.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+
+          {/* Status */}
+          <select
+            aria-label="Filtrar por status do anúncio"
+            className="select h-8 w-auto text-xs"
+            value={status}
+            onChange={(e) => applyQuery({ status: e.target.value as AdStatusFilter })}
+          >
+            <option value="active">Somente ativos</option>
+            <option value="all_non_archived">Ativos + pausados</option>
+            <option value="paused">Somente pausados</option>
+            <option value="with_archived">Incluir arquivados</option>
+          </select>
+
+          {/* Rodada de teste (when tests exist) */}
+          {testRounds.length > 0 && (
+            <select
+              aria-label="Filtrar por rodada de teste"
+              className="select h-8 w-auto max-w-[180px] text-xs"
+              value={rodada}
+              onChange={(e) => applyQuery({ rodada: e.target.value })}
+            >
+              <option value="none">Sem rodada (livre)</option>
+              {testRounds.map((r) => (
+                <option key={r.id} value={r.id}>
+                  Rodada: {r.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {/* Mais filtros */}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setMoreFiltersOpen((o) => !o)}
+          >
+            <SlidersHorizontal className="size-3.5" /> Mais filtros
+          </Button>
+        </div>
+
+        {/* Custom date inputs when Personalizado */}
+        {preset === "custom" && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-line/70 pt-2">
+            <label className="flex items-center gap-1.5 text-xs text-muted">
+              <span>De</span>
+              <input
+                type="date"
+                className="input h-8 w-auto text-xs"
+                value={from}
+                onChange={(e) => setDraftFilterPatch({ from: e.target.value })}
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-xs text-muted">
+              <span>Até</span>
+              <input
+                type="date"
+                className="input h-8 w-auto text-xs"
+                value={to}
+                onChange={(e) => setDraftFilterPatch({ to: e.target.value })}
+              />
+            </label>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => applyQuery({ preset: "custom", from, to })}
+            >
+              Aplicar datas
+            </Button>
+          </div>
+        )}
+
+        {/* Secondary collapsible filters */}
+        {moreFiltersOpen && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-line/70 pt-2">
+            <select
+              aria-label="Filtrar por conjunto"
+              className="select h-8 w-auto max-w-[180px] text-xs"
+              value={conjunto}
+              onChange={(e) => applyQuery({ conjunto: e.target.value, anuncio: "all" })}
+            >
+              <option value="all">Todos conjuntos</option>
+              {filteredAdsets.map((as) => (
+                <option key={as.id} value={as.id}>
+                  {as.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filtrar por anúncio específico"
+              className="select h-8 w-auto max-w-[200px] text-xs"
+              value={anuncio}
+              onChange={(e) => applyQuery({ anuncio: e.target.value })}
+            >
+              <option value="all">Todos anúncios</option>
+              {filteredAds.map((ad) => (
+                <option key={ad.compositeKey} value={ad.compositeKey}>
+                  {ad.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Fonte de compras informadas"
+              className="select h-8 w-auto text-xs"
+              value={view}
+              onChange={(e) => applyQuery({ view: e.target.value as AttributionViewMode })}
+            >
+              <option value="exact_utm">Vendas: Somente vinculadas (UTM/sck/xcod)</option>
+              <option value="fallback_commercial">Vendas: Produto inteiro (Hotmart)</option>
+              <option value="meta_pixel">Vendas: Informadas pelo Meta Pixel</option>
+            </select>
+
+            <select
+              aria-label="Plataforma"
+              className="select h-8 w-auto text-xs"
+              value={plataforma}
+              onChange={(e) => applyQuery({ plataforma: e.target.value })}
+            >
+              <option value="all">Meta Ads (todas plataformas)</option>
+              <option value="instagram">Instagram</option>
+              <option value="facebook">Facebook</option>
+            </select>
+
+            <select
+              aria-label="Posicionamento"
+              className="select h-8 w-auto text-xs"
+              value={posicionamento}
+              onChange={(e) => applyQuery({ posicionamento: e.target.value })}
+            >
+              <option value="all">Todos posicionamentos</option>
+              <option value="feed">Feed</option>
+              <option value="reels">Reels / Stories</option>
+            </select>
+          </div>
+        )}
+
+        {/* Active selection metadata line */}
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+          <span>
+            <strong className="text-fg">{fiveKpis.scopeDescriptionPtBr}</strong> ·{" "}
+            {report.since === report.until
+              ? report.since
+              : `${report.since} a ${report.until}`}
+            {isPartialDay ? " (dia em andamento)" : ""} · Fuso {timezone} · Atualizado{" "}
+            {fmtSyncTime(report.dataQuality.metaLastSyncAt)}
+          </span>
+          {activeRoundLedger?.hiddenPausedNotice && (
+            <span className="text-chart-amber">{activeRoundLedger.hiddenPausedNotice}</span>
+          )}
+        </div>
+      </Card>
+
+      {/* TAB 1: DIAGNÓSTICO (strict order: A Filters -> B 5 KPIs -> C Verdict -> D Table -> E Chart) */}
+      {tab === "diagnostico" && (
+        <div className="space-y-3">
+          {/* B. FIVE FINANCIAL KPIs */}
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-5">
+            <Card className="p-3">
+              <p className="text-[11px] text-muted">Gasto em mídia</p>
+              <p className="metric mt-0.5 text-base font-bold text-fg sm:text-lg">
+                {fmtBrl2(fiveKpis.mediaSpend)}
+              </p>
+              <p className="mt-0.5 truncate text-[10px] text-muted">
+                {activeRoundLedger
+                  ? `Acumulado do teste: ${fmtBrl2(activeRoundLedger.cumulativeSpend)}${
+                      activeRoundLedger.totalRemainingBalance !== null
+                        ? ` · Saldo ${fmtBrl2(activeRoundLedger.totalRemainingBalance)}`
+                        : ""
+                    }`
+                  : `${v2.totals.adsCount} criativo(s) no recorte`}
+              </p>
+            </Card>
+
+            <Card className="p-3">
+              <p className="text-[11px] text-muted">Vendas atribuídas</p>
+              <p className="metric mt-0.5 text-base font-bold text-fg sm:text-lg">
+                {fiveKpis.attributedSales !== null
+                  ? formatInteger(fiveKpis.attributedSales)
+                  : "—"}
+              </p>
+              <p className="mt-0.5 truncate text-[10px] text-muted">
+                {fiveKpis.attributedSalesSourceLabel}
+              </p>
+            </Card>
+
+            <Card className="p-3">
+              <p className="text-[11px] text-muted">Custo por venda (CPA)</p>
+              <p className="metric mt-0.5 text-base font-bold text-fg sm:text-lg">
+                {fmtBrl2(fiveKpis.cpa)}
+              </p>
+              {fiveKpis.cpaTarget !== null ? (
+                <p className="mt-0.5 text-[10px] text-muted">
+                  Meta: <strong className="text-fg">{fmtBrl2(fiveKpis.cpaTarget)}</strong>
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLimitsInitialTab("meta");
+                    setLimitsModalOpen(true);
+                  }}
+                  className="mt-0.5 text-left text-[10px] font-medium text-[#93B4FB] hover:underline"
+                >
+                  Definir meta de custo por compra
+                </button>
+              )}
+            </Card>
+
+            <Card className="p-3">
+              <p className="text-[11px] text-muted">Receita líquida atribuída</p>
+              <p className="metric mt-0.5 text-base font-bold text-fg sm:text-lg">
+                {fmtBrl2(fiveKpis.attributedNetRevenue)}
+              </p>
+              <p className="mt-0.5 truncate text-[10px] text-muted">
+                {fiveKpis.attributedNetRevenue === null
+                  ? "Receita indisponível sem integração"
+                  : "Líquida após taxas da plataforma"}
+              </p>
+            </Card>
+
+            <Card className="col-span-2 p-3 lg:col-span-1">
+              <div className="flex items-center justify-between gap-1">
+                <p className="text-[11px] text-muted">Resultado após custos</p>
+                {fiveKpis.isPartialCost && (
+                  <Badge tone="neutral" className="px-1 py-0 text-[9px]">
+                    Parcial
+                  </Badge>
+                )}
+              </div>
+              <p
+                className={cn(
+                  "metric mt-0.5 text-base font-bold sm:text-lg",
+                  fiveKpis.resultAfterCosts === null
+                    ? "text-muted"
+                    : fiveKpis.resultAfterCosts >= 0
+                      ? "text-positive"
+                      : "text-negative",
+                )}
+              >
+                {fmtBrl2(fiveKpis.resultAfterCosts)}
+              </p>
+              <p className="mt-0.5 truncate text-[10px] text-chart-amber">
+                {fiveKpis.unattributedCaveat
+                  ? fiveKpis.unattributedCaveat
+                  : fiveKpis.isPartialCost
+                    ? "Custos extras não configurados"
+                    : "Com base nos custos salvos"}
+              </p>
+            </Card>
           </div>
 
-          <div className="mt-3 space-y-2.5 text-xs">
-            {report.secondaryActions.length > 0 ? (
-              report.secondaryActions.slice(0, 3).map((act) => (
-                <div
-                  key={act.id}
-                  className="rounded-lg border border-line bg-elevated/35 px-3 py-2"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-fg">{act.scopeName}</span>
-                    <Badge tone={act.ruleCode === "B" || act.ruleCode === "E" ? "negative" : "warning"}>
-                      Regra {act.ruleCode}
-                    </Badge>
-                  </div>
-                  <p className="mt-0.5 text-muted">{act.summary}</p>
+          {/* C. SHORT VERDICT + PRIMARY ACTION + WHY + WHAT TO DO NOW */}
+          <Card className="p-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-fg">{verdict.title}</h2>
+                  <Badge tone={CONFIDENCE_TONE[verdict.confidence]}>
+                    Confiança {verdict.confidence}
+                  </Badge>
+                  <span className="text-[11px] text-muted">{verdict.confidenceReason}</span>
                 </div>
-              ))
-            ) : (
-              <div className="flex items-center gap-2 rounded-lg border border-positive/25 bg-positive/5 p-3 text-positive">
-                <CheckCircle2 className="size-4 shrink-0" />
-                <span>Nenhum segundo alerta crítico na árvore atual.</span>
+                <p className="text-xs leading-snug text-fg/90">
+                  {verdict.sentences[0]} {verdict.sentences[1]}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button variant="primary" size="sm" onClick={handleVerdictPrimaryAction}>
+                  {verdict.primaryActionLabel} <ArrowRight className="size-3.5" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setWhyOpen((v) => !v)}
+                >
+                  <HelpCircle className="size-3.5" /> Por quê?
+                  {whyOpen ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+                </Button>
+                {verdict.recommendations.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setActionsOpen((v) => !v)}
+                  >
+                    O que fazer agora? ({verdict.recommendations.length})
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {whyOpen && (
+              <div className="mt-2.5 border-t border-line/70 pt-2.5 text-xs">
+                <ul className="list-disc space-y-1 pl-4 text-muted">
+                  {verdict.whyDetails.map((d, i) => (
+                    <li key={i}>{d}</li>
+                  ))}
+                </ul>
               </div>
             )}
 
-            <div className="space-y-1 border-t border-line/70 pt-2.5 text-[11px] text-muted">
-              {report.dataQuality.trustReasons.map((r, i) => (
-                <p key={i}>• {r}</p>
-              ))}
-              {report.dataQuality.historicalGapWarning && (
-                <p className="text-chart-amber">• {report.dataQuality.historicalGapWarning}</p>
-              )}
-            </div>
-          </div>
-        </Card>
-      </div>
-
-      {/* Faixa de KPIs Econômicos & Comparativo das 3 Visões */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
-        <Card className="p-4">
-          <p className="text-[11px] text-muted">Investimento Mídia</p>
-          <p className="metric mt-1 text-lg font-bold text-fg">
-            {formatCurrency(report.summary.spend)}
-          </p>
-          <p className="mt-0.5 text-[11px] text-muted">
-            {report.economics.mediaCostMultiplierF > 1
-              ? `Custo efetivo (F=${report.economics.mediaCostMultiplierF}x): ${formatCurrency(report.economics.totalEffectiveMediaCost)}`
-              : "Mídia pura (F=1)"}
-          </p>
-        </Card>
-
-        <Card className="p-4">
-          <p className="text-[11px] text-muted">
-            Receita Líquida ({report.attributionView === "fallback_commercial" ? "Comercial" : report.attributionView === "meta_pixel" ? "Pixel Meta" : "UTM Exata"})
-          </p>
-          <p className="metric mt-1 text-lg font-bold text-positive">
-            {formatCurrency(activeRevenue)}
-          </p>
-          <p className="mt-0.5 text-[11px] text-muted">
-            UTM: {formatCurrency(report.summary.exactNetRevenue)} · Com.:{" "}
-            {formatCurrency(report.summary.commercialNetRevenue)}
-          </p>
-        </Card>
-
-        <Card className="p-4">
-          <p className="text-[11px] text-muted">Checkouts Aprovados</p>
-          <p className="metric mt-1 text-lg font-bold text-fg">
-            {activeApproved}
-          </p>
-          <p className="mt-0.5 text-[11px] text-chart-amber">
-            {report.summary.commercialPendingPixCount > 0
-              ? `Sep. Pix pendente: ${report.summary.commercialPendingPixCount} (${formatCurrency(report.summary.commercialPendingPixValue)})`
-              : `${report.summary.exactBumpCheckouts} c/ order bump`}
-          </p>
-        </Card>
-
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <p className="text-[11px] text-muted">CPA Real vs Alvo</p>
-            <MetricHelpButton metricKey="cpa_target" label="?" />
-          </div>
-          <p className="metric mt-1 text-lg font-bold text-fg">
-            {activeCpa !== null ? formatCurrency(activeCpa) : "—"}
-          </p>
-          <p className="mt-0.5 text-[11px] text-muted">
-            Alvo:{" "}
-            {report.economics.cpaTarget !== null
-              ? formatCurrency(report.economics.cpaTarget)
-              : "Configure L"}{" "}
-            · BE:{" "}
-            {report.economics.cpaBreakEven !== null
-              ? formatCurrency(report.economics.cpaBreakEven)
-              : "—"}
-          </p>
-        </Card>
-
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <p className="text-[11px] text-muted">ROAS Líquido</p>
-            <MetricHelpButton metricKey="roas" label="?" />
-          </div>
-          <p className="metric mt-1 text-lg font-bold text-fg">
-            {activeRoas !== null ? formatRoas(activeRoas) : "—"}
-          </p>
-          <p className="mt-0.5 text-[11px] text-muted">
-            Pixel Meta: {report.summary.metaPurchases ?? "—"} compra(s)
-          </p>
-        </Card>
-
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <p className="text-[11px] text-muted">Resultado Contribuição</p>
-            <MetricHelpButton metricKey="contribution_margin" label="?" />
-          </div>
-          <p
-            className={cn(
-              "metric mt-1 text-lg font-bold",
-              report.economics.contributionResult === null
-                ? "text-fg"
-                : report.economics.contributionResult >= 0
-                  ? "text-positive"
-                  : "text-negative",
+            {actionsOpen && verdict.recommendations.length > 0 && (
+              <div className="mt-2.5 grid gap-2 border-t border-line/70 pt-2.5 md:grid-cols-3">
+                {verdict.recommendations.map((rec) => (
+                  <div
+                    key={rec.id}
+                    className="flex flex-col justify-between rounded-xl border border-line bg-elevated/35 p-3 text-xs"
+                  >
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-primary">
+                        Prioridade {rec.priority}
+                      </span>
+                      <p className="font-semibold text-fg">{rec.title}</p>
+                      <p className="text-[11px] text-muted">
+                        <strong>Observado:</strong> {rec.observed}
+                      </p>
+                      <p className="text-[11px] text-muted">
+                        <strong>Referência:</strong> {rec.reference}
+                      </p>
+                      <p className="text-[11px] text-fg/90">{rec.hypothesis}</p>
+                      <p className="text-[11px] text-positive">
+                        <strong>Onde mexer:</strong> {rec.whereToChange}
+                      </p>
+                      <p className="text-[11px] text-muted">
+                        <strong>Preservar:</strong> {rec.whatToPreserve}
+                      </p>
+                      <p className="text-[11px] text-muted">
+                        <strong>Reavaliar:</strong> {rec.reevaluationCondition}
+                      </p>
+                    </div>
+                    {rec.targetAdCompositeKey && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="mt-2.5 w-full"
+                        onClick={(e) => {
+                          const cr = v2.creatives.find(
+                            (c) => c.compositeKey === rec.targetAdCompositeKey,
+                          );
+                          if (cr) openCreativeDrawer(cr, e.currentTarget);
+                        }}
+                      >
+                        Abrir criativo
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
             )}
-          >
-            {report.economics.contributionResult !== null
-              ? formatCurrency(report.economics.contributionResult)
-              : "—"}
-          </p>
-          <p className="mt-0.5 text-[11px] text-muted">
-            {report.economics.realizedMarginPct !== null
-              ? `Margem: ${formatPercent(report.economics.realizedMarginPct)}`
-              : "Sem receita"}
-            {report.economics.isPartialCostMode && " · Custo parcial"}
-          </p>
-        </Card>
-      </div>
+          </Card>
 
-      {/* Sub-abas */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-line pb-2">
-        <button
-          type="button"
-          onClick={() => setTab("visao_geral")}
-          className={cn(
-            "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors",
-            tab === "visao_geral"
-              ? "bg-primary text-white"
-              : "text-muted hover:bg-elevated hover:text-fg",
-          )}
-        >
-          <Layers className="size-3.5" /> Visão Geral & 11 Etapas
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("campanhas")}
-          className={cn(
-            "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors",
-            tab === "campanhas"
-              ? "bg-primary text-white"
-              : "text-muted hover:bg-elevated hover:text-fg",
-          )}
-        >
-          <SlidersHorizontal className="size-3.5" /> Campanhas & Criativos ({report.hierarchy.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("testes")}
-          className={cn(
-            "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors",
-            tab === "testes"
-              ? "bg-primary text-white"
-              : "text-muted hover:bg-elevated hover:text-fg",
-          )}
-        >
-          <FlaskConical className="size-3.5" /> Testes, Metas & Limites
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("aprender")}
-          className={cn(
-            "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors",
-            tab === "aprender"
-              ? "bg-primary text-white"
-              : "text-muted hover:bg-elevated hover:text-fg",
-          )}
-        >
-          <BookOpen className="size-3.5" /> Aprender Métricas & Hipóteses
-        </button>
-      </div>
+          {/* D. PRIMARY TABLE "MEUS CRIATIVOS" */}
+          <DiagnosticoCreativesTable
+            creatives={v2.creatives}
+            totals={v2.totals}
+            emptyActiveState={v2.emptyActiveState}
+            campaignOnlyRowsCount={v2.campaignOnlyRowsCount}
+            cpaTarget={fiveKpis.cpaTarget}
+            hasLastActivePeriod={Boolean(lastActivePeriodRange)}
+            onSelectCreative={openCreativeDrawer}
+            onIncludePaused={() => applyQuery({ status: "all_non_archived" })}
+            onGoLastActivePeriod={() => {
+              if (lastActivePeriodRange) {
+                applyQuery({
+                  preset: "custom",
+                  from: lastActivePeriodRange.from,
+                  to: lastActivePeriodRange.to,
+                });
+              }
+            }}
+            onOpenLimits={() => {
+              setLimitsInitialTab("meta");
+              setLimitsModalOpen(true);
+            }}
+          />
 
-      {tab === "visao_geral" && (
-        <div className="space-y-5">
+          {/* E. SINGLE COMPARATIVE BAR CHART */}
+          <DiagnosticoCreativesChart
+            creatives={v2.creatives}
+            references={v2.references}
+            cpaTarget={fiveKpis.cpaTarget}
+            onSelectCreative={openCreativeDrawer}
+          />
+        </div>
+      )}
+
+      {/* TAB 2: HISTÓRICO */}
+      {tab === "historico" && (
+        <DiagnosticoHistoryTab
+          dailySeries={report.dailySeries}
+          periodComparison={v2.periodComparison}
+          testRounds={testRounds}
+          experiments={experiments}
+          dashboardId={report.dashboardId}
+          commercialIntegrationHealthy={commercialHealthy}
+          onOpenRoundsModal={() => {
+            setLimitsInitialTab("rodadas");
+            setLimitsModalOpen(true);
+          }}
+          onSelectRound={(id) => applyQuery({ tab: "diagnostico", rodada: id })}
+        />
+      )}
+
+      {/* TAB 3: AVANÇADO */}
+      {tab === "avancado" && (
+        <div className="space-y-4">
+          {/* Cobertura UTM vs Cobertura da Integração + Exportação + Agrupamento por Material */}
+          <Card className="p-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-fg">
+                  Cobertura de Atribuição e Fontes
+                </h2>
+                <p className="text-muted">
+                  <strong className="text-fg">Cobertura UTM exata:</strong> {utmCoverage.labelPtBr} •{" "}
+                  <strong className="text-fg">Integração comercial:</strong>{" "}
+                  {utmCoverage.integrationCoveragePtBr}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {v2.creatives.length > v2.materialGroupsCount && (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-elevated/40 px-2.5 py-1.5 text-xs text-fg">
+                    <input
+                      type="checkbox"
+                      checked={groupByMaterial}
+                      onChange={(e) => setGroupByMaterial(e.target.checked)}
+                    />
+                    <span>Agrupar por nome/material (Avançado)</span>
+                  </label>
+                )}
+                <Button variant="secondary" size="sm" onClick={exportCreativesCsv}>
+                  <Download className="size-3.5" /> Exportar CSV
+                </Button>
+              </div>
+            </div>
+
+            {groupByMaterial && materialGroups.length > 0 && (
+              <div className="mt-3 overflow-x-auto rounded-lg border border-line">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead className="border-b border-line bg-elevated/50 text-[11px] text-muted">
+                    <tr>
+                      <th className="px-3 py-2">Material agrupado</th>
+                      <th className="px-3 py-2 text-right">Anúncios</th>
+                      <th className="px-3 py-2 text-right">Gasto</th>
+                      <th className="px-3 py-2 text-right">CPM</th>
+                      <th className="px-3 py-2 text-right">CTR link</th>
+                      <th className="px-3 py-2 text-right">CPC link</th>
+                      <th className="px-3 py-2 text-right">Visitas</th>
+                      <th className="px-3 py-2 text-right">Compras</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line/60">
+                    {materialGroups.map((g) => (
+                      <tr key={g.name}>
+                        <td className="px-3 py-2 font-medium text-fg">{g.name}</td>
+                        <td className="metric px-3 py-2 text-right">{g.count}</td>
+                        <td className="metric px-3 py-2 text-right">{fmtBrl2(g.spend)}</td>
+                        <td className="metric px-3 py-2 text-right">{fmtBrl2(g.cpm)}</td>
+                        <td className="metric px-3 py-2 text-right">
+                          {g.ctr !== null ? `${g.ctr.toFixed(2)}%` : "—"}
+                        </td>
+                        <td className="metric px-3 py-2 text-right">{fmtBrl2(g.cpc)}</td>
+                        <td className="metric px-3 py-2 text-right">{formatInteger(g.visits)}</td>
+                        <td className="metric px-3 py-2 text-right">
+                          {g.purchases !== null ? String(g.purchases) : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+
           <DiagnosticoFunnelAndDaily
             funnel={report.funnel}
             dailySeries={report.dailySeries}
             attributionView={report.attributionView}
-            showAdvanced={showAdvanced}
+            showAdvanced={true}
           />
 
           <DiagnosticoStagesGrid
@@ -760,51 +1148,64 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
             telemetrySummary={report.telemetrySummary}
           />
 
+          <DiagnosticoHierarchy hierarchy={report.hierarchy} showAdvanced={true} />
+
           {report.unattributedCheckouts.length > 0 && (
-            <Card className="p-5">
+            <Card className="p-4 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-fg">
-                    Vendas sem UTM Exata neste período ({report.unattributedCheckouts.length})
+                    Pedidos sem anúncio identificado ({report.unattributedCheckouts.length})
                   </h3>
-                  <p className="mt-0.5 text-xs text-muted">
-                    Contabilizadas apenas na Visão (B) Fallback Comercial Total, mantendo a Visão (A) UTM Exata limpa.
+                  <p className="mt-0.5 text-muted">
+                    Pedidos sem UTM/sck/xcod válidos não são rateados nem somados a anúncios individuais.
                   </p>
                 </div>
                 {view !== "fallback_commercial" && (
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => {
-                      setView("fallback_commercial");
-                      applyQuery({ view: "fallback_commercial" });
-                    }}
+                    onClick={() => applyQuery({ view: "fallback_commercial" })}
                   >
-                    Alternar para Visão Comercial <ArrowRight />
+                    Ver no total do produto <ArrowRight className="size-3.5" />
                   </Button>
                 )}
               </div>
             </Card>
           )}
+
+          <DiagnosticoLearnTab hypotheses={report.hypotheses} />
         </div>
       )}
 
-      {tab === "campanhas" && (
-        <DiagnosticoHierarchy hierarchy={report.hierarchy} showAdvanced={showAdvanced} />
-      )}
+      {/* Individual Creative Slide-over Drawer */}
+      <DiagnosticoCreativeDrawer
+        creative={activeCreative}
+        since={report.since}
+        until={report.until}
+        hasCpaTarget={fiveKpis.cpaTarget !== null}
+        onClose={closeCreativeDrawer}
+        onOpenLimits={() => {
+          setLimitsInitialTab("meta");
+          setLimitsModalOpen(true);
+        }}
+      />
 
-      {tab === "testes" && (
-        <DiagnosticoTestsAndLimitsTab
-          dashboardId={report.dashboardId}
-          initialProfile={report.profile}
-          experiments={experiments}
-          migration008Applied={migration008Applied}
-        />
-      )}
+      {/* Testes e Limites Modal */}
+      <DiagnosticoRoundsModal
+        open={limitsModalOpen}
+        initialTab={limitsInitialTab}
+        dashboardId={report.dashboardId}
+        dashboardName={report.dashboardName}
+        profile={report.profile}
+        testRounds={testRounds}
+        allCandidateAds={v2.allCandidateAds}
+        migration009Applied={migration009Applied}
+        onClose={() => setLimitsModalOpen(false)}
+        onSelectRound={(id) => applyQuery({ rodada: id, preset: "today" })}
+      />
 
-      {tab === "aprender" && <DiagnosticoLearnTab hypotheses={report.hypotheses} />}
-
-      {/* Modal inline: Corrigir credenciais da API Hotmart ou ativar modo somente Webhook */}
+      {/* Hotmart API Fix Modal (preserved) */}
       {hotmartModalOpen && activeHotmartWebhook && (
         <div
           role="dialog"
@@ -829,6 +1230,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
                 type="button"
                 onClick={() => setHotmartModalOpen(false)}
                 className="grid size-8 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
+                aria-label="Fechar modal Hotmart"
               >
                 <X className="size-4" />
               </button>
@@ -836,9 +1238,9 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
 
             <div className="space-y-4 p-5 text-xs">
               <div className="rounded-lg border border-positive/30 bg-positive/10 p-3 leading-relaxed text-fg">
-                <strong className="text-positive">Webhook vs API Hotmart:</strong>{" "}
-                o teste em <em>Integrações → Testes</em> valida o <strong>Webhook</strong> em tempo real (que já está OK). O erro 401 ocorre apenas na <strong>API de Histórico</strong> (opcional). Para ativá-la, use as credenciais de <strong>Produção</strong> em{" "}
-                <em>Hotmart → Ferramentas → Credenciais Hotmart → Criar credencial → API Hotmart</em>.
+                <strong className="text-positive">Webhook vs API Hotmart:</strong> o teste valida o{" "}
+                <strong>Webhook</strong> em tempo real. Para ativar a busca histórica, preencha as
+                credenciais de <strong>Produção</strong> da API Hotmart.
               </div>
 
               <div>
@@ -847,7 +1249,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
                   className="input"
                   value={hotmartClientId}
                   onChange={(e) => setHotmartClientId(e.target.value)}
-                  placeholder="Cole o Client ID (ou use o campo Token Basic abaixo)"
+                  placeholder="Cole o Client ID"
                 />
               </div>
 
@@ -858,14 +1260,12 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
                   className="input"
                   value={hotmartClientSecret}
                   onChange={(e) => setHotmartClientSecret(e.target.value)}
-                  placeholder="Cole o Client Secret de Produção"
+                  placeholder="Cole o Client Secret"
                 />
               </div>
 
               <div>
-                <label className="label">
-                  Token Basic completo (opcional — se preferir, cole só o Basic gerado na Hotmart)
-                </label>
+                <label className="label">Token Basic completo (opcional)</label>
                 <input
                   type="password"
                   className="input"
@@ -894,7 +1294,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
                   disabled={hotmartSaving}
                   onClick={() => saveHotmartApiFix("clear")}
                 >
-                  Usar apenas Webhook (desativar API)
+                  Usar apenas Webhook
                 </Button>
 
                 <div className="flex items-center gap-2">

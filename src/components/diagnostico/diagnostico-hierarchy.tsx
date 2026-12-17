@@ -29,12 +29,12 @@ const RULE_BADGE: Record<
   RuleCode,
   { label: string; tone: "positive" | "warning" | "negative" | "primary" | "lilac" | "neutral" }
 > = {
-  A: { label: "Regra A · Escala/OK", tone: "positive" },
-  B: { label: "Regra B · Teto sem venda", tone: "negative" },
-  C: { label: "Regra C · Criativo/CTR", tone: "warning" },
-  D: { label: "Regra D · Página/Oferta", tone: "warning" },
-  E: { label: "Regra E · Checkout/CPA", tone: "negative" },
-  F: { label: "Regra F · Amostra/Tracking", tone: "lilac" },
+  A: { label: "Monitoramento / OK", tone: "positive" },
+  B: { label: "Teto sem venda", tone: "negative" },
+  C: { label: "Criativo / CTR", tone: "warning" },
+  D: { label: "Página / Oferta", tone: "warning" },
+  E: { label: "Checkout / CPA", tone: "negative" },
+  F: { label: "Amostra / Tracking", tone: "lilac" },
 };
 
 function FormatIcon({ format }: { format: DiagnosticEntityNode["creativeFormat"] }) {

@@ -70,16 +70,46 @@ export async function GET(request: Request) {
     return NextResponse.json({
       ok: true,
       migrationPending: true,
+      migration009Pending: true,
       profiles: [],
       experiments: [],
+      testRounds: [],
+      preferences: [],
     });
   }
+
+  const roundsQuery = activeDashboardId
+    ? supabase
+        .from("diagnostic_test_rounds")
+        .select("*")
+        .eq("user_id", user.id)
+        .eq("dashboard_id", activeDashboardId)
+        .order("started_at", { ascending: false })
+        .limit(50)
+    : supabase
+        .from("diagnostic_test_rounds")
+        .select("*")
+        .eq("user_id", user.id)
+        .order("started_at", { ascending: false })
+        .limit(50);
+
+  const prefsQuery = supabase
+    .from("diagnostic_user_preferences")
+    .select("*")
+    .eq("user_id", user.id);
+
+  const [roundsRes, prefsRes] = await Promise.all([roundsQuery, prefsQuery]);
+  const migration009Pending =
+    isMissingTableError(roundsRes.error) || isMissingTableError(prefsRes.error);
 
   return NextResponse.json({
     ok: true,
     migrationPending: false,
+    migration009Pending,
     profiles: profRes.data ?? [],
     experiments: expRes.data ?? [],
+    testRounds: migration009Pending ? [] : (roundsRes.data ?? []),
+    preferences: migration009Pending ? [] : (prefsRes.data ?? []),
   });
 }
 
@@ -330,6 +360,169 @@ export async function POST(request: Request) {
       .eq("user_id", user.id);
     if (isMissingTableError(error)) {
       return NextResponse.json({ ok: true, migrationPending: true });
+    }
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+    return NextResponse.json({ ok: true });
+  }
+
+  if (action === "save_test_round") {
+    const { activeDashboardId } = await resolveActiveDashboard(
+      supabase,
+      typeof body.dashboardId === "string" ? body.dashboardId : null,
+    );
+    const id = typeof body.id === "string" && body.id.trim() ? body.id.trim() : null;
+    const name = String(body.name ?? "").trim();
+    const startedAt = String(body.startedAt ?? "").trim().slice(0, 10);
+    if (!name || !/^\d{4}-\d{2}-\d{2}$/.test(startedAt)) {
+      return NextResponse.json(
+        { ok: false, error: "Informe o nome da rodada e a data de início (YYYY-MM-DD)." },
+        { status: 400 },
+      );
+    }
+
+    const participantAdKeys = Array.isArray(body.participantAdKeys)
+      ? body.participantAdKeys.map((k) => String(k).trim()).filter(Boolean)
+      : [];
+    const allowedRoundStatuses = ["running", "completed", "paused", "inconclusive"] as const;
+    const rawRoundStatus = String(body.status ?? "running");
+    const status = allowedRoundStatuses.includes(
+      rawRoundStatus as (typeof allowedRoundStatuses)[number],
+    )
+      ? rawRoundStatus
+      : "running";
+
+    const numOrNull = (val: unknown): number | null => {
+      if (val === null || val === undefined || val === "") return null;
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+
+    const payload = {
+      user_id: user.id,
+      dashboard_id: activeDashboardId,
+      name,
+      product_key:
+        typeof body.productKey === "string" && body.productKey.trim()
+          ? body.productKey.trim()
+          : (activeDashboardId ?? "default"),
+      product_name:
+        typeof body.productName === "string" && body.productName.trim()
+          ? body.productName.trim()
+          : null,
+      account_id:
+        typeof body.accountId === "string" && body.accountId.trim()
+          ? body.accountId.trim()
+          : null,
+      campaign_id:
+        typeof body.campaignId === "string" && body.campaignId.trim()
+          ? body.campaignId.trim()
+          : null,
+      participant_ad_keys: participantAdKeys,
+      started_at: startedAt,
+      ended_at:
+        typeof body.endedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.endedAt.trim())
+          ? body.endedAt.trim()
+          : null,
+      status,
+      cpa_target: numOrNull(body.cpaTarget),
+      ad_spend_limit: numOrNull(body.adSpendLimit),
+      total_spend_limit: numOrNull(body.totalSpendLimit),
+      planned_daily_budget_per_ad: numOrNull(body.plannedDailyBudgetPerAd),
+      planned_days:
+        body.plannedDays !== null && body.plannedDays !== undefined && body.plannedDays !== ""
+          ? Math.max(1, Math.round(Number(body.plannedDays)))
+          : null,
+      hypothesis: typeof body.hypothesis === "string" ? body.hypothesis.trim() || null : null,
+      notes: typeof body.notes === "string" ? body.notes.trim() || null : null,
+      updated_at: new Date().toISOString(),
+    };
+
+    if (id) {
+      const { data, error } = await supabase
+        .from("diagnostic_test_rounds")
+        .update(payload)
+        .eq("id", id)
+        .eq("user_id", user.id)
+        .select("*")
+        .single();
+      if (isMissingTableError(error)) {
+        return NextResponse.json(
+          {
+            ok: false,
+            migration009Pending: true,
+            error: "Aplique a migração 009_diagnostico_v2_rounds.sql para salvar rodadas no banco.",
+          },
+          { status: 409 },
+        );
+      }
+      if (error) {
+        return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+      }
+      return NextResponse.json({ ok: true, round: data });
+    }
+
+    const { data, error } = await supabase
+      .from("diagnostic_test_rounds")
+      .insert(payload)
+      .select("*")
+      .single();
+    if (isMissingTableError(error)) {
+      return NextResponse.json(
+        {
+          ok: false,
+          migration009Pending: true,
+          error: "Aplique a migração 009_diagnostico_v2_rounds.sql para salvar rodadas no banco.",
+        },
+        { status: 409 },
+      );
+    }
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+    return NextResponse.json({ ok: true, round: data });
+  }
+
+  if (action === "delete_test_round") {
+    const id = String(body.id ?? "").trim();
+    if (!id) {
+      return NextResponse.json({ ok: false, error: "ID da rodada ausente." }, { status: 400 });
+    }
+    const { error } = await supabase
+      .from("diagnostic_test_rounds")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", user.id);
+    if (isMissingTableError(error)) {
+      return NextResponse.json({ ok: true, migration009Pending: true });
+    }
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+    return NextResponse.json({ ok: true });
+  }
+
+  if (action === "save_preferences") {
+    const dashboardKey =
+      typeof body.dashboardId === "string" && body.dashboardId.trim()
+        ? body.dashboardId.trim()
+        : "default";
+    const preferences =
+      body.preferences && typeof body.preferences === "object" && !Array.isArray(body.preferences)
+        ? (body.preferences as Record<string, unknown>)
+        : {};
+    const { error } = await supabase.from("diagnostic_user_preferences").upsert(
+      {
+        user_id: user.id,
+        dashboard_key: dashboardKey,
+        preferences,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "user_id,dashboard_key" },
+    );
+    if (isMissingTableError(error)) {
+      return NextResponse.json({ ok: true, migration009Pending: true });
     }
     if (error) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 500 });

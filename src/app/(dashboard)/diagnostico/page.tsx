@@ -24,20 +24,22 @@ async function DiagnosticoContent({
   return <DiagnosticoView data={data} />;
 }
 
-function DiagnosticoSkeleton() {
+export function DiagnosticoSkeleton() {
   return (
-    <div className="animate-pulse space-y-4">
-      <div className="h-28 rounded-xl border border-line bg-surface" />
-      <div className="grid gap-4 xl:grid-cols-12">
-        <div className="h-44 rounded-xl border border-line bg-surface xl:col-span-7" />
-        <div className="h-44 rounded-xl border border-line bg-surface xl:col-span-5" />
-      </div>
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
-        {Array.from({ length: 6 }).map((_, i) => (
-          <div key={i} className="h-24 rounded-xl border border-line bg-surface" />
+    <div
+      className="animate-pulse space-y-3"
+      aria-busy="true"
+      aria-label="Carregando diagnóstico por criativo"
+    >
+      <div className="h-10 w-72 rounded-lg bg-elevated" />
+      <div className="h-16 rounded-xl border border-line bg-surface" />
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-5">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <div key={i} className="h-20 rounded-xl border border-line bg-surface" />
         ))}
       </div>
-      <div className="h-80 rounded-xl border border-line bg-surface" />
+      <div className="h-16 rounded-xl border border-line bg-surface" />
+      <div className="h-64 rounded-xl border border-line bg-surface" />
     </div>
   );
 }

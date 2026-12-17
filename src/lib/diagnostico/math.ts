@@ -12,15 +12,38 @@ import type {
   ReconciledOrder,
 } from "./types";
 
-export function roundMoney(value: number): number {
+export function roundHalfUp(value: number, decimals = 2): number {
   if (!Number.isFinite(value)) return 0;
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  const sign = value < 0 ? -1 : 1;
+  const factor = Math.pow(10, decimals);
+  return (sign * Math.floor(Math.abs(value) * factor + 0.5 + 1e-9)) / factor;
+}
+
+export function toCents(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const sign = value < 0 ? -1 : 1;
+  return sign * Math.floor(Math.abs(value) * 100 + 0.5 + 1e-9);
+}
+
+export function fromCents(cents: number): number {
+  if (!Number.isFinite(cents)) return 0;
+  return Math.round(cents) / 100;
+}
+
+export function buildAdCompositeKey(
+  orgId: string | null | undefined,
+  adAccountId: string | null | undefined,
+  adId: string | null | undefined,
+): string {
+  return `${(orgId || "org").trim()}::${(adAccountId || "acc").trim()}::${(adId || "ad").trim()}`;
+}
+
+export function roundMoney(value: number): number {
+  return roundHalfUp(value, 2);
 }
 
 export function roundDecimal(value: number, decimals = 2): number {
-  if (!Number.isFinite(value)) return 0;
-  const factor = Math.pow(10, decimals);
-  return Math.round((value + Number.EPSILON) * factor) / factor;
+  return roundHalfUp(value, decimals);
 }
 
 /**
@@ -387,11 +410,14 @@ function daysBetweenIso(earlierIso: string, laterIso: string): number {
 /**
  * Consolidates main + bump/upsell items sharing the same root checkout key
  * and matches them to Meta entities inside the configured attribution window.
+ * Enforces strict multi-account isolation so identically named ads in different
+ * accounts are never merged or cross-attributed by name alone.
  */
 export function consolidateAndMatchCheckouts(
   reconciledOrders: ReconciledOrder[],
   metaRows: DiagnosticRawMetaRow[],
   attributionWindowDays = 7,
+  orgId = "org",
 ): ConsolidatedCheckout[] {
   const byCheckout = new Map<string, ReconciledOrder[]>();
   for (const ord of reconciledOrders) {
@@ -400,46 +426,92 @@ export function consolidateAndMatchCheckouts(
     byCheckout.set(ord.checkoutRootKey, list);
   }
 
-  // Build entity lookup indexes & last delivery dates from metaRows
-  const adIds = new Set<string>();
-  const adsetIds = new Set<string>();
-  const campaignIds = new Set<string>();
-  const adByName = new Map<string, { adId: string; adsetId: string | null; campaignId: string }>();
-  const adsetByName = new Map<string, { adsetId: string; campaignId: string }>();
-  const campaignByName = new Map<string, string>();
-  const adHierarchy = new Map<string, { adsetId: string | null; campaignId: string }>();
-  const adsetHierarchy = new Map<string, { campaignId: string }>();
+  type AdEntry = {
+    adAccountId: string;
+    adId: string;
+    adsetId: string | null;
+    campaignId: string;
+  };
+  type AdsetEntry = { adAccountId: string; adsetId: string; campaignId: string };
+  type CampaignEntry = { adAccountId: string; campaignId: string };
+
+  const adById = new Map<string, AdEntry[]>();
+  const adByName = new Map<string, Map<string, AdEntry>>();
+  const adsetById = new Map<string, AdsetEntry[]>();
+  const adsetByName = new Map<string, Map<string, AdsetEntry>>();
+  const campaignById = new Map<string, CampaignEntry[]>();
+  const campaignByName = new Map<string, Map<string, CampaignEntry>>();
   const campaignDeliveryRange = new Map<string, { min: string; max: string }>();
 
   for (const row of metaRows) {
+    const accId = String(row.adAccountId || "acc");
+    const effectiveOrg = row.organizationId || orgId;
+
     if (row.campaignId) {
-      campaignIds.add(row.campaignId);
+      const cList = campaignById.get(row.campaignId) ?? [];
+      if (!cList.some((c) => c.adAccountId === accId)) {
+        cList.push({ adAccountId: accId, campaignId: row.campaignId });
+        campaignById.set(row.campaignId, cList);
+      }
+
       const cn = normalizeNameKey(row.campaignName);
-      if (cn) campaignByName.set(cn, row.campaignId);
-      const curRange = campaignDeliveryRange.get(row.campaignId);
+      if (cn) {
+        const inner = campaignByName.get(cn) ?? new Map<string, CampaignEntry>();
+        inner.set(`${accId}::${row.campaignId}`, { adAccountId: accId, campaignId: row.campaignId });
+        campaignByName.set(cn, inner);
+      }
+
+      const rangeKey = `${accId}::${row.campaignId}`;
+      const curRange = campaignDeliveryRange.get(rangeKey);
       if (!curRange) {
-        campaignDeliveryRange.set(row.campaignId, { min: row.date, max: row.date });
+        campaignDeliveryRange.set(rangeKey, { min: row.date, max: row.date });
       } else {
         if (row.date < curRange.min) curRange.min = row.date;
         if (row.date > curRange.max) curRange.max = row.date;
       }
     }
+
     if (row.adsetId) {
-      adsetIds.add(row.adsetId);
-      adsetHierarchy.set(row.adsetId, { campaignId: row.campaignId });
+      const asList = adsetById.get(row.adsetId) ?? [];
+      if (!asList.some((a) => a.adAccountId === accId && a.campaignId === row.campaignId)) {
+        asList.push({ adAccountId: accId, adsetId: row.adsetId, campaignId: row.campaignId });
+        adsetById.set(row.adsetId, asList);
+      }
+
       const asn = normalizeNameKey(row.adsetName);
-      if (asn) adsetByName.set(asn, { adsetId: row.adsetId, campaignId: row.campaignId });
+      if (asn) {
+        const inner = adsetByName.get(asn) ?? new Map<string, AdsetEntry>();
+        inner.set(`${accId}::${row.adsetId}`, {
+          adAccountId: accId,
+          adsetId: row.adsetId,
+          campaignId: row.campaignId,
+        });
+        adsetByName.set(asn, inner);
+      }
     }
+
     if (row.adId) {
-      adIds.add(row.adId);
-      adHierarchy.set(row.adId, { adsetId: row.adsetId, campaignId: row.campaignId });
-      const adn = normalizeNameKey(row.adName);
-      if (adn) {
-        adByName.set(adn, {
+      const adList = adById.get(row.adId) ?? [];
+      if (!adList.some((a) => a.adAccountId === accId)) {
+        adList.push({
+          adAccountId: accId,
           adId: row.adId,
           adsetId: row.adsetId,
           campaignId: row.campaignId,
         });
+        adById.set(row.adId, adList);
+      }
+
+      const adn = normalizeNameKey(row.adName);
+      if (adn) {
+        const inner = adByName.get(adn) ?? new Map<string, AdEntry>();
+        inner.set(buildAdCompositeKey(effectiveOrg, accId, row.adId), {
+          adAccountId: accId,
+          adId: row.adId,
+          adsetId: row.adsetId,
+          campaignId: row.campaignId,
+        });
+        adByName.set(adn, inner);
       }
     }
   }
@@ -479,56 +551,116 @@ export function consolidateAndMatchCheckouts(
 
     const eventDate = saoPauloDateKey(primary.createdAt);
 
-    // Resolve UTM / entity linkage
+    // Resolve UTM / entity linkage safely across accounts
     const trackingHolder = items.find((i) => i.hasAnyUtmOrTracking) ?? primary;
+    let matchedAccountId: string | null = null;
     let matchedCampaignId: string | null = null;
     let matchedAdsetId: string | null = null;
     let matchedAdId: string | null = null;
 
-    if (trackingHolder.parsedAdId && adIds.has(trackingHolder.parsedAdId)) {
-      matchedAdId = trackingHolder.parsedAdId;
-      const h = adHierarchy.get(matchedAdId);
-      if (h) {
-        matchedAdsetId = h.adsetId;
-        matchedCampaignId = h.campaignId;
+    const adPipeCandidate = trackingHolder.parsedAdName?.includes("|")
+      ? trackingHolder.parsedAdName.split("|").pop()?.trim() ?? null
+      : null;
+    const campPipeCandidate = trackingHolder.parsedCampaignName?.includes("|")
+      ? trackingHolder.parsedCampaignName.split("|").pop()?.trim() ?? null
+      : null;
+    const resolvedParsedAdId =
+      trackingHolder.parsedAdId ?? (adPipeCandidate && adById.has(adPipeCandidate) ? adPipeCandidate : null);
+    const resolvedParsedCampaignId =
+      trackingHolder.parsedCampaignId ??
+      (campPipeCandidate && campaignById.has(campPipeCandidate) ? campPipeCandidate : null);
+    const resolvedParsedAdName =
+      resolvedParsedAdId && !trackingHolder.parsedAdId && trackingHolder.parsedAdName?.includes("|")
+        ? trackingHolder.parsedAdName.slice(0, trackingHolder.parsedAdName.lastIndexOf("|")).trim() || null
+        : trackingHolder.parsedAdName;
+
+    if (resolvedParsedAdId && adById.has(resolvedParsedAdId)) {
+      const candidates = adById.get(resolvedParsedAdId) ?? [];
+      const narrowed = resolvedParsedCampaignId
+        ? candidates.filter((c) => c.campaignId === resolvedParsedCampaignId)
+        : candidates;
+      const chosen =
+        narrowed.length === 1 ? narrowed[0] : candidates.length === 1 ? candidates[0] : null;
+      if (chosen) {
+        matchedAccountId = chosen.adAccountId;
+        matchedAdId = chosen.adId;
+        matchedAdsetId = chosen.adsetId;
+        matchedCampaignId = chosen.campaignId;
       }
-    } else if (trackingHolder.parsedAdName) {
-      const nKey = normalizeNameKey(trackingHolder.parsedAdName);
-      const found = nKey ? adByName.get(nKey) : undefined;
-      if (found) {
-        matchedAdId = found.adId;
-        matchedAdsetId = found.adsetId;
-        matchedCampaignId = found.campaignId;
+    } else if (resolvedParsedAdName) {
+      const nKey = normalizeNameKey(resolvedParsedAdName);
+      const candidates = nKey ? Array.from(adByName.get(nKey)?.values() ?? []) : [];
+      const narrowed = resolvedParsedCampaignId
+        ? candidates.filter((c) => c.campaignId === resolvedParsedCampaignId)
+        : candidates;
+      // Only match by name when unambiguous across accounts/campaigns!
+      if (narrowed.length === 1) {
+        matchedAccountId = narrowed[0].adAccountId;
+        matchedAdId = narrowed[0].adId;
+        matchedAdsetId = narrowed[0].adsetId;
+        matchedCampaignId = narrowed[0].campaignId;
       }
     }
 
     if (!matchedAdsetId) {
-      if (trackingHolder.parsedAdsetId && adsetIds.has(trackingHolder.parsedAdsetId)) {
-        matchedAdsetId = trackingHolder.parsedAdsetId;
-        matchedCampaignId = adsetHierarchy.get(matchedAdsetId)?.campaignId ?? null;
+      if (trackingHolder.parsedAdsetId && adsetById.has(trackingHolder.parsedAdsetId)) {
+        const candidates = adsetById.get(trackingHolder.parsedAdsetId) ?? [];
+        const narrowed = matchedAccountId
+          ? candidates.filter((c) => c.adAccountId === matchedAccountId)
+          : trackingHolder.parsedCampaignId
+            ? candidates.filter((c) => c.campaignId === trackingHolder.parsedCampaignId)
+            : candidates;
+        if (narrowed.length === 1) {
+          matchedAccountId = narrowed[0].adAccountId;
+          matchedAdsetId = narrowed[0].adsetId;
+          matchedCampaignId = narrowed[0].campaignId;
+        }
       } else if (trackingHolder.parsedAdsetName) {
         const nKey = normalizeNameKey(trackingHolder.parsedAdsetName);
-        const found = nKey ? adsetByName.get(nKey) : undefined;
-        if (found) {
-          matchedAdsetId = found.adsetId;
-          matchedCampaignId = found.campaignId;
+        const candidates = nKey ? Array.from(adsetByName.get(nKey)?.values() ?? []) : [];
+        const narrowed = matchedAccountId
+          ? candidates.filter((c) => c.adAccountId === matchedAccountId)
+          : trackingHolder.parsedCampaignId
+            ? candidates.filter((c) => c.campaignId === trackingHolder.parsedCampaignId)
+            : candidates;
+        if (narrowed.length === 1) {
+          matchedAccountId = narrowed[0].adAccountId;
+          matchedAdsetId = narrowed[0].adsetId;
+          matchedCampaignId = narrowed[0].campaignId;
         }
       }
     }
 
     if (!matchedCampaignId) {
-      if (trackingHolder.parsedCampaignId && campaignIds.has(trackingHolder.parsedCampaignId)) {
-        matchedCampaignId = trackingHolder.parsedCampaignId;
+      if (trackingHolder.parsedCampaignId && campaignById.has(trackingHolder.parsedCampaignId)) {
+        const candidates = campaignById.get(trackingHolder.parsedCampaignId) ?? [];
+        const narrowed = matchedAccountId
+          ? candidates.filter((c) => c.adAccountId === matchedAccountId)
+          : candidates;
+        if (narrowed.length === 1) {
+          matchedAccountId = narrowed[0].adAccountId;
+          matchedCampaignId = narrowed[0].campaignId;
+        }
       } else if (trackingHolder.parsedCampaignName) {
         const nKey = normalizeNameKey(trackingHolder.parsedCampaignName);
-        matchedCampaignId = nKey ? (campaignByName.get(nKey) ?? null) : null;
+        const candidates = nKey ? Array.from(campaignByName.get(nKey)?.values() ?? []) : [];
+        const narrowed = matchedAccountId
+          ? candidates.filter((c) => c.adAccountId === matchedAccountId)
+          : candidates;
+        if (narrowed.length === 1) {
+          matchedAccountId = narrowed[0].adAccountId;
+          matchedCampaignId = narrowed[0].campaignId;
+        }
       }
     }
 
-    // Attribution window check: only attribute to campaign if delivery existed within N days before order
+    // Attribution window check scoped per account+campaign
     let withinAttributionWindow = true;
     if (matchedCampaignId && attributionWindowDays > 0) {
-      const range = campaignDeliveryRange.get(matchedCampaignId);
+      const range =
+        matchedAccountId
+          ? campaignDeliveryRange.get(`${matchedAccountId}::${matchedCampaignId}`)
+          : undefined;
       if (range) {
         const deltaAfterLastDelivery = daysBetweenIso(range.max, eventDate);
         const deltaBeforeFirstDelivery = daysBetweenIso(eventDate, range.min);
@@ -544,6 +676,13 @@ export function consolidateAndMatchCheckouts(
         : trackingHolder.hasAnyUtmOrTracking
           ? "utm_unmatched"
           : "unattributed";
+
+    const finalAccountId = withinAttributionWindow ? matchedAccountId : null;
+    const finalAdId = withinAttributionWindow ? matchedAdId : null;
+    const matchingRowOrg =
+      finalAccountId && finalAdId
+        ? metaRows.find((r) => r.adAccountId === finalAccountId && r.adId === finalAdId)?.organizationId ?? orgId
+        : orgId;
 
     out.push({
       checkoutRootKey,
@@ -565,9 +704,14 @@ export function consolidateAndMatchCheckouts(
       parsedAdName: trackingHolder.parsedAdName,
       parsedAdId: trackingHolder.parsedAdId,
       hasAnyUtmOrTracking: trackingHolder.hasAnyUtmOrTracking,
+      matchedAccountId: finalAccountId,
+      matchedAdCompositeKey:
+        finalAccountId && finalAdId
+          ? buildAdCompositeKey(matchingRowOrg, finalAccountId, finalAdId)
+          : null,
       matchedCampaignId: withinAttributionWindow ? matchedCampaignId : null,
       matchedAdsetId: withinAttributionWindow ? matchedAdsetId : null,
-      matchedAdId: withinAttributionWindow ? matchedAdId : null,
+      matchedAdId: finalAdId,
       attributionState,
     });
   }
