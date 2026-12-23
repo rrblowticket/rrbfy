@@ -6,6 +6,12 @@ export type OperationalStatusClassification = {
   labelPtBr: string;
 };
 
+export type DiscoveredMetaBusiness = {
+  id: string;
+  name: string;
+  isPersonal: boolean;
+};
+
 export type DiscoveredMetaAdAccount = {
   accountId: string;
   name: string;
@@ -15,6 +21,7 @@ export type DiscoveredMetaAdAccount = {
   amountSpent: number | null;
   spendCap: number | null;
   fundingSourceDisplay: string | null;
+  businessId: string | null;
   businessName: string | null;
 };
 
@@ -143,6 +150,7 @@ type MetaAdAccountGraphNode = {
     display_string?: string;
   };
   business?: {
+    id?: string;
     name?: string;
   };
 };
@@ -364,15 +372,32 @@ export function isRestrictedOperationalStatus(
   );
 }
 
+type DiscoveryResult = {
+  ok: boolean;
+  profileName: string | null;
+  businesses: DiscoveredMetaBusiness[];
+  accounts: DiscoveredMetaAdAccount[];
+  error: string | null;
+};
+
+const DISCOVERY_TTL_MS = 5 * 60_000;
+const DISCOVERY_CACHE = new Map<
+  string,
+  { expiresAt: number; result: DiscoveryResult }
+>();
+
 function normalizeDiscoveredAccount(
   raw: MetaAdAccountGraphNode,
-  fallbackBusinessName: string | null = null,
+  fallbackBusiness?: { id: string | null; name: string | null },
 ): DiscoveredMetaAdAccount | null {
   const accountId = String(raw.account_id || raw.id || "")
     .trim()
     .replace(/^act_/, "");
   if (!accountId) return null;
   const statusCode = Number(raw.account_status ?? 0);
+  const businessId = raw.business?.id?.trim() || fallbackBusiness?.id?.trim() || null;
+  const businessName =
+    raw.business?.name?.trim() || fallbackBusiness?.name?.trim() || null;
   return {
     accountId,
     name: (raw.name ?? "").trim() || `Conta ${accountId}`,
@@ -382,8 +407,30 @@ function normalizeDiscoveredAccount(
     amountSpent: centsToUnits(raw.amount_spent),
     spendCap: centsToUnits(raw.spend_cap),
     fundingSourceDisplay: raw.funding_source_details?.display_string ?? null,
-    businessName: raw.business?.name ?? fallbackBusinessName ?? null,
+    businessId,
+    businessName,
   };
+}
+
+function mergeDiscoveredAccount(
+  map: Map<string, DiscoveredMetaAdAccount>,
+  incoming: DiscoveredMetaAdAccount,
+) {
+  const existing = map.get(incoming.accountId);
+  if (!existing) {
+    map.set(incoming.accountId, incoming);
+    return;
+  }
+  map.set(incoming.accountId, {
+    ...existing,
+    businessId: existing.businessId || incoming.businessId,
+    businessName: existing.businessName || incoming.businessName,
+    amountSpent: existing.amountSpent ?? incoming.amountSpent,
+    spendCap: existing.spendCap ?? incoming.spendCap,
+    fundingSourceDisplay:
+      existing.fundingSourceDisplay ?? incoming.fundingSourceDisplay,
+    currency: existing.currency ?? incoming.currency,
+  });
 }
 
 async function fetchRawJsonWithTimeout<T>(
@@ -419,26 +466,30 @@ async function fetchRawJsonWithTimeout<T>(
 
 export async function discoverMetaAdAccounts(
   accessToken: string,
-  opts?: { timeoutMs?: number },
-): Promise<{
-  ok: boolean;
-  profileName: string | null;
-  accounts: DiscoveredMetaAdAccount[];
-  error: string | null;
-}> {
+  opts?: { timeoutMs?: number; forceRefresh?: boolean },
+): Promise<DiscoveryResult> {
   const token = accessToken.trim();
   if (!token) {
     return {
       ok: false,
       profileName: null,
+      businesses: [],
       accounts: [],
       error: "Token de acesso Meta ausente.",
     };
   }
 
+  const cacheKey = token.slice(-12);
+  if (!opts?.forceRefresh) {
+    const cached = DISCOVERY_CACHE.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.result;
+    }
+  }
+
   const timeoutMs = opts?.timeoutMs ?? 8000;
   const accountFields =
-    "id,account_id,name,account_status,currency,amount_spent,spend_cap,funding_source_details,business{name}";
+    "id,account_id,name,account_status,currency,amount_spent,spend_cap,funding_source_details,business{id,name}";
 
   const meUrl = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/me`);
   meUrl.searchParams.set("fields", "id,name");
@@ -455,12 +506,13 @@ export async function discoverMetaAdAccounts(
   );
 
   const accountsMap = new Map<string, DiscoveredMetaAdAccount>();
+  const businessesMap = new Map<string, DiscoveredMetaBusiness>();
   let firstError: string | null = null;
   let fetchedAnyOk = false;
 
   let nextAccUrl: string | null = accUrl.toString();
   let pageCount = 0;
-  while (nextAccUrl && pageCount < 5) {
+  while (nextAccUrl && pageCount < 10) {
     pageCount += 1;
     const page: {
       ok: boolean;
@@ -480,46 +532,76 @@ export async function discoverMetaAdAccounts(
     fetchedAnyOk = true;
     for (const rawAcc of page.json.data ?? []) {
       const normalized = normalizeDiscoveredAccount(rawAcc);
-      if (normalized && !accountsMap.has(normalized.accountId)) {
-        accountsMap.set(normalized.accountId, normalized);
+      if (!normalized) continue;
+      mergeDiscoveredAccount(accountsMap, normalized);
+      if (normalized.businessId) {
+        businessesMap.set(normalized.businessId, {
+          id: normalized.businessId,
+          name: normalized.businessName || `BM ${normalized.businessId}`,
+          isPersonal: false,
+        });
       }
     }
     nextAccUrl = page.json.paging?.next ?? null;
   }
 
-  // Best-effort Business Portfolio discovery so newly created accounts (e.g. IAB2) always appear
+  // Paginated Business Portfolio discovery so newly created accounts (e.g. IAB2) always appear
+  // AND existing accounts discovered via /me/adaccounts get their BM id/name merged in.
   try {
     const bizFields =
       "id,name,owned_ad_accounts.limit(100){id,account_id,name,account_status,currency,amount_spent,spend_cap,funding_source_details},client_ad_accounts.limit(100){id,account_id,name,account_status,currency,amount_spent,spend_cap,funding_source_details}";
     const bizUrl = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/me/businesses`);
     bizUrl.searchParams.set("fields", bizFields);
-    bizUrl.searchParams.set("limit", "50");
+    bizUrl.searchParams.set("limit", "100");
     bizUrl.searchParams.set("access_token", token);
 
-    const bizRes = await fetchRawJsonWithTimeout<{
-      data?: Array<{
-        id?: string;
-        name?: string;
-        owned_ad_accounts?: { data?: MetaAdAccountGraphNode[] };
-        client_ad_accounts?: { data?: MetaAdAccountGraphNode[] };
-      }>;
-    }>(bizUrl.toString(), timeoutMs);
+    let nextBizUrl: string | null = bizUrl.toString();
+    let bizPages = 0;
+    while (nextBizUrl && bizPages < 5) {
+      bizPages += 1;
+      type BizPagePayload = {
+        data?: Array<{
+          id?: string;
+          name?: string;
+          owned_ad_accounts?: { data?: MetaAdAccountGraphNode[] };
+          client_ad_accounts?: { data?: MetaAdAccountGraphNode[] };
+        }>;
+        paging?: { next?: string };
+      };
+      const bizRes: { ok: boolean; json?: BizPagePayload; error?: string } =
+        await fetchRawJsonWithTimeout<BizPagePayload>(nextBizUrl, timeoutMs);
 
-    if (bizRes.ok && bizRes.json?.data) {
+      if (!bizRes.ok || !bizRes.json?.data) {
+        break;
+      }
+
       fetchedAnyOk = true;
       for (const biz of bizRes.json.data) {
-        const bizName = biz.name ?? null;
+        const bizId = biz.id?.trim() || null;
+        const bizName = biz.name?.trim() || (bizId ? `BM ${bizId}` : null);
+        if (bizId && bizName) {
+          businessesMap.set(bizId, {
+            id: bizId,
+            name: bizName,
+            isPersonal: false,
+          });
+        }
         const nodes = [
           ...(biz.owned_ad_accounts?.data ?? []),
           ...(biz.client_ad_accounts?.data ?? []),
         ];
         for (const rawAcc of nodes) {
-          const normalized = normalizeDiscoveredAccount(rawAcc, bizName);
-          if (normalized && !accountsMap.has(normalized.accountId)) {
-            accountsMap.set(normalized.accountId, normalized);
+          const normalized = normalizeDiscoveredAccount(rawAcc, {
+            id: bizId,
+            name: bizName,
+          });
+          if (normalized) {
+            mergeDiscoveredAccount(accountsMap, normalized);
           }
         }
       }
+
+      nextBizUrl = bizRes.json.paging?.next ?? null;
     }
   } catch {
     /* Optional business_management discovery; /me/adaccounts remains primary */
@@ -527,13 +609,56 @@ export async function discoverMetaAdAccounts(
 
   const meRes = await mePromise;
   const profileName = meRes.ok ? (meRes.json?.name ?? null) : null;
+  const personalLabel = profileName
+    ? `${profileName} (Sua conta)`
+    : "Sua conta (Pessoal)";
 
-  return {
+  let hasPersonal = false;
+  const accounts = Array.from(accountsMap.values())
+    .map((acc) => {
+      if (!acc.businessId) {
+        hasPersonal = true;
+        return {
+          ...acc,
+          businessId: "personal",
+          businessName: personalLabel,
+        };
+      }
+      return acc;
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, "pt-BR", { sensitivity: "base" }));
+
+  if (hasPersonal) {
+    businessesMap.set("personal", {
+      id: "personal",
+      name: personalLabel,
+      isPersonal: true,
+    });
+  }
+
+  const businesses = Array.from(businessesMap.values()).sort((a, b) => {
+    if (a.isPersonal !== b.isPersonal) {
+      return a.isPersonal ? 1 : -1;
+    }
+    return a.name.localeCompare(b.name, "pt-BR", { sensitivity: "base" });
+  });
+
+  const result: DiscoveryResult = {
     ok: fetchedAnyOk,
     profileName,
-    accounts: Array.from(accountsMap.values()),
+    businesses,
+    accounts,
     error: fetchedAnyOk ? null : (firstError ?? meRes.error ?? "Erro ao consultar Meta API."),
   };
+
+  if (result.ok) {
+    DISCOVERY_CACHE.set(cacheKey, {
+      expiresAt: Date.now() + DISCOVERY_TTL_MS,
+      result,
+    });
+  }
+
+  return result;
 }
 
 function emptyCatalog(errorMessage?: string | null): LiveMetaAccountAdsCatalog {

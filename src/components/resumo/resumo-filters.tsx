@@ -1,11 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ChevronDown, Info, Plug, RefreshCw, X } from "lucide-react";
 import { useDashboards, useNow } from "@/components/providers/dashboard-provider";
-import type { ResumoFilters, ResumoPeriod } from "@/lib/data/resumo";
+import type { ResumoData, ResumoFilters, ResumoPeriod } from "@/lib/data/resumo";
 import { cn } from "@/lib/utils";
 
 const PERIODS: { value: ResumoPeriod; label: string }[] = [
@@ -39,6 +39,7 @@ function FilterSelect({
   label,
   tooltip,
   value,
+  disabled,
   onChange,
   options,
 }: {
@@ -46,6 +47,7 @@ function FilterSelect({
   label: string;
   tooltip?: string;
   value: string;
+  disabled?: boolean;
   onChange: (v: string) => void;
   options: { value: string; label: string }[];
 }) {
@@ -71,8 +73,9 @@ function FilterSelect({
         <select
           id={id}
           value={value}
+          disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
-          className="input h-9 cursor-pointer appearance-none pr-8 text-xs"
+          className="input h-9 cursor-pointer appearance-none pr-8 text-xs disabled:opacity-60"
         >
           {options.map((o) => (
             <option key={o.value} value={o.value}>
@@ -91,18 +94,15 @@ export function ResumoFilterBar({
   options,
 }: {
   filters: ResumoFilters;
-  options: {
-    accounts: { id: string; name: string; platform: string }[];
-    sources: string[];
-    platforms: string[];
-    products: string[];
-  };
+  options: ResumoData["filterOptions"];
 }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { lastUpdated, refresh, refreshing, syncMessage } = useDashboards();
+  const { current, lastUpdated, refresh, refreshing, syncMessage } = useDashboards();
   const now = useNow();
   const [showMore, setShowMore] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
 
   function update(patch: Partial<Record<keyof ResumoFilters, string>>) {
     const params = new URLSearchParams(searchParams.toString());
@@ -121,7 +121,121 @@ export function ResumoFilterBar({
     router.push(qs ? `/resumo?${qs}` : "/resumo");
   }
 
+  const metaAccounts = useMemo(
+    () => options.accounts.filter((a) => a.platform === "meta"),
+    [options.accounts],
+  );
+  const otherAccounts = useMemo(
+    () => options.accounts.filter((a) => a.platform !== "meta"),
+    [options.accounts],
+  );
+
+  const hasExplicitBmParam = searchParams.has("bm");
+  const activeSelectedAccount = useMemo(() => {
+    if (filters.conta !== "all") {
+      return options.accounts.find((a) => a.id === filters.conta) ?? null;
+    }
+    return options.accounts.find((a) => a.id === options.selectedAccountId) ?? null;
+  }, [filters.conta, options.accounts, options.selectedAccountId]);
+
+  const effectiveBm =
+    filters.bm !== "all"
+      ? filters.bm
+      : hasExplicitBmParam
+        ? "all"
+        : activeSelectedAccount?.businessId ?? options.selectedBusinessId ?? "all";
+
+  const effectiveConta =
+    filters.conta !== "all"
+      ? filters.conta
+      : filters.bm !== "all"
+        ? "all"
+        : hasExplicitBmParam
+          ? "all"
+          : options.selectedAccountId ?? "all";
+
+  const visibleAccounts = useMemo(() => {
+    const filteredMeta =
+      effectiveBm === "all"
+        ? metaAccounts
+        : metaAccounts.filter((a) => a.businessId === effectiveBm);
+    return [...filteredMeta, ...otherAccounts];
+  }, [effectiveBm, metaAccounts, otherAccounts]);
+
+  async function persistMetaSelection(accountId: string) {
+    setSwitchError(null);
+    setSwitchingAccount(true);
+    try {
+      const res = await fetch("/api/meta/select-account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dashboard_id: current?.id ?? null,
+          account_id: accountId,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        setSwitchError(json.error ?? "Não foi possível trocar a conta Meta.");
+      }
+    } catch {
+      setSwitchError("Falha de rede ao trocar a conta Meta.");
+    } finally {
+      setSwitchingAccount(false);
+    }
+  }
+
+  async function handleBmChange(nextBm: string) {
+    setSwitchError(null);
+    if (nextBm === "all") {
+      const params = new URLSearchParams(searchParams.toString());
+      params.set("bm", "all");
+      params.delete("conta");
+      router.push(`/resumo?${params.toString()}`);
+      return;
+    }
+
+    const bmAccounts = metaAccounts.filter((a) => a.businessId === nextBm);
+    if (bmAccounts.length === 1) {
+      const only = bmAccounts[0];
+      await persistMetaSelection(only.id);
+      update({ bm: nextBm, conta: only.id });
+      await refresh();
+      return;
+    }
+
+    update({ bm: nextBm, conta: "all" });
+  }
+
+  async function handleContaChange(nextConta: string) {
+    setSwitchError(null);
+    if (nextConta === "all") {
+      update({
+        bm: effectiveBm !== "all" ? effectiveBm : "all",
+        conta: "all",
+      });
+      return;
+    }
+
+    const target = options.accounts.find((a) => a.id === nextConta);
+    if (target && target.platform === "meta") {
+      await persistMetaSelection(target.id);
+      update({
+        bm: target.businessId || effectiveBm || "all",
+        conta: target.id,
+      });
+      await refresh();
+      return;
+    }
+
+    update({ conta: nextConta });
+  }
+
   const hasCustomFilters =
+    filters.bm !== "all" ||
     filters.conta !== "all" ||
     filters.fonte !== "all" ||
     filters.plataforma !== "all" ||
@@ -147,17 +261,19 @@ export function ResumoFilterBar({
           <button
             type="button"
             onClick={refresh}
-            disabled={refreshing}
+            disabled={refreshing || switchingAccount}
             className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-4 text-xs font-semibold text-white transition-colors hover:bg-primary-hover disabled:opacity-60"
           >
-            {refreshing && <RefreshCw className="size-3.5 animate-spin" />}
+            {(refreshing || switchingAccount) && (
+              <RefreshCw className="size-3.5 animate-spin" />
+            )}
             Atualizar
           </button>
         </div>
       </div>
 
-      {/* Linha dos 5 seletores */}
-      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      {/* Linha dos 6 seletores: Período, Portfólio (BM), Conta de Anúncio, Fonte, Plataforma, Produto */}
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         <FilterSelect
           id="filter-periodo"
           label="Período de Visualização"
@@ -168,15 +284,37 @@ export function ResumoFilterBar({
         />
 
         <FilterSelect
+          id="filter-bm"
+          label="Portfólio (BM)"
+          tooltip="Escolha o Portfólio Empresarial para filtrar as contas de anúncios disponíveis"
+          value={effectiveBm}
+          disabled={switchingAccount}
+          onChange={(v) => void handleBmChange(v)}
+          options={[
+            { value: "all", label: "Qualquer BM" },
+            ...options.businesses.map((bm) => ({
+              value: bm.id,
+              label: `${bm.name} (${bm.accountCount})`,
+            })),
+          ]}
+        />
+
+        <FilterSelect
           id="filter-conta"
           label="Conta de Anúncio"
-          value={filters.conta}
-          onChange={(v) => update({ conta: v })}
+          value={effectiveConta}
+          disabled={switchingAccount}
+          onChange={(v) => void handleContaChange(v)}
           options={[
-            { value: "all", label: "Qualquer" },
-            ...options.accounts.map((a) => ({
+            {
+              value: "all",
+              label: effectiveBm !== "all" ? "Todas desta BM" : "Qualquer",
+            },
+            ...visibleAccounts.map((a) => ({
               value: a.id,
-              label: `${a.name} (${a.platform.toUpperCase()})`,
+              label: a.accountId
+                ? `${a.name} (${a.accountId})`
+                : `${a.name} (${a.platform.toUpperCase()})`,
             })),
           ]}
         />
@@ -251,7 +389,19 @@ export function ResumoFilterBar({
       {/* Rodapé com "Mais filtros" */}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3 text-xs">
-          {syncMessage && <span className="text-muted">{syncMessage}</span>}
+          {switchingAccount && (
+            <span role="status" className="text-primary">
+              Trocando conta…
+            </span>
+          )}
+          {!switchingAccount && switchError && (
+            <span role="alert" className="text-negative">
+              {switchError}
+            </span>
+          )}
+          {!switchingAccount && !switchError && syncMessage && (
+            <span className="text-muted">{syncMessage}</span>
+          )}
         </div>
 
         <button

@@ -2,10 +2,12 @@ import "server-only";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { resolveResumoFilters, type ResumoPeriod } from "@/lib/data/resumo";
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
+import { loadDashboardMetaHierarchy } from "@/lib/meta/accounts-hierarchy";
 import {
-  loadDashboardAdAccounts,
-  resolveActiveDashboard,
-} from "@/lib/data/active-dashboard";
+  resolveScopedMetaAccounts,
+  type MetaBusinessOption,
+} from "@/lib/meta/portfolio-helpers";
 import {
   loadOrderRoutingContext,
   orderBelongsToDashboard,
@@ -34,6 +36,7 @@ export type MetaFilters = {
   periodo: ResumoPeriod;
   from: string;
   to: string;
+  bm: string;
   conta: string;
   status: "all" | "active" | "paused" | "with_issues";
   produto: string;
@@ -100,7 +103,17 @@ export type MetaTrackedAccountStatus = {
 export type MetaPageData = {
   filters: MetaFilters;
   options: {
-    accounts: { id: string; name: string }[];
+    businesses: MetaBusinessOption[];
+    accounts: {
+      id: string;
+      accountId: string;
+      name: string;
+      businessId: string;
+      businessName: string;
+      selected: boolean;
+    }[];
+    selectedAccountId: string | null;
+    selectedBusinessId: string | null;
     products: string[];
   };
   rowsByLevel: Record<MetaLevel, MetaTableRow[]>;
@@ -139,6 +152,7 @@ export function resolveMetaFilters(
     periodo: base.periodo,
     from: base.from,
     to: base.to,
+    bm: base.bm,
     conta: base.conta,
     status,
     produto: base.produto,
@@ -351,7 +365,13 @@ export async function getMetaPageData(
 ): Promise<MetaPageData> {
   const empty: MetaPageData = {
     filters,
-    options: { accounts: [], products: [] },
+    options: {
+      businesses: [],
+      accounts: [],
+      selectedAccountId: null,
+      selectedBusinessId: null,
+      products: [],
+    },
     rowsByLevel: { accounts: [], campaigns: [], adsets: [], ads: [] },
     lastSyncAt: null,
     metaConnection: {
@@ -365,18 +385,33 @@ export async function getMetaPageData(
 
   const { activeDashboardId, isDefaultDashboard } =
     await resolveActiveDashboard(supabase);
-  const { accounts: dashboardAccounts, notMigrated } =
-    await loadDashboardAdAccounts(supabase, activeDashboardId, isDefaultDashboard);
+  const hierarchy = await loadDashboardMetaHierarchy(
+    supabase,
+    activeDashboardId,
+    isDefaultDashboard,
+  );
 
-  if (notMigrated) return empty;
-  const accounts = dashboardAccounts.filter((a) => a.platform === "meta");
+  if (hierarchy.notMigrated) return empty;
+
+  const scopedMetaRecords = resolveScopedMetaAccounts(
+    hierarchy.accounts,
+    filters.bm,
+    filters.conta,
+  );
+  const accounts = scopedMetaRecords.map((a) => ({
+    id: a.id,
+    name: a.name,
+    platform: a.platform,
+    account_id: a.accountId,
+    status: a.status,
+    last_sync_at: a.lastSyncAt,
+    access_token: a.accessToken,
+  }));
 
   const fromIso = `${filters.from}T00:00:00-03:00`;
   const toIso = `${filters.to}T23:59:59.999-03:00`;
 
-  const validAccountIds = accounts
-    .filter((a) => filters.conta === "all" || a.id === filters.conta)
-    .map((a) => a.id);
+  const validAccountIds = accounts.map((a) => a.id);
 
   const loadMetrics = async () => {
     if (validAccountIds.length === 0) {
@@ -1020,7 +1055,17 @@ export async function getMetaPageData(
   return {
     filters,
     options: {
-      accounts: accounts.map((a) => ({ id: a.id, name: a.name })),
+      businesses: hierarchy.businesses,
+      accounts: hierarchy.accounts.map((a) => ({
+        id: a.id,
+        accountId: a.accountId,
+        name: a.name,
+        businessId: a.businessId,
+        businessName: a.businessName,
+        selected: a.selected,
+      })),
+      selectedAccountId: hierarchy.selectedAccountId,
+      selectedBusinessId: hierarchy.selectedBusinessId,
       products,
     },
     rowsByLevel: {

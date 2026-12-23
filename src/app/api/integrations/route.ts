@@ -5,6 +5,8 @@ import {
   resolveHotmartBasicCandidates,
   verifyHotmartCredentialsLive,
 } from "@/lib/webhooks/hotmart-sync";
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
+import { loadDashboardMetaHierarchy } from "@/lib/meta/accounts-hierarchy";
 
 function maskSecret(val: string | null | undefined): string | null {
   if (!val) return null;
@@ -85,19 +87,50 @@ export async function GET(request: Request) {
     accountsData = (accountsRes.data ?? []) as Record<string, unknown>[];
   }
 
+  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(
+    supabase,
+    dashboardId,
+  );
+  const metaHierarchy = await loadDashboardMetaHierarchy(
+    supabase,
+    activeDashboardId,
+    isDefaultDashboard,
+  );
+
   // Never send raw secrets (access_token, client_secret, hottok) to the client
-  const accounts = accountsData.map((a) => ({
-    id: String(a.id),
-    platform: String(a.platform),
-    account_id: String(a.account_id),
-    name: String(a.name),
-    status: String(a.status),
-    last_sync_at: (a.last_sync_at as string | null) ?? null,
-    profile_name: (a.profile_name as string | null) ?? null,
-    selected: Boolean(a.selected),
-    dashboard_id: (a.dashboard_id as string | null) ?? null,
-    has_token: Boolean(a.access_token),
+  const otherAccounts = accountsData
+    .filter((a) => String(a.platform) !== "meta")
+    .map((a) => ({
+      id: String(a.id),
+      platform: String(a.platform),
+      account_id: String(a.account_id),
+      name: String(a.name),
+      status: String(a.status),
+      last_sync_at: (a.last_sync_at as string | null) ?? null,
+      profile_name: (a.profile_name as string | null) ?? null,
+      selected: Boolean(a.selected),
+      dashboard_id: (a.dashboard_id as string | null) ?? null,
+      has_token: Boolean(a.access_token),
+      business_id: null as string | null,
+      business_name: null as string | null,
+    }));
+
+  const metaAccountsEnriched = metaHierarchy.accounts.map((a) => ({
+    id: a.id,
+    platform: "meta",
+    account_id: a.accountId,
+    name: a.name,
+    status: a.status,
+    last_sync_at: a.lastSyncAt,
+    profile_name: a.profileName,
+    selected: a.selected,
+    dashboard_id: a.dashboardId,
+    has_token: Boolean(a.accessToken),
+    business_id: a.businessId,
+    business_name: a.businessName,
   }));
+
+  const accounts = [...metaAccountsEnriched, ...otherAccounts];
 
   let webhooksData: Record<string, unknown>[] = [];
   if (webhooksRes.error) {
@@ -189,6 +222,7 @@ export async function GET(request: Request) {
 
   return NextResponse.json({
     ok: true,
+    businesses: metaHierarchy.businesses,
     accounts,
     webhooks,
     pixels,

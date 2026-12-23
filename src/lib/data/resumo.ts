@@ -1,10 +1,12 @@
 import "server-only";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
+import { loadDashboardMetaHierarchy } from "@/lib/meta/accounts-hierarchy";
 import {
-  loadDashboardAdAccounts,
-  resolveActiveDashboard,
-} from "@/lib/data/active-dashboard";
+  resolveScopedMetaAccounts,
+  type MetaBusinessOption,
+} from "@/lib/meta/portfolio-helpers";
 import {
   loadOrderRoutingContext,
   orderBelongsToDashboard,
@@ -27,6 +29,7 @@ export type ResumoFilters = {
   periodo: ResumoPeriod;
   from: string; // yyyy-mm-dd
   to: string; // yyyy-mm-dd
+  bm: string; // "all" | business_id | "personal"
   conta: string; // "all" | ad_accounts.id
   fonte: string; // "all" | utm_source
   plataforma: string; // "all" | checkout platform
@@ -69,7 +72,18 @@ export type ApprovalItem = {
 export type ResumoData = {
   hasAnyData: boolean;
   filterOptions: {
-    accounts: { id: string; name: string; platform: string }[];
+    businesses: MetaBusinessOption[];
+    accounts: {
+      id: string;
+      accountId?: string;
+      name: string;
+      platform: string;
+      businessId?: string;
+      businessName?: string;
+      selected?: boolean;
+    }[];
+    selectedAccountId?: string | null;
+    selectedBusinessId?: string | null;
     sources: string[];
     platforms: string[];
     products: string[];
@@ -173,6 +187,7 @@ export function resolveResumoFilters(
     periodo,
     from,
     to,
+    bm: str("bm"),
     conta: str("conta"),
     fonte: str("fonte"),
     plataforma: str("plataforma"),
@@ -183,7 +198,10 @@ export function resolveResumoFilters(
 const safeDiv = (a: number, b: number) => (b === 0 ? 0 : a / b);
 
 function createEmptyResumo(
-  accounts: { id: string; name: string; platform: string }[] = [],
+  accounts: ResumoData["filterOptions"]["accounts"] = [],
+  businesses: MetaBusinessOption[] = [],
+  selectedAccountId: string | null = null,
+  selectedBusinessId: string | null = null,
 ): ResumoData {
   const hours = Array.from({ length: 24 }, (_, h) => ({
     hour: `${String(h).padStart(2, "0")}:00`,
@@ -201,7 +219,10 @@ function createEmptyResumo(
   return {
     hasAnyData: false,
     filterOptions: {
+      businesses,
       accounts,
+      selectedAccountId,
+      selectedBusinessId,
       sources: [],
       platforms: ["hotmart", "kiwify", "kirvano", "cakto", "mercadopago"],
       products: [],
@@ -301,30 +322,53 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
 
   const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(supabase);
 
-  const [{ accounts, notMigrated }, taxesRes] = await Promise.all([
-    loadDashboardAdAccounts(supabase, activeDashboardId, isDefaultDashboard),
-    supabase
-      .from("taxes_expenses")
-      .select("type,value_type,value,active")
-      .eq("active", true),
-  ]);
+  const [{ businesses, accounts: metaAccounts, selectedAccountId, selectedBusinessId, otherPlatformAccounts, notMigrated }, taxesRes] =
+    await Promise.all([
+      loadDashboardMetaHierarchy(supabase, activeDashboardId, isDefaultDashboard),
+      supabase
+        .from("taxes_expenses")
+        .select("type,value_type,value,active")
+        .eq("active", true),
+    ]);
 
   if (notMigrated) {
     return createEmptyResumo();
   }
 
-  const accountOptions = accounts.map((a) => ({
-    id: a.id,
-    name: a.name,
-    platform: a.platform,
-  }));
+  const accountOptions: ResumoData["filterOptions"]["accounts"] = [
+    ...metaAccounts.map((a) => ({
+      id: a.id,
+      accountId: a.accountId,
+      name: a.name,
+      platform: "meta",
+      businessId: a.businessId,
+      businessName: a.businessName,
+      selected: a.selected,
+    })),
+    ...otherPlatformAccounts.map((a) => ({
+      id: a.id,
+      accountId: a.account_id,
+      name: a.name,
+      platform: a.platform,
+    })),
+  ];
 
-  // Respect both the active dashboard's selected accounts AND the traffic source filter
+  // Respect both the active dashboard's BM/account scope AND the traffic source filter
   const isMetaSource =
     filters.fonte === "all" || /^(fb|meta|facebook|ig|instagram)$/i.test(filters.fonte);
-  const validAccountIds = accounts
-    .filter((a) => isMetaSource && (filters.conta === "all" || a.id === filters.conta))
-    .map((a) => a.id);
+  const scopedMetaAccounts = resolveScopedMetaAccounts(
+    metaAccounts,
+    filters.bm,
+    filters.conta,
+  );
+  const validAccountIds = isMetaSource
+    ? [
+        ...scopedMetaAccounts.map((a) => a.id),
+        ...otherPlatformAccounts
+          .filter((a) => filters.conta === "all" || a.id === filters.conta)
+          .map((a) => a.id),
+      ]
+    : [];
 
   const metaPromise =
     validAccountIds.length === 0
@@ -374,7 +418,7 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
   }
 
   if (metaRes.error?.code === "42P01" || ordersRes.error?.code === "42P01") {
-    return createEmptyResumo(accountOptions);
+    return createEmptyResumo(accountOptions, businesses, selectedAccountId, selectedBusinessId);
   }
 
   const metaRows = (metaRes.data ?? []) as MetaMetricRow[];
@@ -410,7 +454,7 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
   );
 
   const taxes = (taxesRes.data ?? []) as TaxExpenseRow[];
-  const empty = createEmptyResumo(accountOptions);
+  const empty = createEmptyResumo(accountOptions, businesses, selectedAccountId, selectedBusinessId);
 
   const sourcesSet = new Set<string>();
   const productsSet = new Set<string>();
@@ -684,7 +728,10 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
   return {
     hasAnyData: true,
     filterOptions: {
+      businesses,
       accounts: accountOptions,
+      selectedAccountId,
+      selectedBusinessId,
       sources: Array.from(sourcesSet).sort(),
       platforms: ["hotmart", "kiwify", "kirvano", "cakto", "mercadopago"],
       products: Array.from(productsSet).sort(),

@@ -75,18 +75,33 @@ export async function POST(request: Request) {
     const { data: existing } = await existingQuery.maybeSingle();
 
     if (existing) {
-      const { error } = await supabase
+      const updWithBiz = await supabase
         .from("ad_accounts")
         .update({
           name: accName,
           access_token: accessToken,
           profile_name: profileName,
           status: accStatus,
+          business_id: acc.businessId,
+          business_name: acc.businessName,
         })
         .eq("id", existing.id);
-      if (!error) savedCount += 1;
+      if (!updWithBiz.error) {
+        savedCount += 1;
+      } else {
+        const { error } = await supabase
+          .from("ad_accounts")
+          .update({
+            name: accName,
+            access_token: accessToken,
+            profile_name: profileName,
+            status: accStatus,
+          })
+          .eq("id", existing.id);
+        if (!error) savedCount += 1;
+      }
     } else {
-      const { error } = await supabase.from("ad_accounts").insert({
+      const insWithBiz = await supabase.from("ad_accounts").insert({
         user_id: user.id,
         platform: "meta",
         account_id: extId,
@@ -96,26 +111,44 @@ export async function POST(request: Request) {
         dashboard_id: dashboardId,
         selected: false,
         status: accStatus,
+        business_id: acc.businessId,
+        business_name: acc.businessName,
       });
 
-      if (error) {
-        // Fallback if migration 005 isn't applied yet and unique constraint is on (user_id, platform, account_id)
-        const { error: upErr } = await supabase.from("ad_accounts").upsert(
-          {
-            user_id: user.id,
-            platform: "meta",
-            account_id: extId,
-            name: accName,
-            access_token: accessToken,
-            profile_name: profileName,
-            dashboard_id: dashboardId,
-            status: accStatus,
-          },
-          { onConflict: "user_id,platform,account_id" },
-        );
-        if (!upErr) savedCount += 1;
-      } else {
+      if (!insWithBiz.error) {
         savedCount += 1;
+      } else {
+        const { error } = await supabase.from("ad_accounts").insert({
+          user_id: user.id,
+          platform: "meta",
+          account_id: extId,
+          name: accName,
+          access_token: accessToken,
+          profile_name: profileName,
+          dashboard_id: dashboardId,
+          selected: false,
+          status: accStatus,
+        });
+
+        if (error) {
+          // Fallback if migration 005 isn't applied yet and unique constraint is on (user_id, platform, account_id)
+          const { error: upErr } = await supabase.from("ad_accounts").upsert(
+            {
+              user_id: user.id,
+              platform: "meta",
+              account_id: extId,
+              name: accName,
+              access_token: accessToken,
+              profile_name: profileName,
+              dashboard_id: dashboardId,
+              status: accStatus,
+            },
+            { onConflict: "user_id,platform,account_id" },
+          );
+          if (!upErr) savedCount += 1;
+        } else {
+          savedCount += 1;
+        }
       }
     }
   }

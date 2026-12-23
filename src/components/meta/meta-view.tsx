@@ -187,6 +187,7 @@ export function MetaView({ data }: { data: MetaPageData }) {
   const dropdownRef = useRef<HTMLDivElement | null>(null);
 
   const [discovering, setDiscovering] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
   const [discoverNotice, setDiscoverNotice] = useState<{
     ok: boolean;
     text: string;
@@ -241,6 +242,8 @@ export function MetaView({ data }: { data: MetaPageData }) {
           advancedSettings.defaultStatus !== "all"
         ) {
           params.set("status", "all");
+        } else if (k === "bm" && v === "all") {
+          params.set("bm", "all");
         } else if (!v || v === "all") {
           params.delete(k);
         } else {
@@ -256,6 +259,112 @@ export function MetaView({ data }: { data: MetaPageData }) {
     },
     [router, searchParams, advancedSettings.defaultStatus],
   );
+
+  const hasExplicitBmParam = searchParams.has("bm");
+  const activeSelectedAccount = useMemo(() => {
+    if (data.filters.conta !== "all") {
+      return data.options.accounts.find((a) => a.id === data.filters.conta) ?? null;
+    }
+    return (
+      data.options.accounts.find((a) => a.id === data.options.selectedAccountId) ??
+      null
+    );
+  }, [
+    data.filters.conta,
+    data.options.accounts,
+    data.options.selectedAccountId,
+  ]);
+
+  const effectiveBm =
+    data.filters.bm !== "all"
+      ? data.filters.bm
+      : hasExplicitBmParam
+        ? "all"
+        : activeSelectedAccount?.businessId ??
+          data.options.selectedBusinessId ??
+          "all";
+
+  const effectiveConta =
+    data.filters.conta !== "all"
+      ? data.filters.conta
+      : data.filters.bm !== "all"
+        ? "all"
+        : hasExplicitBmParam
+          ? "all"
+          : data.options.selectedAccountId ?? "all";
+
+  const visibleAccountsForBm = useMemo(() => {
+    if (effectiveBm === "all") return data.options.accounts;
+    return data.options.accounts.filter((a) => a.businessId === effectiveBm);
+  }, [data.options.accounts, effectiveBm]);
+
+  async function persistMetaAccountSelection(accountId: string) {
+    setSwitchingAccount(true);
+    setDiscoverNotice(null);
+    try {
+      const res = await fetch("/api/meta/select-account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dashboard_id: current?.id ?? null,
+          account_id: accountId,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        setDiscoverNotice({
+          ok: false,
+          text: json.error ?? "Não foi possível selecionar esta conta Meta.",
+        });
+      }
+    } catch {
+      setDiscoverNotice({
+        ok: false,
+        text: "Falha de rede ao trocar a conta Meta.",
+      });
+    } finally {
+      setSwitchingAccount(false);
+    }
+  }
+
+  async function handleBmChange(nextBm: string) {
+    if (nextBm === "all") {
+      updateParams({ bm: "all", conta: "all" });
+      return;
+    }
+    const bmAccounts = data.options.accounts.filter(
+      (a) => a.businessId === nextBm,
+    );
+    if (bmAccounts.length === 1) {
+      const only = bmAccounts[0];
+      await persistMetaAccountSelection(only.id);
+      updateParams({ bm: nextBm, conta: only.id });
+      await refresh();
+      return;
+    }
+    updateParams({ bm: nextBm, conta: "all" });
+  }
+
+  async function handleContaChange(nextConta: string) {
+    if (nextConta === "all") {
+      updateParams({
+        bm: effectiveBm !== "all" ? effectiveBm : "all",
+        conta: "all",
+      });
+      return;
+    }
+    const target = data.options.accounts.find((a) => a.id === nextConta);
+    if (target) {
+      await persistMetaAccountSelection(target.id);
+      updateParams({ bm: target.businessId, conta: target.id });
+      await refresh();
+    } else {
+      updateParams({ conta: nextConta });
+    }
+  }
 
   const entityLabels = getMetaEntityLabels(tab);
 
@@ -1207,9 +1316,9 @@ export function MetaView({ data }: { data: MetaPageData }) {
         </div>
       )}
 
-      {/* 4. 5-Column Filter Bar (Exact UTMfy layout from Anexos 4–6) */}
+      {/* 4. 6-Column Filter Bar (UTMfy layout + Portfólio BM -> Conta de Anúncio cascade) */}
       <div className="space-y-2.5 pt-1">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
           {/* Col 1: Name filter */}
           <div>
             <label
@@ -1282,7 +1391,40 @@ export function MetaView({ data }: { data: MetaPageData }) {
             </div>
           </div>
 
-          {/* Col 4: Conta de Anúncio */}
+          {/* Col 4: Portfólio Empresarial (BM) */}
+          <div>
+            <label
+              htmlFor="meta-bm"
+              className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-[#c5d0e4]"
+            >
+              Portfólio (BM)
+              <span
+                title="Selecione a BM para listar suas contas de anúncio ao lado"
+                className="inline-flex text-[#9aa8c3]"
+              >
+                <Info className="size-3" />
+              </span>
+            </label>
+            <div className="relative">
+              <select
+                id="meta-bm"
+                value={effectiveBm}
+                disabled={switchingAccount}
+                onChange={(e) => void handleBmChange(e.target.value)}
+                className="h-9 w-full cursor-pointer appearance-none rounded-md border border-[#32405e] bg-[#1e273a] px-3 pr-8 text-xs text-white outline-none transition-colors focus:border-[#0066ff] disabled:opacity-60"
+              >
+                <option value="all">Qualquer BM</option>
+                {data.options.businesses.map((bm) => (
+                  <option key={bm.id} value={bm.id}>
+                    {bm.name} ({bm.accountCount})
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="pointer-events-none absolute top-1/2 right-2.5 size-3.5 -translate-y-1/2 text-[#9aa8c3]" />
+            </div>
+          </div>
+
+          {/* Col 5: Conta de Anúncio */}
           <div>
             <label
               htmlFor="meta-account"
@@ -1293,14 +1435,17 @@ export function MetaView({ data }: { data: MetaPageData }) {
             <div className="relative">
               <select
                 id="meta-account"
-                value={data.filters.conta}
-                onChange={(e) => updateParams({ conta: e.target.value })}
-                className="h-9 w-full cursor-pointer appearance-none rounded-md border border-[#32405e] bg-[#1e273a] px-3 pr-8 text-xs text-white outline-none transition-colors focus:border-[#0066ff]"
+                value={effectiveConta}
+                disabled={switchingAccount}
+                onChange={(e) => void handleContaChange(e.target.value)}
+                className="h-9 w-full cursor-pointer appearance-none rounded-md border border-[#32405e] bg-[#1e273a] px-3 pr-8 text-xs text-white outline-none transition-colors focus:border-[#0066ff] disabled:opacity-60"
               >
-                <option value="all">Qualquer</option>
-                {data.options.accounts.map((a) => (
+                <option value="all">
+                  {effectiveBm !== "all" ? "Todas desta BM" : "Qualquer"}
+                </option>
+                {visibleAccountsForBm.map((a) => (
                   <option key={a.id} value={a.id}>
-                    {a.name}
+                    {a.name} ({a.accountId})
                   </option>
                 ))}
               </select>

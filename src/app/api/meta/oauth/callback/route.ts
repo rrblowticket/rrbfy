@@ -106,6 +106,8 @@ export async function GET(request: Request) {
     extId: string,
     name: string,
     status: string,
+    businessId: string | null,
+    businessName: string | null,
   ) => {
     let existingQuery = db
       .from("ad_accounts")
@@ -121,7 +123,20 @@ export async function GET(request: Request) {
     const { data: existing } = await existingQuery.maybeSingle();
 
     if (existing) {
-      const { error } = await db
+      const updRes = await db
+        .from("ad_accounts")
+        .update({
+          name,
+          access_token: accessToken,
+          profile_name: me.name ?? null,
+          token_expires_at: expiresAt,
+          status,
+          business_id: businessId,
+          business_name: businessName,
+        })
+        .eq("id", existing.id);
+      if (!updRes.error) return null;
+      const retry = await db
         .from("ad_accounts")
         .update({
           name,
@@ -131,8 +146,24 @@ export async function GET(request: Request) {
           status,
         })
         .eq("id", existing.id);
-      if (!error) return null;
+      if (!retry.error) return null;
     }
+
+    const insWithBiz = await db.from("ad_accounts").insert({
+      user_id: uid,
+      platform: "meta",
+      account_id: extId,
+      name,
+      access_token: accessToken,
+      profile_name: me.name ?? null,
+      dashboard_id: dashboardId,
+      token_expires_at: expiresAt,
+      selected: false,
+      status,
+      business_id: businessId,
+      business_name: businessName,
+    });
+    if (!insWithBiz.error) return null;
 
     const { error: insErr } = await db.from("ad_accounts").insert({
       user_id: uid,
@@ -170,13 +201,22 @@ export async function GET(request: Request) {
     const accName = acc.name;
     const accStatus = acc.status;
 
-    let err = await trySaveWith(admin, extId, accName, accStatus);
+    let err = await trySaveWith(
+      admin,
+      extId,
+      accName,
+      accStatus,
+      acc.businessId,
+      acc.businessName,
+    );
     if (err && sessionUser && sessionUser.id === uid) {
       err = await trySaveWith(
         sessionClient as unknown as ReturnType<typeof createAdminClient>,
         extId,
         accName,
         accStatus,
+        acc.businessId,
+        acc.businessName,
       );
     }
 

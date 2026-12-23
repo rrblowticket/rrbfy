@@ -35,6 +35,13 @@ import type { AdUtmAuditItem } from "@/lib/tracking/meta-ad-utm-audit";
 const META_UTM_TEMPLATE =
   "utm_source=FB&utm_campaign={{campaign.name}}|{{campaign.id}}&utm_medium={{adset.name}}|{{adset.id}}&utm_content={{ad.name}}|{{ad.id}}&utm_term={{placement}}";
 
+type MetaBusinessItem = {
+  id: string;
+  name: string;
+  isPersonal: boolean;
+  accountCount: number;
+};
+
 type AdAccountItem = {
   id: string;
   platform: string;
@@ -46,6 +53,8 @@ type AdAccountItem = {
   selected: boolean;
   dashboard_id: string | null;
   has_token: boolean;
+  business_id?: string | null;
+  business_name?: string | null;
 };
 
 type WebhookItem = {
@@ -162,6 +171,8 @@ function DashboardIntegrationsWizard() {
   const [utmsConfirmed, setUtmsConfirmed] = useState(false);
 
   const [accounts, setAccounts] = useState<AdAccountItem[]>([]);
+  const [businesses, setBusinesses] = useState<MetaBusinessItem[]>([]);
+  const [selectedBmId, setSelectedBmId] = useState<string>("");
   const [savingAccount, setSavingAccount] = useState(false);
   const [refreshingAccounts, setRefreshingAccounts] = useState(false);
   const [metaRefreshFeedback, setMetaRefreshFeedback] = useState<{
@@ -172,6 +183,17 @@ function DashboardIntegrationsWizard() {
   const metaAccounts = accounts.filter((account) => account.platform === "meta");
   const selectedMetaAccounts = metaAccounts.filter((account) => account.selected);
   const trackedAccountId = selectedMetaAccounts.length === 1 ? selectedMetaAccounts[0].id : "";
+  const activeBmId =
+    selectedBmId ||
+    selectedMetaAccounts[0]?.business_id ||
+    businesses[0]?.id ||
+    "all";
+  const bmFilteredMetaAccounts =
+    activeBmId === "all"
+      ? metaAccounts
+      : metaAccounts.filter(
+          (account) => (account.business_id || "personal") === activeBmId,
+        );
   const [webhooks, setWebhooks] = useState<WebhookItem[]>([]);
   const [pixels, setPixels] = useState<PixelConfigItem[]>([]);
   const [sharedHotmart, setSharedHotmart] = useState<SharedHotmartInfo | null>(null);
@@ -231,6 +253,7 @@ function DashboardIntegrationsWizard() {
       );
       const json = (await res.json()) as {
         ok?: boolean;
+        businesses?: MetaBusinessItem[];
         accounts?: AdAccountItem[];
         webhooks?: WebhookItem[];
         pixels?: PixelConfigItem[];
@@ -238,6 +261,7 @@ function DashboardIntegrationsWizard() {
         sharedHotmart?: SharedHotmartInfo;
       };
       if (json.ok) {
+        setBusinesses(json.businesses ?? []);
         setAccounts(json.accounts ?? []);
         setWebhooks(json.webhooks ?? []);
         setPixels(json.pixels ?? []);
@@ -277,6 +301,7 @@ function DashboardIntegrationsWizard() {
       .then(
         (json: {
           ok?: boolean;
+          businesses?: MetaBusinessItem[];
           accounts?: AdAccountItem[];
           webhooks?: WebhookItem[];
           pixels?: PixelConfigItem[];
@@ -285,6 +310,7 @@ function DashboardIntegrationsWizard() {
         }) => {
           if (cancelled) return;
           if (json.ok) {
+            setBusinesses(json.businesses ?? []);
             setAccounts(json.accounts ?? []);
             setWebhooks(json.webhooks ?? []);
             setPixels(json.pixels ?? []);
@@ -390,25 +416,35 @@ function DashboardIntegrationsWizard() {
     setSavingAccount(true);
     setAccountError(null);
     try {
-      const res = await fetch("/api/integrations", {
+      const res = await fetch("/api/meta/select-account", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          action: "select_ad_account",
           dashboard_id: current.id,
-          id,
+          account_id: id,
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: string };
+      const json = (await res.json()) as {
+        ok?: boolean;
+        id?: string;
+        error?: string;
+      };
       if (!res.ok || !json.ok) {
         throw new Error(json.error ?? "Não foi possível salvar a conta de anúncios.");
       }
+      const nextId = json.id || id;
       setAccounts((previous) =>
         previous.map((account) =>
-          account.platform === "meta" ? { ...account, selected: account.id === id } : account,
+          account.platform === "meta"
+            ? { ...account, selected: account.id === nextId || account.id === id }
+            : account,
         ),
       );
-      setDiagAccountId(id);
+      const picked = metaAccounts.find((a) => a.id === id || a.id === nextId);
+      if (picked?.business_id) {
+        setSelectedBmId(picked.business_id);
+      }
+      setDiagAccountId(nextId);
     } catch (error) {
       setAccountError(error instanceof Error ? error.message : "Erro ao salvar a conta de anúncios.");
     } finally {
@@ -918,96 +954,169 @@ function DashboardIntegrationsWizard() {
                 </p>
               </div>
             ) : (
-              <div className="space-y-4">
-                <div className="space-y-2">
-                  <label htmlFor="meta-tracked-account" className="block text-sm font-medium text-fg">
-                    Conta de anúncios a rastrear neste dashboard
-                  </label>
-                  <select
-                    id="meta-tracked-account"
-                    className="input w-full max-w-lg"
-                    value={trackedAccountId}
-                    disabled={loading || savingAccount}
-                    onChange={(event) => void selectTrackedAccount(event.target.value)}
-                  >
-                    <option value="" disabled>Selecione uma conta</option>
-                    {metaAccounts.map((account) => (
-                      <option key={account.id} value={account.id}>
-                        {account.name} · ID {account.account_id}
+              <div className="space-y-5">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label htmlFor="meta-tracked-bm" className="block text-sm font-medium text-fg">
+                      1. Portfólio Empresarial (BM)
+                    </label>
+                    <select
+                      id="meta-tracked-bm"
+                      className="input w-full"
+                      value={activeBmId}
+                      disabled={loading || savingAccount}
+                      onChange={(event) => {
+                        const nextBm = event.target.value;
+                        setSelectedBmId(nextBm);
+                        const matching =
+                          nextBm === "all"
+                            ? metaAccounts
+                            : metaAccounts.filter(
+                                (a) => (a.business_id || "personal") === nextBm,
+                              );
+                        if (matching.length === 1) {
+                          void selectTrackedAccount(matching[0].id);
+                        }
+                      }}
+                    >
+                      <option value="all">
+                        Todos os portfólios ({metaAccounts.length})
                       </option>
-                    ))}
-                  </select>
-                  {selectedMetaAccounts.length > 1 && (
-                    <p className="text-xs text-muted">
-                      Há várias contas marcadas. Escolha uma para retomar a sincronização da Meta.
-                    </p>
-                  )}
-                  {savingAccount && <p role="status" className="text-xs text-muted">Salvando seleção…</p>}
-                  {accountError && <p role="alert" className="text-xs text-negative">{accountError}</p>}
+                      {businesses.map((bm) => (
+                        <option key={bm.id} value={bm.id}>
+                          {bm.name} ({bm.accountCount})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="meta-tracked-account" className="block text-sm font-medium text-fg">
+                      2. Conta de Anúncios
+                    </label>
+                    <select
+                      id="meta-tracked-account"
+                      className="input w-full"
+                      value={
+                        bmFilteredMetaAccounts.some((a) => a.id === trackedAccountId)
+                          ? trackedAccountId
+                          : ""
+                      }
+                      disabled={loading || savingAccount || bmFilteredMetaAccounts.length === 0}
+                      onChange={(event) => void selectTrackedAccount(event.target.value)}
+                    >
+                      <option value="" disabled>
+                        {bmFilteredMetaAccounts.length === 0
+                          ? "Nenhuma conta nesta BM"
+                          : "Selecione uma conta"}
+                      </option>
+                      {bmFilteredMetaAccounts.map((account) => (
+                        <option key={account.id} value={account.id}>
+                          {account.name} · ID {account.account_id}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
+
+                {selectedMetaAccounts.length > 1 && (
+                  <p className="text-xs text-muted">
+                    Há várias contas marcadas. Escolha uma para retomar a sincronização da Meta.
+                  </p>
+                )}
+                {savingAccount && <p role="status" className="text-xs text-muted">Salvando seleção…</p>}
+                {accountError && <p role="alert" className="text-xs text-negative">{accountError}</p>}
+
                 {Object.entries(
                   metaAccounts.reduce<Record<string, AdAccountItem[]>>((acc, item) => {
-                    const group = item.profile_name || "Perfil Meta Conectado";
+                    const group =
+                      item.business_name ||
+                      item.profile_name ||
+                      "Sua conta (Pessoal)";
                     if (!acc[group]) acc[group] = [];
                     acc[group].push(item);
                     return acc;
                   }, {}),
-                ).map(([profileName, groupAccounts]) => {
-                  return (
-                    <div
-                      key={profileName}
-                      className="overflow-hidden rounded-xl border border-line bg-elevated/25"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-elevated/50 px-4 py-3">
-                        <span className="text-sm font-semibold text-fg">
-                          {profileName}{" "}
-                          <span className="metric text-xs font-normal text-muted">
-                            ({groupAccounts.length})
+                )
+                  .sort(([a], [b]) => a.localeCompare(b, "pt-BR"))
+                  .map(([bmName, groupAccounts]) => {
+                    return (
+                      <div
+                        key={bmName}
+                        className="overflow-hidden rounded-xl border border-line bg-elevated/25"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-elevated/50 px-4 py-3">
+                          <span className="text-sm font-semibold text-fg">
+                            {bmName}{" "}
+                            <span className="metric text-xs font-normal text-muted">
+                              ({groupAccounts.length}{" "}
+                              {groupAccounts.length === 1 ? "conta" : "contas"})
+                            </span>
                           </span>
-                        </span>
-                      </div>
+                        </div>
 
-                      <div className="divide-y divide-line">
-                        {groupAccounts.map((acc) => (
-                          <div
-                            key={acc.id}
-                            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-elevated/30"
-                          >
-                            <div className="min-w-0">
-                              <p className="truncate text-sm font-medium text-fg">
-                                {acc.name}
-                              </p>
-                              <p className="metric mt-0.5 text-xs text-muted">
-                                status:{" "}
-                                <span
-                                  className={
-                                    acc.status === "active"
-                                      ? "text-positive"
-                                      : "text-chart-amber"
-                                  }
-                                >
-                                  {acc.status === "active" ? "Ativa" : "Pausada"}
-                                </span>{" "}
-                                · ID {acc.account_id}
-                              </p>
-                            </div>
-                            <div className="flex items-center gap-3">
-                              <button
-                                type="button"
-                                disabled={loading || savingAccount}
-                                onClick={() => deleteItem("account", acc.id)}
-                                aria-label={`Remover ${acc.name}`}
-                                className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
+                        <div className="divide-y divide-line">
+                          {groupAccounts.map((acc) => {
+                            const isSelected = Boolean(acc.selected);
+                            return (
+                              <div
+                                key={acc.id}
+                                className={cn(
+                                  "flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-elevated/30",
+                                  isSelected && "bg-primary/5",
+                                )}
                               >
-                                <Trash2 className="size-4" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                                <div className="min-w-0">
+                                  <p className="truncate text-sm font-medium text-fg">
+                                    {acc.name}
+                                  </p>
+                                  <p className="metric mt-0.5 text-xs text-muted">
+                                    status:{" "}
+                                    <span
+                                      className={
+                                        acc.status === "active"
+                                          ? "text-positive"
+                                          : "text-chart-amber"
+                                      }
+                                    >
+                                      {acc.status === "active" ? "Ativa" : "Pausada"}
+                                    </span>{" "}
+                                    · ID {acc.account_id}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-2.5">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant={isSelected ? "primary" : "secondary"}
+                                    disabled={loading || savingAccount || isSelected}
+                                    onClick={() => void selectTrackedAccount(acc.id)}
+                                  >
+                                    {isSelected ? (
+                                      <>
+                                        <Check className="size-3.5" /> Selecionada
+                                      </>
+                                    ) : (
+                                      "Selecionar"
+                                    )}
+                                  </Button>
+                                  <button
+                                    type="button"
+                                    disabled={loading || savingAccount}
+                                    onClick={() => deleteItem("account", acc.id)}
+                                    aria-label={`Remover ${acc.name}`}
+                                    className="grid size-8 place-items-center rounded-lg text-muted hover:bg-negative/10 hover:text-negative"
+                                  >
+                                    <Trash2 className="size-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
               </div>
             )}
 

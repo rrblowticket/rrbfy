@@ -14,6 +14,12 @@ import {
   parseStoredMetaAdvanced,
   parseStoredMetaColumns,
 } from "@/components/meta/meta-columns-config";
+import {
+  buildMetaPortfolioOptions,
+  PERSONAL_BM_ID,
+  resolveScopedMetaAccounts,
+  type MetaAccountOption,
+} from "@/lib/meta/portfolio-helpers";
 
 test("01. mapMetaAccountStatusLabel e isRestrictedOperationalStatus classificam status da Meta corretamente", () => {
   assert.deepEqual(mapMetaAccountStatusLabel(1), {
@@ -197,9 +203,106 @@ test("03. Todas as rotas e helpers Meta (incluindo refresh-accounts) permanecem 
   for (const rel of scanDirs) walk(path.join(root, rel));
   assert.deepEqual(violations, []);
 
-  const refreshRoute = path.join(
-    root,
+  for (const required of [
+    "src/lib/meta/portfolio-helpers.ts",
+    "src/lib/meta/accounts-hierarchy.ts",
     "src/app/api/meta/refresh-accounts/route.ts",
+    "src/app/api/meta/portfolios/route.ts",
+    "src/app/api/meta/select-account/route.ts",
+  ]) {
+    assert.equal(fs.existsSync(path.join(root, required)), true, `Missing ${required}`);
+  }
+});
+
+test("04. buildMetaPortfolioOptions agrupa múltiplas BMs + conta pessoal por último e resolveScopedMetaAccounts filtra corretamente", () => {
+  const sample: MetaAccountOption[] = [
+    {
+      id: "uuid-iab2",
+      accountId: "2221194491842853",
+      name: "IAB2",
+      platform: "meta",
+      status: "active",
+      selected: false,
+      businessId: "bm-iab",
+      businessName: "iab.fapegma",
+      lastSyncAt: null,
+      profileName: "Roberto R Barros",
+    },
+    {
+      id: "uuid-iab",
+      accountId: "2249948599167428",
+      name: "IAB",
+      platform: "meta",
+      status: "active",
+      selected: true,
+      businessId: "bm-iab",
+      businessName: "iab.fapegma",
+      lastSyncAt: null,
+      profileName: "Roberto R Barros",
+    },
+    {
+      id: "uuid-pepita",
+      accountId: "9999999999",
+      name: "Pepita 01",
+      platform: "meta",
+      status: "active",
+      selected: false,
+      businessId: "bm-pepita",
+      businessName: "Pepita Car",
+      lastSyncAt: null,
+      profileName: "Roberto R Barros",
+    },
+    {
+      id: "uuid-personal",
+      accountId: "1111111111",
+      name: "Conta Pessoal",
+      platform: "meta",
+      status: "active",
+      selected: false,
+      businessId: PERSONAL_BM_ID,
+      businessName: "Roberto R Barros (Sua conta)",
+      lastSyncAt: null,
+      profileName: "Roberto R Barros",
+    },
+  ];
+
+  const grouped = buildMetaPortfolioOptions(sample, [
+    { id: "bm-empty", name: "BM INFOR BK2", isPersonal: false },
+  ]);
+
+  assert.deepEqual(
+    grouped.businesses.map((b) => [b.name, b.accountCount, b.isPersonal]),
+    [
+      ["BM INFOR BK2", 0, false],
+      ["iab.fapegma", 2, false],
+      ["Pepita Car", 1, false],
+      ["Roberto R Barros (Sua conta)", 1, true],
+    ],
   );
-  assert.equal(fs.existsSync(refreshRoute), true);
+  assert.deepEqual(
+    grouped.accounts.map((a) => a.name),
+    ["Conta Pessoal", "IAB", "IAB2", "Pepita 01"],
+  );
+
+  // Default (bm=all, conta=all) returns only selected account
+  assert.deepEqual(
+    resolveScopedMetaAccounts(grouped.accounts, "all", "all").map((a) => a.id),
+    ["uuid-iab"],
+  );
+  // BM filter returns all accounts in that BM
+  assert.deepEqual(
+    resolveScopedMetaAccounts(grouped.accounts, "bm-iab", "all").map((a) => a.name),
+    ["IAB", "IAB2"],
+  );
+  // Explicit account filter overrides BM and selected flag
+  assert.deepEqual(
+    resolveScopedMetaAccounts(grouped.accounts, "bm-iab", "uuid-iab2").map((a) => a.name),
+    ["IAB2"],
+  );
+  // Fallback when none selected returns first account
+  const noneSelected = grouped.accounts.map((a) => ({ ...a, selected: false }));
+  assert.deepEqual(
+    resolveScopedMetaAccounts(noneSelected, "all", "all").map((a) => a.name),
+    ["Conta Pessoal"],
+  );
 });
