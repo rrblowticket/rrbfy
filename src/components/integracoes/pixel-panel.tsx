@@ -90,6 +90,7 @@ export function PixelPanel({
   const [purchaseSendMode, setPurchaseSendMode] = useState("approved_only");
   const [purchaseValueMode, setPurchaseValueMode] = useState("sale_value");
   const [productName, setProductName] = useState("");
+  const [testEventCode, setTestEventCode] = useState("");
   const [deliveryMethod, setDeliveryMethod] = useState<"browser" | "server" | "both">("both");
 
   // Generated Pixel Script modal
@@ -115,6 +116,7 @@ export function PixelPanel({
     setPurchaseSendMode("approved_only");
     setPurchaseValueMode("sale_value");
     setProductName("");
+    setTestEventCode("");
     setDeliveryMethod("both");
     setDrawerOpen(true);
   }
@@ -150,6 +152,7 @@ export function PixelPanel({
     setPurchaseSendMode(p.purchase_send_mode || "approved_only");
     setPurchaseValueMode(p.purchase_value_mode || "sale_value");
     setProductName(p.product_name ?? "");
+    setTestEventCode(p.test_event_code ?? "");
     setDeliveryMethod(p.delivery_method || "both");
     setDrawerOpen(true);
   }
@@ -224,6 +227,7 @@ export function PixelPanel({
           tokenInput.trim() || list.find((p) => p.token)?.token || "",
         nickname: list[0]?.nickname || nicknameInput.trim() || "",
         product_name: productName.trim() || null,
+        test_event_code: testEventCode.trim() || null,
         delivery_method: deliveryMethod,
         dashboard_id: dashboardId,
         lead_enabled: leadEnabled,
@@ -316,6 +320,7 @@ export function PixelPanel({
                         ID Meta: {p.pixel_id} · Tipo: Meta · Produto:{" "}
                         {p.product_name || "Qualquer"} · CAPI:{" "}
                         {p.has_access_token ? p.access_token_masked : "Não informado"}
+                        {p.test_event_code ? ` · Teste: ${p.test_event_code}` : ""}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -452,6 +457,17 @@ export function PixelPanel({
                     placeholder="Apelido para identificar o Pixel"
                     value={nicknameInput}
                     onChange={(e) => setNicknameInput(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="label">
+                    Código de Evento de Teste CAPI (opcional — aba Eventos de Teste da Meta)
+                  </label>
+                  <input
+                    className="input font-mono text-xs"
+                    placeholder="Ex.: TEST98552 (remova após testar)"
+                    value={testEventCode}
+                    onChange={(e) => setTestEventCode(e.target.value)}
                   />
                 </div>
                 <div className="flex justify-end">

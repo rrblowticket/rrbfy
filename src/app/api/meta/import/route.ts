@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import { parseImportedMetaStatus } from "@/lib/meta/ad-status";
 
 export type ImportedMetaRow = {
   date: string;
@@ -100,9 +101,7 @@ export async function POST(request: Request) {
       adset_name: adsetName,
       ad_id: `csv_${adName.toLowerCase().replace(/\s+/g, "_").slice(0, 48)}`,
       ad_name: adName,
-      status: r.status.toUpperCase().includes("PAUS") || r.status.toLowerCase().includes("inativ")
-        ? "PAUSED"
-        : "ACTIVE",
+      status: parseImportedMetaStatus(r.status),
       budget: Number(r.budget || 0),
       spend: Number(r.spend || 0),
       impressions: Math.round(Number(r.impressions || 0)),

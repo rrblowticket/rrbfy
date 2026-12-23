@@ -10,6 +10,16 @@ import {
   orderBelongsToDashboard,
 } from "@/lib/data/order-routing";
 import { probeHotmartIntegrationHealth } from "@/lib/webhooks/hotmart-sync";
+import {
+  isSyntheticWebhookSmokeTestOrder,
+  purgeSyntheticSmokeTestOrders,
+} from "@/lib/webhooks/normalize";
+import {
+  fetchLiveMetaAccountAdsCatalog,
+  isSyntheticCsvAdId,
+  resolveAdStatusFromCatalog,
+  type LiveMetaAccountAdsCatalog,
+} from "@/lib/meta/ad-status";
 import { extractTestShortId } from "@/lib/tracking/sck";
 import { buildAdCompositeKey } from "@/lib/diagnostico/math";
 import { evaluateDiagnosticReport } from "@/lib/diagnostico/engine";
@@ -636,7 +646,8 @@ export async function getDiagnosticoData(
       .select(META_009_COLUMNS)
       .in("ad_account_id", activeAccountIds)
       .gte("date", fromDate)
-      .lte("date", toDate);
+      .lte("date", toDate)
+      .order("date", { ascending: true });
 
     if (!res009.error) {
       return (res009.data ?? []) as unknown as Record<string, unknown>[];
@@ -650,7 +661,8 @@ export async function getDiagnosticoData(
         .select(META_008_COLUMNS)
         .in("ad_account_id", activeAccountIds)
         .gte("date", fromDate)
-        .lte("date", toDate);
+        .lte("date", toDate)
+        .order("date", { ascending: true });
       if (!res008.error) {
         return (res008.data ?? []) as unknown as Record<string, unknown>[];
       }
@@ -661,7 +673,8 @@ export async function getDiagnosticoData(
           .select(META_BASE_COLUMNS)
           .in("ad_account_id", activeAccountIds)
           .gte("date", fromDate)
-          .lte("date", toDate);
+          .lte("date", toDate)
+          .order("date", { ascending: true });
         return (baseRes.data ?? []) as unknown as Record<string, unknown>[];
       }
     }
@@ -669,11 +682,32 @@ export async function getDiagnosticoData(
   };
 
   const accById = new Map(metaAccounts.map((a) => [a.id, a]));
+  const liveCatalogByAccId = new Map<string, LiveMetaAccountAdsCatalog>();
+
   const mapDbMetaRow = (r: Record<string, unknown>): DiagnosticRawMetaRow => {
-    const accInfo = accById.get(String(r.ad_account_id));
+    const adAccountId = String(r.ad_account_id);
+    const accInfo = accById.get(adAccountId);
+    const adId = r.ad_id ? String(r.ad_id) : null;
+    const catalog = liveCatalogByAccId.get(adAccountId);
+    const liveMeta = adId ? catalog?.ads.get(adId) : undefined;
+    const dbStatus = r.status ? String(r.status) : null;
+    const dbEffStatus = r.effective_status ? String(r.effective_status) : null;
+    const resolvedEffStatus = resolveAdStatusFromCatalog(
+      adId,
+      catalog,
+      dbEffStatus,
+      dbStatus,
+    );
+    const rawBudget =
+      r.budget !== null && r.budget !== undefined ? Number(r.budget) : null;
+    const effectiveBudget =
+      rawBudget !== null && rawBudget > 0
+        ? rawBudget
+        : (liveMeta?.budget ?? rawBudget);
+
     return {
       organizationId: user.id,
-      adAccountId: String(r.ad_account_id),
+      adAccountId,
       adAccountName: accInfo?.name ?? null,
       currency: "BRL",
       date: String(r.date),
@@ -681,15 +715,22 @@ export async function getDiagnosticoData(
       campaignName: String(r.campaign_name ?? r.campaign_id ?? "Sem campanha"),
       adsetId: r.adset_id ? String(r.adset_id) : null,
       adsetName: r.adset_name ? String(r.adset_name) : null,
-      adId: r.ad_id ? String(r.ad_id) : null,
+      adId,
       adName: r.ad_name ? String(r.ad_name) : null,
-      status: r.status ? String(r.status) : null,
-      effectiveStatus: r.effective_status ? String(r.effective_status) : null,
-      pausedAt: r.paused_at ? String(r.paused_at) : null,
-      budget: r.budget !== null && r.budget !== undefined ? Number(r.budget) : null,
-      budgetType: r.budget_type ? String(r.budget_type) : null,
-      creativeFormat: r.creative_format ? String(r.creative_format) : null,
-      thumbnailUrl: r.thumbnail_url ? String(r.thumbnail_url) : null,
+      status: resolvedEffStatus,
+      effectiveStatus: resolvedEffStatus,
+      pausedAt: (r.paused_at ? String(r.paused_at) : null) ?? liveMeta?.paused_at ?? null,
+      budget: effectiveBudget,
+      budgetType:
+        (r.budget_type ? String(r.budget_type) : null) ?? liveMeta?.budget_type ?? null,
+      creativeFormat:
+        (r.creative_format ? String(r.creative_format) : null) ??
+        liveMeta?.creative_format ??
+        null,
+      thumbnailUrl:
+        (r.thumbnail_url ? String(r.thumbnail_url) : null) ??
+        liveMeta?.thumbnail_url ??
+        null,
       videoDurationSec:
         r.video_duration_sec !== null && r.video_duration_sec !== undefined
           ? Number(r.video_duration_sec)
@@ -748,24 +789,103 @@ export async function getDiagnosticoData(
   const prevUntil = addDays(since, -1);
   const prevSince = addDays(prevUntil, -(durationDays - 1));
 
-  // Query current period, previous period, round history (if earlier than since), and earliest account date
+  // Query current period, previous period, round history (if earlier than since), earliest account date, and live Meta ad catalogs
   const roundStartNeed =
     selectedRound && selectedRound.startedAt < since ? selectedRound.startedAt : null;
 
-  const [rawMetaRows, rawPrevMetaRows, rawRoundHistoryRows, earliestMetaRes] = await Promise.all([
-    fetchMetaRange(since, until),
-    fetchMetaRange(prevSince, prevUntil),
-    roundStartNeed ? fetchMetaRange(roundStartNeed, until) : Promise.resolve([]),
-    activeAccountIds.length > 0
-      ? supabase
-          .from("meta_metrics")
-          .select("date")
-          .in("ad_account_id", activeAccountIds)
-          .order("date", { ascending: true })
-          .limit(1)
-          .maybeSingle()
-      : Promise.resolve({ data: null }),
-  ]);
+  const liveCatalogsPromise = Promise.all(
+    filteredAccounts.map(async (acc) => {
+      const token = (acc.access_token || process.env.META_ACCESS_TOKEN || "").trim();
+      if (!token || !acc.account_id || acc.account_id === "csv_import") return null;
+      const cat = await fetchLiveMetaAccountAdsCatalog(acc.account_id, token, {
+        timeoutMs: 3500,
+      }).catch(() => null);
+      return cat && cat.fetchedOk ? { id: acc.id, catalog: cat } : null;
+    }),
+  );
+
+  const [rawMetaRows, rawPrevMetaRows, rawRoundHistoryRows, earliestMetaRes, liveCatalogEntries] =
+    await Promise.all([
+      fetchMetaRange(since, until),
+      fetchMetaRange(prevSince, prevUntil),
+      roundStartNeed ? fetchMetaRange(roundStartNeed, until) : Promise.resolve([]),
+      activeAccountIds.length > 0
+        ? supabase
+            .from("meta_metrics")
+            .select("date")
+            .in("ad_account_id", activeAccountIds)
+            .order("date", { ascending: true })
+            .limit(1)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      liveCatalogsPromise,
+    ]);
+
+  for (const entry of liveCatalogEntries) {
+    if (entry) liveCatalogByAccId.set(entry.id, entry.catalog);
+  }
+
+  // Auto-heal stale historical statuses / missing thumbnails detected via live Meta catalog
+  const staleMetaMap = new Map<
+    string,
+    { adAccountId: string; adId: string; liveStatus: string; liveThumb: string | null }
+  >();
+  for (const r of [...rawMetaRows, ...rawPrevMetaRows, ...rawRoundHistoryRows]) {
+    if (staleMetaMap.size >= 50) break;
+    const adAccountId = String(r.ad_account_id ?? "");
+    const adId = r.ad_id ? String(r.ad_id) : "";
+    if (!adAccountId || !adId || isSyntheticCsvAdId(adId)) continue;
+    const catalog = liveCatalogByAccId.get(adAccountId);
+    if (!catalog?.fetchedOk) continue;
+    const dbStatus = r.status ? String(r.status) : null;
+    const dbEffStatus = r.effective_status ? String(r.effective_status) : null;
+    const liveStatus = resolveAdStatusFromCatalog(adId, catalog, dbEffStatus, dbStatus);
+    const liveThumb = catalog.ads.get(adId)?.thumbnail_url ?? null;
+    const currentNorm = (dbEffStatus ?? dbStatus ?? "ACTIVE").trim().toUpperCase();
+    const needsStatusFix =
+      currentNorm !== liveStatus ||
+      (dbStatus ?? "").trim().toUpperCase() !== liveStatus;
+    const needsThumbFix = migration008Applied && !r.thumbnail_url && Boolean(liveThumb);
+    if (needsStatusFix || needsThumbFix) {
+      staleMetaMap.set(`${adAccountId}::${adId}`, {
+        adAccountId,
+        adId,
+        liveStatus,
+        liveThumb: needsThumbFix ? liveThumb : null,
+      });
+    }
+  }
+  if (staleMetaMap.size > 0) {
+    await Promise.allSettled(
+      Array.from(staleMetaMap.values()).map(async (item) => {
+        if (migration008Applied) {
+          const patch: Record<string, unknown> = {
+            status: item.liveStatus,
+            effective_status: item.liveStatus,
+          };
+          if (item.liveThumb) patch.thumbnail_url = item.liveThumb;
+          const res = await supabase
+            .from("meta_metrics")
+            .update(patch)
+            .eq("ad_account_id", item.adAccountId)
+            .eq("ad_id", item.adId);
+          if (isMissingColumnError(res.error)) {
+            await supabase
+              .from("meta_metrics")
+              .update({ status: item.liveStatus })
+              .eq("ad_account_id", item.adAccountId)
+              .eq("ad_id", item.adId);
+          }
+        } else {
+          await supabase
+            .from("meta_metrics")
+            .update({ status: item.liveStatus })
+            .eq("ad_account_id", item.adAccountId)
+            .eq("ad_id", item.adId);
+        }
+      }),
+    );
+  }
 
   const metaRows = rawMetaRows.map(mapDbMetaRow);
   const previousPeriodMetaRows = rawPrevMetaRows.map(mapDbMetaRow);
@@ -906,9 +1026,16 @@ export async function getDiagnosticoData(
     dashboard_id?: string | null;
   };
 
-  const rawFetchedOrders = ((ordersRes.data ?? []) as unknown as RawDbOrderRow[]).filter(
+  let rawFetchedOrders = ((ordersRes.data ?? []) as unknown as RawDbOrderRow[]).filter(
     (o) => !isSyntheticFunnelTestOrder(o),
   );
+
+  if (rawFetchedOrders.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
+    await purgeSyntheticSmokeTestOrders(supabase, user.id).catch(() => 0);
+    rawFetchedOrders = rawFetchedOrders.filter(
+      (o) => !isSyntheticWebhookSmokeTestOrder(o),
+    );
+  }
 
   const routingCtx = await loadOrderRoutingContext(supabase, user.id, rawFetchedOrders);
   const allScopedOrders: DiagnosticRawOrder[] = rawFetchedOrders

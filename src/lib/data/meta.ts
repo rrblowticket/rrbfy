@@ -11,9 +11,17 @@ import {
   orderBelongsToDashboard,
 } from "@/lib/data/order-routing";
 import {
+  isSyntheticWebhookSmokeTestOrder,
+  purgeSyntheticSmokeTestOrders,
   repairHotmartOrdersForUser,
   rootCheckoutKey,
 } from "@/lib/webhooks/normalize";
+import {
+  classifyOperationalStatus,
+  fetchLiveMetaAccountAdsCatalog,
+  resolveAdStatusFromCatalog,
+  type LiveMetaAccountAdsCatalog,
+} from "@/lib/meta/ad-status";
 
 export type MetaLevel = "accounts" | "campaigns" | "adsets" | "ads";
 
@@ -208,7 +216,21 @@ export async function getMetaPageData(
           )
           .gte("date", filters.from)
           .lte("date", filters.to)
-          .in("ad_account_id", validAccountIds);
+          .in("ad_account_id", validAccountIds)
+          .order("date", { ascending: true });
+
+  const liveCatalogsPromise = Promise.all(
+    accounts
+      .filter((a) => validAccountIds.includes(a.id))
+      .map(async (a) => {
+        const token = (a.access_token || process.env.META_ACCESS_TOKEN || "").trim();
+        if (!token || !a.account_id || a.account_id === "csv_import") return null;
+        const cat = await fetchLiveMetaAccountAdsCatalog(a.account_id, token, {
+          timeoutMs: 3500,
+        }).catch(() => null);
+        return cat && cat.fetchedOk ? { id: a.id, catalog: cat } : null;
+      }),
+  );
 
   const buildOrdersQuery = (withDashboardCol: boolean) => {
     const cols = withDashboardCol
@@ -226,10 +248,16 @@ export async function getMetaPageData(
     return q;
   };
 
-  const [metricsRes, initialOrdersRes] = await Promise.all([
+  const [metricsRes, initialOrdersRes, liveCatalogEntries] = await Promise.all([
     metricsPromise,
     buildOrdersQuery(true),
+    liveCatalogsPromise,
   ]);
+
+  const liveCatalogByAccId = new Map<string, LiveMetaAccountAdsCatalog>();
+  for (const entry of liveCatalogEntries) {
+    if (entry) liveCatalogByAccId.set(entry.id, entry.catalog);
+  }
 
   let ordersRes = initialOrdersRes;
   let hasOrdersDashboardCol = true;
@@ -240,6 +268,11 @@ export async function getMetaPageData(
 
   const metrics = (metricsRes.data ?? []) as MetricDb[];
   let rawOrders = (ordersRes.data ?? []) as unknown as OrderDb[];
+
+  if (rawOrders.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
+    await purgeSyntheticSmokeTestOrders(supabase).catch(() => 0);
+    rawOrders = rawOrders.filter((o) => !isSyntheticWebhookSmokeTestOrder(o));
+  }
 
   const hasSuspectHotmartOrder = rawOrders.some(
     (o) =>
@@ -276,6 +309,7 @@ export async function getMetaPageData(
     externalId: string;
     name: string;
     status: "active" | "paused";
+    latestDate: string;
     budget: number;
     lastUpdatedAt: string | null;
     spend: number;
@@ -299,6 +333,7 @@ export async function getMetaPageData(
       externalId: a.account_id,
       name: a.name,
       status: a.status === "paused" ? "paused" : "active",
+      latestDate: "",
       budget: 0,
       lastUpdatedAt: a.last_sync_at,
       spend: 0,
@@ -317,8 +352,12 @@ export async function getMetaPageData(
     externalId: string,
     name: string,
     m: MetricDb,
+    resolvedStatus: string,
   ) => {
-    const isPaused = m.status?.toUpperCase() === "PAUSED";
+    const isActive = classifyOperationalStatus(
+      resolvedStatus,
+      resolvedStatus,
+    ).isActive;
     const existing = map.get(key);
     const updated = accountSyncMap.get(m.ad_account_id) ?? m.created_at;
     if (!existing) {
@@ -326,7 +365,8 @@ export async function getMetaPageData(
         id: key,
         externalId,
         name,
-        status: isPaused ? "paused" : "active",
+        status: isActive ? "active" : "paused",
+        latestDate: m.date,
         budget: Number(m.budget ?? 0),
         lastUpdatedAt: updated,
         spend: Number(m.spend ?? 0),
@@ -345,11 +385,15 @@ export async function getMetaPageData(
       if (Number(m.budget ?? 0) > existing.budget) {
         existing.budget = Number(m.budget ?? 0);
       }
-      if (!isPaused) existing.status = "active";
+      if (m.date >= existing.latestDate) {
+        existing.status = isActive ? "active" : "paused";
+        existing.latestDate = m.date;
+      }
     }
   };
 
   for (const m of metrics) {
+    const catalog = liveCatalogByAccId.get(m.ad_account_id);
     const accEntry = accMap.get(m.ad_account_id);
     if (accEntry) {
       accEntry.spend += Number(m.spend ?? 0);
@@ -360,16 +404,20 @@ export async function getMetaPageData(
       accEntry.entityNames.add(m.campaign_name);
     }
 
-    addToMap(campMap, m.campaign_id, m.campaign_id, m.campaign_name, m);
+    const campStatus = catalog?.campaigns.get(m.campaign_id) ?? m.status;
+    addToMap(campMap, m.campaign_id, m.campaign_id, m.campaign_name, m, campStatus);
 
     if (m.adset_id || m.adset_name) {
       const id = m.adset_id || m.adset_name || "adset";
-      addToMap(adsetMap, id, id, m.adset_name || id, m);
+      const adsetStatus =
+        (m.adset_id ? catalog?.adsets.get(m.adset_id) : undefined) ?? m.status;
+      addToMap(adsetMap, id, id, m.adset_name || id, m, adsetStatus);
     }
 
     if (m.ad_id || m.ad_name) {
       const id = m.ad_id || m.ad_name || "ad";
-      addToMap(adMap, id, id, m.ad_name || id, m);
+      const adStatus = resolveAdStatusFromCatalog(m.ad_id, catalog, null, m.status);
+      addToMap(adMap, id, id, m.ad_name || id, m, adStatus);
     }
   }
 

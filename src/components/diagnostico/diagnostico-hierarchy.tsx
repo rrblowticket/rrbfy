@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { classifyOperationalStatus } from "@/lib/meta/ad-status";
 import type { DiagnosticEntityNode, RuleCode } from "@/lib/diagnostico/types";
 import {
   cn,
@@ -251,9 +252,15 @@ export function DiagnosticoHierarchy({
                       · {node.budgetType ?? "Orç."}: {formatCurrency(node.budget)}
                     </span>
                   )}
-                  {node.effectiveStatus === "PAUSED" && (
-                    <span className="text-chart-amber">· Pausado</span>
-                  )}
+                  {(() => {
+                    const op = classifyOperationalStatus(node.effectiveStatus);
+                    if (op.isActive) return null;
+                    return (
+                      <span className={op.isArchived ? "text-muted" : "text-chart-amber"}>
+                        · {op.labelPtBr}
+                      </span>
+                    );
+                  })()}
                 </div>
               </div>
             </div>

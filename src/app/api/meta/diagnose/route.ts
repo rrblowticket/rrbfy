@@ -16,7 +16,13 @@ import {
   type AdUtmAuditItem,
   type MetaAdGraphCreativeNode,
 } from "@/lib/tracking/meta-ad-utm-audit";
-import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
+import { resolveEffectiveMetaAdStatus } from "@/lib/meta/ad-status";
+import {
+  isSyntheticWebhookSmokeTestOrder,
+  purgeSyntheticSmokeTestOrders,
+  repairHotmartOrdersForUser,
+  rootCheckoutKey,
+} from "@/lib/webhooks/normalize";
 
 const GRAPH_VERSION = "v21.0";
 
@@ -189,6 +195,11 @@ export async function POST(request: Request) {
     orderRows = (fb.data ?? []) as unknown as RawOrderRow[];
   }
 
+  if (orderRows.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
+    await purgeSyntheticSmokeTestOrders(supabase, user.id).catch(() => 0);
+    orderRows = orderRows.filter((o) => !isSyntheticWebhookSmokeTestOrder(o));
+  }
+
   let whRows = (initialWhRes.data ?? []) as unknown as WebhookConfigRow[];
   if (initialWhRes.error?.message.includes("dashboard_id")) {
     const fb = await fetchWebhooks(false);
@@ -208,21 +219,6 @@ export async function POST(request: Request) {
       )
     : orderRows;
 
-  const syntheticTestOrders: RawOrderRow[] = [];
-  const realOrders: RawOrderRow[] = [];
-  for (const o of scopedOrders) {
-    const isSynthetic =
-      Boolean(extractTestShortId(o.utm_term, o.sck, o.xcod)) ||
-      [o.utm_campaign, o.sck, o.xcod].some((v) =>
-        (v ?? "").includes("CampanhaTesteUtms"),
-      );
-    if (isSynthetic) {
-      syntheticTestOrders.push(o);
-    } else {
-      realOrders.push(o);
-    }
-  }
-
   const emptyOriginTxSet = new Set<string>();
   for (const ev of eventsRes.data ?? []) {
     const tx = getHotmartTransactionFromEvent(ev.payload);
@@ -231,31 +227,64 @@ export async function POST(request: Request) {
     }
   }
 
+  const checkoutGroups = new Map<string, RawOrderRow[]>();
+  for (const o of scopedOrders) {
+    const ck = rootCheckoutKey(o.platform, o.external_order_id ?? o.id);
+    const list = checkoutGroups.get(ck) ?? [];
+    list.push(o);
+    checkoutGroups.set(ck, list);
+  }
+
+  let syntheticTestCheckoutsCount = 0;
+  let realCheckoutsCount = 0;
   let realWithFullUtmsCount = 0;
   let realMissingUtmsCount = 0;
   let emptyOriginFromHotmartCount = 0;
 
-  for (const o of realOrders) {
-    const parsed = parseTrackingString(pickBestTrackingString(o.xcod, o.sck));
-    const utmSource = o.utm_source || parsed.utmSource;
-    const utmCampaign = o.utm_campaign || parsed.utmCampaign;
-    const utmMedium = o.utm_medium || parsed.utmMedium;
-    const utmContent = o.utm_content || parsed.utmContent;
-    if (utmSource && utmCampaign && utmMedium && utmContent) {
+  for (const group of checkoutGroups.values()) {
+    const isSynthetic = group.some(
+      (o) =>
+        Boolean(extractTestShortId(o.utm_term, o.sck, o.xcod)) ||
+        [o.utm_campaign, o.sck, o.xcod].some((v) =>
+          (v ?? "").includes("CampanhaTesteUtms"),
+        ),
+    );
+    if (isSynthetic) {
+      syntheticTestCheckoutsCount += 1;
+      continue;
+    }
+
+    realCheckoutsCount += 1;
+    const hasFullUtms = group.some((o) => {
+      const parsed = parseTrackingString(pickBestTrackingString(o.xcod, o.sck));
+      const utmSource = o.utm_source || parsed.utmSource;
+      const utmCampaign = o.utm_campaign || parsed.utmCampaign;
+      const utmMedium = o.utm_medium || parsed.utmMedium;
+      const utmContent = o.utm_content || parsed.utmContent;
+      return Boolean(utmSource && utmCampaign && utmMedium && utmContent);
+    });
+
+    if (hasFullUtms) {
       realWithFullUtmsCount += 1;
     } else {
       realMissingUtmsCount += 1;
-      const extKey = (o.external_order_id ?? "").trim().toUpperCase();
-      if (extKey && emptyOriginTxSet.has(extKey)) {
+      const allEmpty = group.some((o) => {
+        const extKey = (o.external_order_id ?? "").trim().toUpperCase();
+        return Boolean(extKey && emptyOriginTxSet.has(extKey));
+      });
+      if (allEmpty) {
         emptyOriginFromHotmartCount += 1;
       }
     }
   }
 
+  const realOrders = { length: realCheckoutsCount };
+  const syntheticTestOrders = { length: syntheticTestCheckoutsCount };
+
   const orderSummary: OrderSummary = {
-    totalDashboardOrders: scopedOrders.length,
-    syntheticTestOrdersCount: syntheticTestOrders.length,
-    realOrdersCount: realOrders.length,
+    totalDashboardOrders: checkoutGroups.size,
+    syntheticTestOrdersCount: syntheticTestCheckoutsCount,
+    realOrdersCount: realCheckoutsCount,
     realWithFullUtmsCount,
     realMissingUtmsCount,
     emptyOriginFromHotmartCount,
@@ -305,7 +334,12 @@ export async function POST(request: Request) {
           if (Array.isArray(graphJson.data) && !graphJson.error) {
             graphAdsSucceeded = true;
             const relevantAds = graphJson.data.filter((ad) => {
-              const st = String(ad.effective_status ?? ad.status ?? "").toUpperCase();
+              const st = resolveEffectiveMetaAdStatus({
+                adEffectiveStatus: ad.effective_status,
+                adStatus: ad.status,
+                adsetEffectiveStatus: ad.adset?.effective_status,
+                campaignEffectiveStatus: ad.campaign?.effective_status,
+              });
               return st === "ACTIVE" || deliveredAdIds.has(String(ad.id));
             });
             const sourceAds =
@@ -380,13 +414,9 @@ export async function POST(request: Request) {
       issues.push(
         `${deliveredErrorAds.length} anúncio(s) com entrega recente estão com Parâmetros de URL ausentes ou incorretos: ${names}${extra}.`,
       );
-    } else if (anyErrorAds.length > 0) {
-      const names = anyErrorAds
-        .slice(0, 5)
-        .map((a) => a.adName)
-        .join(", ");
+    } else if (activeAds.length === 0 && anyErrorAds.length > 0) {
       issues.push(
-        `${anyErrorAds.length} anúncio(s) analisado(s) estão sem Parâmetros de URL configurados: ${names}.`,
+        `Nenhum anúncio ATIVO no momento nesta conta Meta (${anyErrorAds.length} anúncio(s) antigo(s)/pausado(s) sem UTMs não bloqueiam sua estrutura — ao publicar a campanha deste dashboard, cole os Parâmetros de URL da etapa 6).`,
       );
     }
 
@@ -420,8 +450,7 @@ export async function POST(request: Request) {
   const hasBlockingLiveAdError =
     graphAdsSucceeded &&
     (activeErrorAds.length > 0 ||
-      (activeOkAds.length === 0 && deliveredErrorAds.length > 0) ||
-      (activeAds.length === 0 && deliveredErrorAds.length === 0 && anyErrorAds.length > 0));
+      (activeOkAds.length === 0 && deliveredErrorAds.length > 0));
 
   const adsCleanWhenInspected =
     graphAdsSucceeded &&

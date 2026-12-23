@@ -3,7 +3,10 @@ import {
   parseTrackingString,
   pickBestTrackingString,
 } from "@/lib/tracking/sck";
-import { rootCheckoutKey } from "@/lib/webhooks/normalize";
+import {
+  isSyntheticWebhookSmokeTestOrder,
+  rootCheckoutKey,
+} from "@/lib/webhooks/normalize";
 import type {
   ConsolidatedCheckout,
   DataAvailabilityState,
@@ -314,6 +317,16 @@ export function reconcileOrders(orders: DiagnosticRawOrder[]): ReconciledOrder[]
   const byKey = new Map<string, DiagnosticRawOrder>();
 
   for (const row of orders) {
+    if (isSyntheticWebhookSmokeTestOrder(row)) continue;
+    if (
+      [row.utmCampaign, row.utmTerm, row.sck, row.xcod].some(
+        (v) =>
+          typeof v === "string" &&
+          (/CampanhaTesteUtms/i.test(v) || /rrbfy_test_[0-9a-f]{8}/i.test(v)),
+      )
+    ) {
+      continue;
+    }
     const ext = (row.externalOrderId ?? row.id ?? "").trim().toUpperCase();
     const plat = (row.platform ?? "unknown").trim().toLowerCase();
     const dedupKey = `${plat}:${ext}`;

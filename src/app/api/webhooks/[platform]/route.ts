@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
 import { extractTestShortId } from "@/lib/tracking/sck";
 import {
+  isPlatformWebhookSmokeTestPayload,
   normalizePayload,
   SUPPORTED_PLATFORMS,
   type NormalizedOrder,
@@ -20,25 +21,71 @@ async function sha256Hex(value: string): Promise<string> {
     .join("");
 }
 
+type CapiPixelRow = {
+  pixel_id: string;
+  access_token: string | null;
+  product_name: string | null;
+  test_event_code: string | null;
+  dashboard_id?: string | null;
+  delivery_method?: string | null;
+  purchase_send_mode?: string | null;
+  purchase_value_mode?: string | null;
+};
+
 async function dispatchMetaCapi(
   admin: ReturnType<typeof createAdminClient>,
   userId: string,
   order: NormalizedOrder,
+  resolvedDashboardId: string | null,
 ) {
-  const { data: pixels } = await admin
+  const fullPxRes = await admin
     .from("pixels_config")
-    .select("pixel_id,access_token,product_name,test_event_code")
+    .select(
+      "pixel_id,access_token,product_name,test_event_code,dashboard_id,delivery_method,purchase_send_mode,purchase_value_mode",
+    )
     .eq("user_id", userId)
     .eq("platform", "meta")
     .eq("status", "active");
 
-  if (!pixels || pixels.length === 0) return;
+  let pixels = (fullPxRes.data ?? []) as CapiPixelRow[];
+  if (fullPxRes.error) {
+    const basePxRes = await admin
+      .from("pixels_config")
+      .select("pixel_id,access_token,product_name,test_event_code")
+      .eq("user_id", userId)
+      .eq("platform", "meta")
+      .eq("status", "active");
+    pixels = (basePxRes.data ?? []) as CapiPixelRow[];
+  }
 
-  const matching = pixels.filter(
+  if (pixels.length === 0) return;
+
+  const isFunnelTestOrder =
+    Boolean(extractTestShortId(order.utmTerm, order.sck, order.xcod)) ||
+    (order.utmCampaign ?? "").startsWith("CampanhaTesteUtms") ||
+    (order.sck ?? "").includes("CampanhaTesteUtms") ||
+    (order.xcod ?? "").includes("CampanhaTesteUtms");
+
+  const candidates = pixels.filter(
+    (p) => Boolean(p.access_token) && p.delivery_method !== "browser",
+  );
+  if (candidates.length === 0) return;
+
+  let scopedPixels = candidates;
+  if (resolvedDashboardId) {
+    const dashScoped = candidates.filter(
+      (p) => p.dashboard_id === resolvedDashboardId,
+    );
+    scopedPixels =
+      dashScoped.length > 0
+        ? dashScoped
+        : candidates.filter((p) => !p.dashboard_id);
+  }
+
+  const matching = scopedPixels.filter(
     (p) =>
-      p.access_token &&
-      (!p.product_name ||
-        p.product_name.trim().toLowerCase() === order.productName.toLowerCase()),
+      !p.product_name ||
+      p.product_name.trim().toLowerCase() === order.productName.trim().toLowerCase(),
   );
 
   if (matching.length === 0) return;
@@ -48,6 +95,20 @@ async function dispatchMetaCapi(
     : undefined;
 
   for (const px of matching) {
+    const sendMode = px.purchase_send_mode || "approved_only";
+    const allowedStatus =
+      order.status === "approved" ||
+      (sendMode === "all_sales" && order.status === "pending");
+    if (!allowedStatus) continue;
+    if (isFunnelTestOrder && !px.test_event_code) continue;
+
+    const value =
+      px.purchase_value_mode === "commission_only"
+        ? order.netAmount
+        : order.grossAmount > 0
+          ? order.grossAmount
+          : order.netAmount;
+
     const body: Record<string, unknown> = {
       data: [
         {
@@ -58,7 +119,7 @@ async function dispatchMetaCapi(
           user_data: emailHash ? { em: [emailHash] } : {},
           custom_data: {
             currency: "BRL",
-            value: order.netAmount,
+            value,
             content_name: order.productName,
             order_id: order.externalOrderId,
           },
@@ -69,14 +130,21 @@ async function dispatchMetaCapi(
       body.test_event_code = px.test_event_code;
     }
 
-    await fetch(
-      `https://graph.facebook.com/v21.0/${px.pixel_id}/events?access_token=${encodeURIComponent(px.access_token)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      },
-    ).catch(() => null);
+    const pixelIds = px.pixel_id
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const pixelId of pixelIds) {
+      await fetch(
+        `https://graph.facebook.com/v21.0/${pixelId}/events?access_token=${encodeURIComponent(px.access_token!)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      ).catch(() => null);
+    }
   }
 }
 
@@ -179,6 +247,19 @@ export async function POST(
     return NextResponse.json({ ok: false, error: "JSON inválido." }, { status: 400 });
   }
 
+  if (isPlatformWebhookSmokeTestPayload(platform, body)) {
+    await admin.from("webhook_events").insert({
+      user_id: config.user_id,
+      platform,
+      event_type: String(body.event ?? body.order_status ?? "webhook_test"),
+      status: "ignored",
+      error_message:
+        "Teste de configuração do webhook recebido com sucesso (ignorado nas métricas de vendas).",
+      payload: body,
+    });
+    return NextResponse.json({ ok: true, status: "webhook_test_ignored" });
+  }
+
   const normalized = normalizePayload(platform, body);
 
   if (!normalized) {
@@ -228,6 +309,7 @@ export async function POST(
   }
 
   const mergedForRouting = {
+    external_order_id: normalized.externalOrderId,
     platform,
     product_name: normalized.productName,
     utm_campaign: normalized.utmCampaign ?? existingOrder?.utm_campaign ?? null,
@@ -310,8 +392,8 @@ export async function POST(
     );
   }
 
-  if (normalized.status === "approved") {
-    await dispatchMetaCapi(admin, config.user_id, normalized);
+  if (normalized.status === "approved" || normalized.status === "pending") {
+    await dispatchMetaCapi(admin, config.user_id, normalized, resolvedDashboardId);
   }
 
   return NextResponse.json({ ok: true, orderId: normalized.externalOrderId });

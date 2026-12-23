@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { classifyOperationalStatus } from "@/lib/meta/ad-status";
 import type { CreativeDiagnosticRow } from "@/lib/diagnostico/v2";
 import { cn, formatInteger } from "@/lib/utils";
 import { EntenderButton } from "./diagnostico-entender-popover";
@@ -139,9 +140,21 @@ function CreativeDrawerInner({
                 <h2 id={titleId} className="truncate text-sm font-bold text-fg sm:text-base">
                   {creative.adName}
                 </h2>
-                <Badge tone={creative.isPaused ? "warning" : "positive"}>
-                  {creative.isArchived ? "Arquivado" : creative.isPaused ? "Pausado" : "Ativo"}
-                </Badge>
+                {(() => {
+                  const op = classifyOperationalStatus(
+                    creative.effectiveStatus,
+                    creative.effectiveStatus,
+                  );
+                  return (
+                    <Badge
+                      tone={
+                        op.isArchived ? "neutral" : op.isPaused ? "warning" : "positive"
+                      }
+                    >
+                      {op.labelPtBr}
+                    </Badge>
+                  );
+                })()}
               </div>
               <p className="mt-0.5 truncate text-[11px] text-muted">
                 {creative.campaignName} • Recorte {since} a {until}

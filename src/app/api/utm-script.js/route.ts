@@ -18,6 +18,15 @@ const SCRIPT = `(function(){
     var keysToApply=Object.keys(saved);
     if(!keysToApply.length)return;
 
+    var hasUtm=Boolean(saved.utm_source||saved.utm_campaign||saved.utm_medium||saved.utm_content||saved.utm_term);
+    var sckVal=[saved.utm_source||'',saved.utm_campaign||'',saved.utm_medium||'',saved.utm_content||'',saved.utm_term||''].join('|');
+
+    function isPlaceholderTracking(val, explicitIncoming){
+      if(!val)return true;
+      if(explicitIncoming && val===explicitIncoming)return false;
+      return val.indexOf('|')===-1 && !/^(?:fb|ig|meta)[-_]\\d{10,}$/i.test(val) && !/utm_(?:source|campaign)=/i.test(val);
+    }
+
     function decorateUrl(href){
       if(!href||href.charAt(0)==='#'||href.indexOf('javascript:')===0||href.indexOf('mailto:')===0||href.indexOf('tel:')===0)return href;
       try{
@@ -26,9 +35,17 @@ const SCRIPT = `(function(){
         keysToApply.forEach(function(k){
           if(!u.searchParams.has(k)&&saved[k])u.searchParams.set(k,saved[k]);
         });
-        var sckVal=[saved.utm_source||'',saved.utm_campaign||'',saved.utm_medium||'',saved.utm_content||'',saved.utm_term||''].join('|');
-        if(!u.searchParams.has('sck')&&saved.utm_source) u.searchParams.set('sck',sckVal);
-        if(!u.searchParams.has('xcod')&&saved.utm_source) u.searchParams.set('xcod',sckVal);
+        if(hasUtm){
+          var curSck=u.searchParams.get('sck')||'';
+          if(isPlaceholderTracking(curSck,saved.sck)){
+            if(curSck && !u.searchParams.has('src')) u.searchParams.set('src',curSck);
+            u.searchParams.set('sck',sckVal);
+          }
+          var curXcod=u.searchParams.get('xcod')||'';
+          if(isPlaceholderTracking(curXcod,saved.xcod)){
+            u.searchParams.set('xcod',sckVal);
+          }
+        }
         return u.toString();
       }catch(e){return href;}
     }
@@ -37,8 +54,9 @@ const SCRIPT = `(function(){
       var links=document.querySelectorAll('a[href]');
       for(var i=0;i<links.length;i++){
         var a=links[i];
-        var next=decorateUrl(a.getAttribute('href'));
-        if(next && next!==a.getAttribute('href')) a.setAttribute('href',next);
+        var curHref=a.getAttribute('href');
+        var next=decorateUrl(curHref);
+        if(next && next!==curHref) a.setAttribute('href',next);
       }
     }
 
@@ -48,19 +66,23 @@ const SCRIPT = `(function(){
       applyLinks();
     }
 
-    // Support React / Vite / Next.js SPAs that render links after load
+    // Support React / Vite / Next.js SPAs and inline scripts that rewrite href after load
     if(typeof MutationObserver!=='undefined' && document.documentElement){
       var obs=new MutationObserver(function(){ applyLinks(); });
-      obs.observe(document.documentElement,{childList:true,subtree:true});
+      obs.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['href']});
     }
 
-    document.addEventListener('click',function(ev){
+    function onInteract(ev){
       var a=ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
       if(a){
-        var next=decorateUrl(a.getAttribute('href'));
-        if(next && next!==a.getAttribute('href')) a.setAttribute('href',next);
+        var curHref=a.getAttribute('href');
+        var next=decorateUrl(curHref);
+        if(next && next!==curHref) a.setAttribute('href',next);
       }
-    },true);
+    }
+    document.addEventListener('pointerdown',onInteract,true);
+    document.addEventListener('mousedown',onInteract,true);
+    document.addEventListener('click',onInteract,true);
   }catch(e){}
 })();`;
 

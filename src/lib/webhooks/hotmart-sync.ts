@@ -623,6 +623,21 @@ export async function syncHotmartSalesForUser(
     whRows = (fullWhRes.data ?? []) as WhCredRow[];
   }
 
+  const dashboardsPerCredKey = new Map<string, Set<string | null>>();
+  for (const w of whRows) {
+    const clientId = (w.client_id ?? "").trim();
+    const clientSecret = (w.client_secret ?? "").trim();
+    const hottok = (w.hottok ?? "").trim() || null;
+    if (resolveHotmartBasicCandidates(clientId, clientSecret, hottok).length === 0) continue;
+    const key = `${clientId}::${clientSecret}::${hottok ?? ""}`;
+    let set = dashboardsPerCredKey.get(key);
+    if (!set) {
+      set = new Set<string | null>();
+      dashboardsPerCredKey.set(key, set);
+    }
+    set.add(w.dashboard_id ?? null);
+  }
+
   const credsByPair = new Map<string, HotmartCred>();
   for (const w of whRows) {
     const clientId = (w.client_id ?? "").trim();
@@ -631,11 +646,16 @@ export async function syncHotmartSalesForUser(
     if (resolveHotmartBasicCandidates(clientId, clientSecret, hottok).length === 0) continue;
     const key = `${clientId}::${clientSecret}::${hottok ?? ""}`;
     if (!credsByPair.has(key)) {
+      const dashSet = dashboardsPerCredKey.get(key);
+      const uniqueDashboardId =
+        dashSet && dashSet.size === 1 && !dashSet.has(null)
+          ? (w.dashboard_id ?? null)
+          : null;
       credsByPair.set(key, {
         clientId,
         clientSecret,
         hottok,
-        dashboardId: w.dashboard_id ?? null,
+        dashboardId: uniqueDashboardId,
       });
     }
   }
@@ -798,6 +818,7 @@ export async function syncHotmartSalesForUser(
   const routableBatch: RoutableOrderLike[] = entries.map(({ tx, order, credDashId }) => {
     const ex = existingByTx.get(tx);
     return {
+      external_order_id: order.externalOrderId,
       platform: "hotmart",
       product_name: order.productName,
       utm_campaign: order.utmCampaign ?? ex?.utm_campaign ?? null,
@@ -830,6 +851,7 @@ export async function syncHotmartSalesForUser(
         : order.netAmount;
 
     const mergedOrder: RoutableOrderLike = {
+      external_order_id: order.externalOrderId,
       platform: "hotmart",
       product_name: order.productName,
       utm_campaign: order.utmCampaign ?? existing?.utm_campaign ?? null,
@@ -928,7 +950,7 @@ export async function syncHotmartSalesForUser(
     const { data: recentDbOrders, error: recErr } = await supabase
       .from("sales_orders")
       .select(
-        "id,platform,product_name,utm_campaign,utm_term,sck,xcod,dashboard_id",
+        "id,external_order_id,platform,product_name,utm_campaign,utm_term,sck,xcod,dashboard_id",
       )
       .eq("user_id", userId)
       .order("created_at", { ascending: false })

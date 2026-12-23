@@ -9,6 +9,12 @@ import {
   REFERENCE_TEMPLATES,
 } from "@/lib/diagnostico/profiles";
 import { resolveDiagnosticoFilters } from "@/lib/data/diagnostico-filters";
+import {
+  parseImportedMetaStatus,
+  resolveAdStatusFromCatalog,
+  resolveEffectiveMetaAdStatus,
+  type LiveMetaAccountAdsCatalog,
+} from "@/lib/meta/ad-status";
 import type {
   DiagnosticEvaluationInput,
   DiagnosticRawMetaRow,
@@ -855,6 +861,7 @@ test("12. Garantia read-only na Meta e compatibilidade contínua dos filtros/Res
   // Scan estático contra chamadas de escrita à Graph API da Meta nos diretórios do diagnóstico/meta
   const root = process.cwd();
   const scanDirs = [
+    "src/lib/meta",
     "src/lib/diagnostico",
     "src/components/diagnostico",
     "src/app/api/diagnostico",
@@ -874,4 +881,140 @@ test("12. Garantia read-only na Meta e compatibilidade contínua dos filtros/Res
     }
   }
   assert.deepEqual(violations, []);
+});
+
+test("13. Filtro 'Somente ativos' exibe apenas os 3 criativos realmente ACTIVE e exclui excluídos, arquivados, desativados e fora de ordem", () => {
+  const liveCatalog: LiveMetaAccountAdsCatalog = {
+    fetchedOk: true,
+    complete: true,
+    ads: new Map([
+      ["ct-1", { effective_status: "ACTIVE", paused_at: null, budget: 20, budget_type: "ABO", creative_format: "video", thumbnail_url: "https://cdn/1.jpg", adset_id: "as-1", campaign_id: "c-1" }],
+      ["ct-2", { effective_status: "ACTIVE", paused_at: null, budget: 20, budget_type: "ABO", creative_format: "video", thumbnail_url: "https://cdn/2.jpg", adset_id: "as-1", campaign_id: "c-1" }],
+      ["ct-3", { effective_status: "ACTIVE", paused_at: null, budget: 20, budget_type: "ABO", creative_format: "video", thumbnail_url: "https://cdn/3.jpg", adset_id: "as-1", campaign_id: "c-1" }],
+      ["v2-paused", { effective_status: "PAUSED", paused_at: "2026-12-17T08:00:00Z", budget: 20, budget_type: "ABO", creative_format: "video", thumbnail_url: null, adset_id: "as-2", campaign_id: "c-1" }],
+      ["v2-camp-paused", { effective_status: "CAMPAIGN_PAUSED", paused_at: "2026-12-17T08:00:00Z", budget: 20, budget_type: "ABO", creative_format: "video", thumbnail_url: null, adset_id: "as-2", campaign_id: "c-2" }],
+      ["v2-adset-paused", { effective_status: "ADSET_PAUSED", paused_at: "2026-12-17T08:00:00Z", budget: 20, budget_type: "ABO", creative_format: "video", thumbnail_url: null, adset_id: "as-3", campaign_id: "c-1" }],
+    ]),
+    adsets: new Map(),
+    campaigns: new Map(),
+  };
+
+  const deletedV1Names = [
+    ["v1-1", "AD_03N_VIDEO_V1"],
+    ["v1-2", "AD_02N_VIDEO_V1"],
+    ["v1-3", "AD_09N_VIDEO_V1"],
+    ["v1-4", "AD_07N_VIDEO_V1"],
+    ["v1-5", "AD_02_VIDEO_V1"],
+    ["v1-6", "AD_04_VIDEO_V1"],
+  ] as const;
+
+  for (const [id] of deletedV1Names) {
+    assert.equal(resolveAdStatusFromCatalog(id, liveCatalog, null, "ACTIVE"), "DELETED");
+  }
+  assert.equal(resolveAdStatusFromCatalog("csv_imported_ad", liveCatalog, null, "ACTIVE"), "ACTIVE");
+  assert.equal(parseImportedMetaStatus("Desativado"), "PAUSED");
+  assert.equal(parseImportedMetaStatus("Ativo"), "ACTIVE");
+  assert.equal(parseImportedMetaStatus("Arquivado"), "ARCHIVED");
+  assert.equal(
+    resolveEffectiveMetaAdStatus({
+      adEffectiveStatus: "ACTIVE",
+      campaignEffectiveStatus: "PAUSED",
+    }),
+    "CAMPAIGN_PAUSED",
+  );
+
+  const metaRows: DiagnosticRawMetaRow[] = [
+    makeMetaRow({ date: "2026-12-17", adId: "ct-1", adName: "CT01_VIDEO_01", effectiveStatus: "ACTIVE", status: "ACTIVE", spend: 11.72, impressions: 176 }),
+    makeMetaRow({ date: "2026-12-17", adId: "ct-2", adName: "CT02_VIDEO_02", effectiveStatus: "ACTIVE", status: "ACTIVE", spend: 5.28, impressions: 99 }),
+    makeMetaRow({ date: "2026-12-17", adId: "ct-3", adName: "CT03_VIDEO_03", effectiveStatus: "ACTIVE", status: "ACTIVE", spend: 4.86, impressions: 153 }),
+    // Out-of-order: newer PAUSED row appears BEFORE older ACTIVE row!
+    makeMetaRow({ date: "2026-12-17", adId: "v2-paused", adName: "AD_02N_VIDEO_V2", effectiveStatus: "PAUSED", status: "PAUSED", spend: 0, impressions: 0 }),
+    makeMetaRow({ date: "2026-12-14", adId: "v2-paused", adName: "AD_02N_VIDEO_V2", effectiveStatus: "ACTIVE", status: "ACTIVE", spend: 15, impressions: 300 }),
+    makeMetaRow({ date: "2026-12-17", adId: "v2-camp-paused", adName: "AD_09N_VIDEO_V2", effectiveStatus: "CAMPAIGN_PAUSED", status: "CAMPAIGN_PAUSED", spend: 8, impressions: 150 }),
+    makeMetaRow({ date: "2026-12-17", adId: "v2-adset-paused", adName: "AD_07N_VIDEO_V2", effectiveStatus: "ADSET_PAUSED", status: "ADSET_PAUSED", spend: 6, impressions: 120 }),
+    makeMetaRow({ date: "2026-12-17", adId: "disapproved-1", adName: "AD_REJEITADO", effectiveStatus: "DISAPPROVED", status: "DISAPPROVED", spend: 2, impressions: 40 }),
+    makeMetaRow({ date: "2026-12-17", adId: "pending-1", adName: "AD_EM_ANALISE", effectiveStatus: "PENDING_REVIEW", status: "PENDING_REVIEW", spend: 1, impressions: 20 }),
+    ...deletedV1Names.map(([id, name]) =>
+      makeMetaRow({
+        date: "2026-12-14",
+        adId: id,
+        adName: name,
+        effectiveStatus: resolveAdStatusFromCatalog(id, liveCatalog, null, "ACTIVE"),
+        status: resolveAdStatusFromCatalog(id, liveCatalog, null, "ACTIVE"),
+        spend: 17.73,
+        impressions: 350,
+      }),
+    ),
+  ];
+
+  const activeOnly = evaluateDiagnosticReport(
+    makeInput({
+      since: "2026-12-14",
+      until: "2026-12-17",
+      statusFilter: "active",
+      metaRows,
+    }),
+  );
+  assert.deepEqual(
+    activeOnly.v2.creatives.map((c) => c.adName).sort(),
+    ["CT01_VIDEO_01", "CT02_VIDEO_02", "CT03_VIDEO_03"],
+  );
+
+  // Even inside an active test round, Somente ativos hides paused participants from table while preserving spend in ledger
+  const round: DiagnosticTestRound = {
+    id: "round-strict",
+    dashboardId: "dash-1",
+    name: "Rodada Strict",
+    productKey: "vistoria",
+    productName: "Vistoria",
+    accountId: "acc-1",
+    campaignId: "camp-1",
+    participantAdKeys: ["ct-1", "v2-paused"],
+    startedAt: "2026-12-14",
+    endedAt: null,
+    adSpendLimit: 30,
+    totalSpendLimit: 60,
+    cpaTarget: 20,
+    plannedDailyBudgetPerAd: 10,
+    plannedDays: 3,
+    hypothesis: null,
+    status: "running",
+    notes: null,
+  };
+  const roundReport = evaluateDiagnosticReport(
+    makeInput({
+      since: "2026-12-14",
+      until: "2026-12-17",
+      statusFilter: "active",
+      testRounds: [round],
+      selectedRoundId: round.id,
+      metaRows,
+    }),
+  );
+  assert.deepEqual(
+    roundReport.v2.creatives.map((c) => c.adName),
+    ["CT01_VIDEO_01"],
+  );
+  assert.equal(roundReport.v2.activeRoundLedger?.hiddenPausedParticipantsCount, 1);
+  assert.equal(roundReport.v2.activeRoundLedger?.cumulativeSpend, 26.72); // 11.72 + 15
+
+  const nonArchived = evaluateDiagnosticReport(
+    makeInput({
+      since: "2026-12-14",
+      until: "2026-12-17",
+      statusFilter: "all_non_archived",
+      metaRows,
+    }),
+  );
+  assert.equal(nonArchived.v2.creatives.length, 8); // 3 active + 3 v2 disabled + disapproved + pending (no 6 deleted v1)
+
+  const withArchived = evaluateDiagnosticReport(
+    makeInput({
+      since: "2026-12-14",
+      until: "2026-12-17",
+      statusFilter: "with_archived",
+      metaRows,
+    }),
+  );
+  assert.equal(withArchived.v2.creatives.length, 14); // includes all 6 deleted _V1 ads with historical spend preserved
 });

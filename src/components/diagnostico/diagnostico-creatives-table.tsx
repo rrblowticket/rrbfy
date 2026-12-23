@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { Badge, Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { classifyOperationalStatus } from "@/lib/meta/ad-status";
 import type {
   CreativeDiagnosticRow,
   CreativeTableTotals,
@@ -51,17 +52,18 @@ function fmtPct2(value: number | null | undefined): string {
 }
 
 function StatusDot({ row }: { row: CreativeDiagnosticRow }) {
-  if (row.isArchived) {
+  const op = classifyOperationalStatus(row.effectiveStatus, row.effectiveStatus);
+  if (op.isArchived) {
     return (
       <Badge tone="neutral" className="px-1.5 py-0 text-[10px]">
-        Arquivado
+        {op.labelPtBr}
       </Badge>
     );
   }
-  if (row.isPaused) {
+  if (!op.isActive) {
     return (
       <Badge tone="warning" className="px-1.5 py-0 text-[10px]">
-        <PauseCircle className="size-2.5" /> Pausado
+        <PauseCircle className="size-2.5" /> {op.labelPtBr}
       </Badge>
     );
   }
@@ -106,6 +108,7 @@ export function DiagnosticoCreativesTable({
   hasLastActivePeriod,
   onSelectCreative,
   onIncludePaused,
+  onIncludeArchived,
   onGoLastActivePeriod,
   onOpenLimits,
 }: {
@@ -122,6 +125,7 @@ export function DiagnosticoCreativesTable({
   hasLastActivePeriod: boolean;
   onSelectCreative: (creative: CreativeDiagnosticRow, triggerEl: HTMLElement | null) => void;
   onIncludePaused: () => void;
+  onIncludeArchived?: () => void;
   onGoLastActivePeriod: () => void;
   onOpenLimits: () => void;
 }) {
@@ -242,14 +246,17 @@ export function DiagnosticoCreativesTable({
         <div className="p-6 text-center">
           <Layers className="mx-auto size-7 text-muted/60" />
           <p className="mt-2 text-sm font-semibold text-fg">
-            {emptyActiveState.pausedAdsAvailableCount > 0
+            {emptyActiveState.pausedAdsAvailableCount > 0 ||
+            emptyActiveState.archivedAdsAvailableCount > 0
               ? "Nenhum anúncio ativo encontrado neste recorte"
               : "Nenhum criativo com entrega neste recorte"}
           </p>
           <p className="mt-1 text-xs text-muted">
             {emptyActiveState.pausedAdsAvailableCount > 0
               ? `Existem ${emptyActiveState.pausedAdsAvailableCount} anúncio(s) pausado(s) com dados no período. Nada foi alterado automaticamente.`
-              : "Ajuste o período ou sincronize os anúncios da conta Meta para preencher a tabela."}
+              : emptyActiveState.archivedAdsAvailableCount > 0
+                ? `Existem ${emptyActiveState.archivedAdsAvailableCount} anúncio(s) arquivado(s) ou excluído(s) com histórico no período. Nada foi apagado.`
+                : "Ajuste o período ou sincronize os anúncios da conta Meta para preencher a tabela."}
           </p>
           <div className="mt-4 flex flex-wrap justify-center gap-2">
             {emptyActiveState.pausedAdsAvailableCount > 0 && (
@@ -257,6 +264,13 @@ export function DiagnosticoCreativesTable({
                 Incluir pausados
               </Button>
             )}
+            {emptyActiveState.pausedAdsAvailableCount === 0 &&
+              emptyActiveState.archivedAdsAvailableCount > 0 &&
+              onIncludeArchived && (
+                <Button variant="primary" size="sm" onClick={onIncludeArchived}>
+                  Ver arquivados / excluídos
+                </Button>
+              )}
             {hasLastActivePeriod && (
               <Button variant="secondary" size="sm" onClick={onGoLastActivePeriod}>
                 <CalendarClock className="size-3.5" /> Ver último período com entrega

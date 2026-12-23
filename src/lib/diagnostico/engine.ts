@@ -1770,7 +1770,8 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
         });
         allFindings.push(adDecision.finding);
 
-        const lastMetaRow = adRows[adRows.length - 1];
+        const sortedAdRows = [...adRows].sort((a, b) => a.date.localeCompare(b.date));
+        const lastMetaRow = sortedAdRows[sortedAdRows.length - 1];
         adNodes.push({
           level: "ad",
           id: adKey,
@@ -1835,7 +1836,8 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
         });
         allFindings.push(asDecision.finding);
 
-        const lastRow = adsetRows[adsetRows.length - 1];
+        const sortedAdsetRows = [...adsetRows].sort((a, b) => a.date.localeCompare(b.date));
+        const lastRow = sortedAdsetRows[sortedAdsetRows.length - 1];
         adNodes.sort((a, b) => b.metrics.spend - a.metrics.spend);
         adsetNodes.push({
           level: "adset",
@@ -1901,7 +1903,8 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
     });
     allFindings.push(campDecision.finding);
 
-    const lastCampRow = campRows[campRows.length - 1];
+    const sortedCampRows = [...campRows].sort((a, b) => a.date.localeCompare(b.date));
+    const lastCampRow = sortedCampRows[sortedCampRows.length - 1];
     adsetNodes.sort((a, b) => b.metrics.spend - a.metrics.spend);
     hierarchy.push({
       level: "campaign",

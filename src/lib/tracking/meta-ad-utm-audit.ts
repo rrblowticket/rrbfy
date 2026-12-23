@@ -1,3 +1,5 @@
+import { resolveEffectiveMetaAdStatus } from "@/lib/meta/ad-status";
+
 export type MetaAdGraphCreativeNode = {
   id: string;
   name?: string;
@@ -148,7 +150,12 @@ export function auditMetaAdNode(
   ad: MetaAdGraphCreativeNode,
   hadDelivery: boolean,
 ): AdUtmAuditItem {
-  const effectiveStatus = String(ad.effective_status ?? ad.status ?? "UNKNOWN").toUpperCase();
+  const effectiveStatus = resolveEffectiveMetaAdStatus({
+    adEffectiveStatus: ad.effective_status,
+    adStatus: ad.status,
+    adsetEffectiveStatus: ad.adset?.effective_status,
+    campaignEffectiveStatus: ad.campaign?.effective_status,
+  });
   const candidates = collectCandidateUrls(ad);
   const primaryLink = candidates[0] ?? null;
 

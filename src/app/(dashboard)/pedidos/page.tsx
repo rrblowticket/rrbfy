@@ -12,7 +12,11 @@ import {
   loadOrderRoutingContext,
   orderBelongsToDashboard,
 } from "@/lib/data/order-routing";
-import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
+import {
+  isSyntheticWebhookSmokeTestOrder,
+  purgeSyntheticSmokeTestOrders,
+  repairHotmartOrdersForUser,
+} from "@/lib/webhooks/normalize";
 import { formatCurrency } from "@/lib/utils";
 
 export const metadata: Metadata = {
@@ -132,6 +136,11 @@ async function PedidosList() {
     }
 
     let rawOrders = (ordersRes.data ?? []) as unknown as RawPedido[];
+
+    if (rawOrders.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
+      await purgeSyntheticSmokeTestOrders(supabase).catch(() => 0);
+      rawOrders = rawOrders.filter((o) => !isSyntheticWebhookSmokeTestOrder(o));
+    }
 
     const hasSuspectHotmartOrder = rawOrders.some(
       (o) =>

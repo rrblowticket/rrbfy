@@ -544,6 +544,11 @@ export async function POST(request: Request) {
     const nickname = String(body.nickname ?? "").trim() || null;
     const productName = String(body.product_name ?? "").trim() || null;
     const deliveryMethod = String(body.delivery_method ?? "both");
+    const hasTestCodeKey = Object.prototype.hasOwnProperty.call(
+      body,
+      "test_event_code",
+    );
+    const testEventCode = String(body.test_event_code ?? "").trim() || null;
 
     if (!id || !name || !pixelId) {
       return NextResponse.json(
@@ -566,6 +571,9 @@ export async function POST(request: Request) {
       purchase_send_mode: String(body.purchase_send_mode ?? "approved_only"),
       purchase_value_mode: String(body.purchase_value_mode ?? "sale_value"),
     };
+    if (hasTestCodeKey) {
+      fullPatch.test_event_code = testEventCode;
+    }
     if (accessToken) {
       fullPatch.access_token = accessToken;
     }
@@ -584,6 +592,9 @@ export async function POST(request: Request) {
         pixel_id: pixelId,
         product_name: productName,
       };
+      if (hasTestCodeKey) {
+        minimalPatch.test_event_code = testEventCode;
+      }
       if (accessToken) {
         minimalPatch.access_token = accessToken;
       }

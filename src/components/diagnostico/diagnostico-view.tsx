@@ -1022,6 +1022,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
             hasLastActivePeriod={Boolean(lastActivePeriodRange)}
             onSelectCreative={openCreativeDrawer}
             onIncludePaused={() => applyQuery({ status: "all_non_archived" })}
+            onIncludeArchived={() => applyQuery({ status: "with_archived" })}
             onGoLastActivePeriod={() => {
               if (lastActivePeriodRange) {
                 applyQuery({

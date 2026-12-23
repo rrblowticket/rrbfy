@@ -9,6 +9,7 @@ import {
   toCents,
 } from "./math";
 import { computeProductEconomics } from "./profiles";
+import { classifyOperationalStatus } from "@/lib/meta/ad-status";
 import type {
   AdStatusFilter,
   AttributionViewMode,
@@ -559,10 +560,14 @@ export function evaluateDiagnosticV2(params: {
     allByCompositeKey.set(compKey, list);
   }
 
+  for (const rows of allByCompositeKey.values()) {
+    rows.sort((a, b) => a.date.localeCompare(b.date));
+  }
+
   const allCandidateAds = Array.from(allByCompositeKey.entries()).map(([compositeKey, rows]) => {
     const first = rows[0];
     const last = rows[rows.length - 1];
-    const effStatus = String(last.effectiveStatus ?? last.status ?? "ACTIVE").toUpperCase();
+    const op = classifyOperationalStatus(last.effectiveStatus, last.status);
     return {
       compositeKey,
       adId: String(first.adId),
@@ -571,7 +576,7 @@ export function evaluateDiagnosticV2(params: {
       adAccountName: String(first.adAccountName ?? first.adAccountId),
       campaignId: String(first.campaignId),
       campaignName: String(first.campaignName),
-      effectiveStatus: effStatus,
+      effectiveStatus: op.effectiveStatus,
     };
   });
 
@@ -592,7 +597,16 @@ export function evaluateDiagnosticV2(params: {
 
     const perAdPeriodSpend = new Map<string, number>();
     const perAdCumCents = new Map<string, number>();
-    const perAdInfo = new Map<string, { adId: string; adName: string; isPaused: boolean; isArchived: boolean }>();
+    const perAdInfo = new Map<
+      string,
+      {
+        adId: string;
+        adName: string;
+        latestDate: string;
+        isPaused: boolean;
+        isArchived: boolean;
+      }
+    >();
 
     // Index dates covered by period metaRows per ad so roundHistoryMetaRows never double-counts
     const coveredPeriodDates = new Map<string, Set<string>>();
@@ -609,13 +623,17 @@ export function evaluateDiagnosticV2(params: {
         set.add(row.date);
         coveredPeriodDates.set(compKey, set);
       }
-      const st = String(row.effectiveStatus ?? row.status ?? "ACTIVE").toUpperCase();
-      perAdInfo.set(compKey, {
-        adId: String(row.adId),
-        adName: String(row.adName ?? row.adId),
-        isPaused: st.includes("PAUS") || st === "INACTIVE",
-        isArchived: st === "ARCHIVED" || st === "DELETED",
-      });
+      const prevInfo = perAdInfo.get(compKey);
+      if (!prevInfo || row.date >= prevInfo.latestDate) {
+        const op = classifyOperationalStatus(row.effectiveStatus, row.status);
+        perAdInfo.set(compKey, {
+          adId: String(row.adId),
+          adName: String(row.adName ?? row.adId),
+          latestDate: row.date,
+          isPaused: op.isPaused,
+          isArchived: op.isArchived,
+        });
+      }
     }
 
     for (const row of historyPool) {
@@ -626,13 +644,15 @@ export function evaluateDiagnosticV2(params: {
       const alreadyCovered = coveredPeriodDates.get(compKey)?.has(row.date) ?? false;
       if (alreadyCovered) continue;
       perAdCumCents.set(compKey, (perAdCumCents.get(compKey) ?? 0) + toCents(row.spend));
-      if (!perAdInfo.has(compKey)) {
-        const st = String(row.effectiveStatus ?? row.status ?? "ACTIVE").toUpperCase();
+      const prevInfo = perAdInfo.get(compKey);
+      if (!prevInfo || row.date >= prevInfo.latestDate) {
+        const op = classifyOperationalStatus(row.effectiveStatus, row.status);
         perAdInfo.set(compKey, {
           adId: String(row.adId),
           adName: String(row.adName ?? row.adId),
-          isPaused: st.includes("PAUS") || st === "INACTIVE",
-          isArchived: st === "ARCHIVED" || st === "DELETED",
+          latestDate: row.date,
+          isPaused: op.isPaused,
+          isArchived: op.isArchived,
         });
       }
     }
@@ -653,9 +673,9 @@ export function evaluateDiagnosticV2(params: {
       const effectiveKey = matchedEntry ? matchedEntry[0] : partKey;
       const info = matchedEntry
         ? matchedEntry[1]
-        : { adId: partKey, adName: partKey, isPaused: false, isArchived: false };
+        : { adId: partKey, adName: partKey, latestDate: "", isPaused: false, isArchived: false };
 
-      if (info.isPaused && statusFilter === "active") {
+      if ((info.isPaused || info.isArchived) && statusFilter === "active") {
         hiddenPausedCount += 1;
       }
 
@@ -759,11 +779,9 @@ export function evaluateDiagnosticV2(params: {
         return false;
       }
 
-      const effStatus = String(last.effectiveStatus ?? last.status ?? "ACTIVE").toUpperCase();
-      const isArchived = effStatus === "ARCHIVED" || effStatus === "DELETED";
-      const isPaused = effStatus.includes("PAUS") || effStatus === "INACTIVE";
+      const op = classifyOperationalStatus(last.effectiveStatus, last.status);
 
-      if (isArchived && statusFilter !== "with_archived") {
+      if (op.isArchived && statusFilter !== "with_archived") {
         archivedInFilterCount += 1;
         return false;
       }
@@ -775,11 +793,11 @@ export function evaluateDiagnosticV2(params: {
         if (!inRound) return false;
       }
 
-      if (statusFilter === "active" && isPaused && !roundParticipantSet) {
-        pausedInFilterCount += 1;
+      if (statusFilter === "active" && !op.isActive) {
+        if (op.isPaused) pausedInFilterCount += 1;
         return false;
       }
-      if (statusFilter === "paused" && !isPaused) {
+      if (statusFilter === "paused" && !op.isPaused) {
         return false;
       }
       return true;
@@ -852,9 +870,10 @@ export function evaluateDiagnosticV2(params: {
     const adsetId = first.adsetId ? String(first.adsetId) : null;
     const adsetName = first.adsetName ? String(first.adsetName) : null;
     const effOrg = first.organizationId || orgId;
-    const effStatus = String(last.effectiveStatus ?? last.status ?? "ACTIVE").toUpperCase();
-    const isArchived = effStatus === "ARCHIVED" || effStatus === "DELETED";
-    const isPaused = effStatus.includes("PAUS") || effStatus === "INACTIVE";
+    const op = classifyOperationalStatus(last.effectiveStatus, last.status);
+    const effStatus = op.effectiveStatus;
+    const isArchived = op.isArchived;
+    const isPaused = op.isPaused;
     const pausedAt = last.pausedAt ? String(last.pausedAt) : null;
 
     let spendCents = 0;

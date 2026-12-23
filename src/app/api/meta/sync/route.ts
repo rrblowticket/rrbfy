@@ -7,6 +7,11 @@ import {
 } from "@/lib/data/active-dashboard";
 import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
 import { syncHotmartSalesForUser } from "@/lib/webhooks/hotmart-sync";
+import {
+  fetchLiveMetaAccountAdsCatalog,
+  isSyntheticCsvAdId,
+  resolveAdStatusFromCatalog,
+} from "@/lib/meta/ad-status";
 
 const GRAPH_VERSION = "v21.0";
 const SAO_PAULO_TZ = "America/Sao_Paulo";
@@ -43,51 +48,6 @@ type MetaInsightRow = {
   video_p75_watched_actions?: MetaAction[];
   video_p95_watched_actions?: MetaAction[];
   video_p100_watched_actions?: MetaAction[];
-};
-
-type MetaAdEnrichment = {
-  effective_status: string | null;
-  paused_at: string | null;
-  budget: number;
-  budget_type: "CBO" | "ABO" | null;
-  creative_format: "video" | "image" | "carousel" | null;
-  thumbnail_url: string | null;
-};
-
-type MetaAdApiNode = {
-  id: string;
-  effective_status?: string;
-  status?: string;
-  updated_time?: string;
-  adset?: {
-    id?: string;
-    daily_budget?: string;
-    lifetime_budget?: string;
-  };
-  campaign?: {
-    id?: string;
-    daily_budget?: string;
-    lifetime_budget?: string;
-  };
-  creative?: {
-    id?: string;
-    thumbnail_url?: string;
-    image_url?: string;
-    video_id?: string;
-    object_story_spec?: {
-      video_data?: {
-        video_id?: string;
-        image_url?: string;
-      };
-      link_data?: {
-        picture?: string;
-        child_attachments?: unknown[];
-      };
-      photo_data?: {
-        url?: string;
-      };
-    };
-  };
 };
 
 function formatDateInTZ(d: Date): string {
@@ -160,94 +120,6 @@ function isMissingColumnError(err: { code?: string; message?: string } | null): 
   if (err.code === "42703" || err.code === "PGRST204") return true;
   const msg = err.message ?? "";
   return /column .* does not exist/i.test(msg) || /schema cache/i.test(msg);
-}
-
-async function fetchAdsMetadata(
-  accountId: string,
-  accessToken: string,
-): Promise<Map<string, MetaAdEnrichment>> {
-  const map = new Map<string, MetaAdEnrichment>();
-  try {
-    const url = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/act_${accountId}/ads`);
-    url.searchParams.set(
-      "fields",
-      "id,effective_status,status,updated_time,adset{id,daily_budget,lifetime_budget},campaign{id,daily_budget,lifetime_budget},creative{id,thumbnail_url,image_url,video_id,object_story_spec}",
-    );
-    url.searchParams.set("limit", "500");
-    url.searchParams.set("access_token", accessToken);
-
-    let nextUrl: string | null = url.toString();
-    let pages = 0;
-
-    while (nextUrl && pages < 5) {
-      pages += 1;
-      const res = await fetch(nextUrl, { cache: "no-store" });
-      if (!res.ok) break;
-      const json = (await res.json()) as {
-        data?: MetaAdApiNode[];
-        paging?: { next?: string };
-        error?: { message?: string };
-      };
-      if (json.error || !json.data) break;
-
-      for (const ad of json.data) {
-        if (!ad.id) continue;
-        const effectiveStatus = ad.effective_status ?? ad.status ?? null;
-        const campBudgetCents = Number(
-          ad.campaign?.daily_budget ?? ad.campaign?.lifetime_budget ?? 0,
-        );
-        const adsetBudgetCents = Number(
-          ad.adset?.daily_budget ?? ad.adset?.lifetime_budget ?? 0,
-        );
-        let budgetType: "CBO" | "ABO" | null = null;
-        let budget = 0;
-        if (Number.isFinite(campBudgetCents) && campBudgetCents > 0) {
-          budgetType = "CBO";
-          budget = Math.round(campBudgetCents) / 100;
-        } else if (Number.isFinite(adsetBudgetCents) && adsetBudgetCents > 0) {
-          budgetType = "ABO";
-          budget = Math.round(adsetBudgetCents) / 100;
-        }
-
-        const spec = ad.creative?.object_story_spec;
-        let creativeFormat: "video" | "image" | "carousel" | null = null;
-        if (ad.creative?.video_id || spec?.video_data) {
-          creativeFormat = "video";
-        } else if (spec?.link_data?.child_attachments && spec.link_data.child_attachments.length > 0) {
-          creativeFormat = "carousel";
-        } else if (
-          ad.creative?.thumbnail_url ||
-          ad.creative?.image_url ||
-          spec?.link_data ||
-          spec?.photo_data
-        ) {
-          creativeFormat = "image";
-        }
-
-        const thumbnailUrl =
-          ad.creative?.thumbnail_url ??
-          ad.creative?.image_url ??
-          spec?.video_data?.image_url ??
-          spec?.link_data?.picture ??
-          spec?.photo_data?.url ??
-          null;
-
-        map.set(ad.id, {
-          effective_status: effectiveStatus,
-          paused_at: effectiveStatus === "PAUSED" ? (ad.updated_time ?? null) : null,
-          budget,
-          budget_type: budgetType,
-          creative_format: creativeFormat,
-          thumbnail_url: thumbnailUrl,
-        });
-      }
-
-      nextUrl = json.paging?.next ?? null;
-    }
-  } catch {
-    /* Optional enrichment: insights sync must still succeed if ads metadata fails */
-  }
-  return map;
 }
 
 function normalizeAccountId(raw: string): string {
@@ -403,7 +275,11 @@ export async function POST(request: Request) {
     firstUrl.searchParams.set("access_token", acc.access_token);
 
     try {
-      const adsMetaPromise = fetchAdsMetadata(acc.account_id, acc.access_token);
+      const catalogPromise = fetchLiveMetaAccountAdsCatalog(
+        acc.account_id,
+        acc.access_token,
+        { forceRefresh: true },
+      );
       const insights: MetaInsightRow[] = [];
       let nextUrl: string | null = firstUrl.toString();
       let pageCount = 0;
@@ -427,7 +303,7 @@ export async function POST(request: Request) {
         nextUrl = json.paging?.next ?? null;
       }
 
-      const adsMeta = await adsMetaPromise;
+      const catalog = await catalogPromise;
 
       if (insights.length > 0) {
         const dates = Array.from(new Set(insights.map((r) => r.date_start)));
@@ -441,7 +317,13 @@ export async function POST(request: Request) {
         const fullPayload: Record<string, unknown>[] = [];
 
         for (const r of insights) {
-          const meta = r.ad_id ? adsMeta.get(r.ad_id) : undefined;
+          const meta = r.ad_id ? catalog.ads.get(r.ad_id) : undefined;
+          const resolvedStatus = resolveAdStatusFromCatalog(
+            r.ad_id,
+            catalog,
+            null,
+            "PAUSED",
+          );
           const videoPlays = extractNullableInt(r.video_play_actions);
           const thruplays = extractNullableInt(r.video_thruplay_watched_actions);
           const videoAvgTimeSec = extractNullableDecimal(r.video_avg_time_watched_actions);
@@ -468,7 +350,7 @@ export async function POST(request: Request) {
             adset_name: r.adset_name ?? null,
             ad_id: r.ad_id ?? null,
             ad_name: r.ad_name ?? null,
-            status: meta?.effective_status ?? "ACTIVE",
+            status: resolvedStatus,
             budget: meta?.budget ?? 0,
             spend: Number(r.spend ?? 0),
             impressions: Number(r.impressions ?? 0),
@@ -507,7 +389,7 @@ export async function POST(request: Request) {
             video_p100: videoP100,
             meta_purchases: extractAction(r.actions, purchaseActionTypes),
             meta_purchase_value: extractActionDecimal(r.action_values, purchaseActionTypes),
-            effective_status: meta?.effective_status ?? null,
+            effective_status: resolvedStatus,
             paused_at: meta?.paused_at ?? null,
             budget_type: meta?.budget_type ?? null,
             creative_format: meta?.creative_format ?? (hasVideoSignals ? "video" : null),
@@ -526,6 +408,92 @@ export async function POST(request: Request) {
           continue;
         }
         totalRows += basePayload.length;
+      }
+
+      if (catalog.fetchedOk) {
+        type ExistingMetaStatusRow = {
+          ad_id: string | null;
+          status?: string | null;
+          effective_status?: string | null;
+          thumbnail_url?: string | null;
+        };
+        let hasExtraMetaCols = true;
+        let existingMetaRes = await supabase
+          .from("meta_metrics")
+          .select("ad_id,status,effective_status,thumbnail_url")
+          .eq("ad_account_id", acc.id)
+          .not("ad_id", "is", null);
+
+        if (isMissingColumnError(existingMetaRes.error)) {
+          hasExtraMetaCols = false;
+          existingMetaRes = (await supabase
+            .from("meta_metrics")
+            .select("ad_id,status")
+            .eq("ad_account_id", acc.id)
+            .not("ad_id", "is", null)) as typeof existingMetaRes;
+        }
+
+        const staleUpdates = new Map<
+          string,
+          { liveStatus: string; liveThumb: string | null }
+        >();
+        for (const row of (existingMetaRes.data ?? []) as unknown as ExistingMetaStatusRow[]) {
+          const adId = row.ad_id ? String(row.ad_id) : "";
+          if (!adId || isSyntheticCsvAdId(adId)) continue;
+          const liveStatus = resolveAdStatusFromCatalog(
+            adId,
+            catalog,
+            row.effective_status,
+            row.status,
+          );
+          const dbEff = (row.effective_status ?? "").trim().toUpperCase();
+          const dbSt = (row.status ?? "").trim().toUpperCase();
+          const liveThumb = catalog.ads.get(adId)?.thumbnail_url ?? null;
+          const needsStatusFix =
+            dbSt !== liveStatus || (hasExtraMetaCols && dbEff !== liveStatus);
+          const needsThumbFix =
+            hasExtraMetaCols && !row.thumbnail_url && Boolean(liveThumb);
+          if (needsStatusFix || needsThumbFix) {
+            staleUpdates.set(adId, {
+              liveStatus,
+              liveThumb: needsThumbFix ? liveThumb : null,
+            });
+          }
+        }
+
+        if (staleUpdates.size > 0) {
+          await Promise.allSettled(
+            Array.from(staleUpdates.entries()).map(async ([adId, patch]) => {
+              if (hasExtraMetaCols) {
+                const payload: Record<string, unknown> = {
+                  status: patch.liveStatus,
+                  effective_status: patch.liveStatus,
+                };
+                if (patch.liveThumb) {
+                  payload.thumbnail_url = patch.liveThumb;
+                }
+                const res = await supabase
+                  .from("meta_metrics")
+                  .update(payload)
+                  .eq("ad_account_id", acc.id)
+                  .eq("ad_id", adId);
+                if (isMissingColumnError(res.error)) {
+                  await supabase
+                    .from("meta_metrics")
+                    .update({ status: patch.liveStatus })
+                    .eq("ad_account_id", acc.id)
+                    .eq("ad_id", adId);
+                }
+              } else {
+                await supabase
+                  .from("meta_metrics")
+                  .update({ status: patch.liveStatus })
+                  .eq("ad_account_id", acc.id)
+                  .eq("ad_id", adId);
+              }
+            }),
+          );
+        }
       }
 
       await supabase

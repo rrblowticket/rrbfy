@@ -160,10 +160,105 @@ function splitPipeFallback(
   };
 }
 
+const HOTMART_SMOKE_TEST_TX_IDS = new Set([
+  "HP16015479281022",
+  "HP12345678901234",
+]);
+
+export function isSyntheticWebhookSmokeTestOrder(order: {
+  platform?: string | null;
+  external_order_id?: string | null;
+  externalOrderId?: string | null;
+  product_name?: string | null;
+  productName?: string | null;
+  customer_email?: string | null;
+  customerEmail?: string | null;
+}): boolean {
+  const extId = String(order.external_order_id ?? order.externalOrderId ?? "")
+    .trim()
+    .toUpperCase();
+  if (
+    HOTMART_SMOKE_TEST_TX_IDS.has(extId) ||
+    /^(?:TEST|WEBHOOK[_-]?TEST|PING[_-]?TEST|000000+)$/i.test(extId)
+  ) {
+    return true;
+  }
+
+  const prod = String(order.product_name ?? order.productName ?? "")
+    .trim()
+    .toLowerCase();
+  if (
+    /^produto\s+test(?:e)?\s+postback\d*$/i.test(prod) ||
+    prod === "test product" ||
+    prod === "produto de teste webhook"
+  ) {
+    return true;
+  }
+
+  const email = String(order.customer_email ?? order.customerEmail ?? "")
+    .trim()
+    .toLowerCase();
+  if (
+    /^testecomprador\d*postman\d*@example\.com$/i.test(email) ||
+    /^test(?:e)?[_.-]?(?:buyer|comprador|webhook).*@example\.com$/i.test(email)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function isPlatformWebhookSmokeTestPayload(
+  platform: WebhookPlatform,
+  body: Record<string, unknown>,
+): boolean {
+  if (body.test === true || body.is_test === true) return true;
+
+  if (platform === "hotmart") {
+    const hottok = String(body.hottok ?? "").trim().toLowerCase();
+    if (hottok === "test" || hottok.startsWith("test_")) return true;
+    const data = (body.data ?? {}) as Record<string, unknown>;
+    const purchase = (data.purchase ?? {}) as Record<string, unknown>;
+    const product = (data.product ?? {}) as Record<string, unknown>;
+    const buyer = (data.buyer ?? {}) as Record<string, unknown>;
+    if (product.id === 0 || String(product.id ?? "").trim() === "0") {
+      return true;
+    }
+    return isSyntheticWebhookSmokeTestOrder({
+      platform: "hotmart",
+      externalOrderId: String(purchase.transaction ?? body.id ?? ""),
+      productName: typeof product.name === "string" ? product.name : null,
+      customerEmail: typeof buyer.email === "string" ? buyer.email : null,
+    });
+  }
+
+  if (platform === "mercadopago") {
+    if (body.live_mode === false) return true;
+  }
+
+  const data = (body.data ?? body) as Record<string, unknown>;
+  const prodObj = (body.Product ?? data.product ?? {}) as Record<string, unknown>;
+  const custObj = (body.Customer ?? body.customer ?? data.customer ?? body.payer ?? {}) as Record<string, unknown>;
+  return isSyntheticWebhookSmokeTestOrder({
+    platform,
+    externalOrderId: String(
+      body.order_id ?? body.sale_id ?? data.id ?? body.id ?? "",
+    ),
+    productName: String(
+      prodObj.product_name ?? prodObj.name ?? body.description ?? "",
+    ),
+    customerEmail: typeof custObj.email === "string" ? custObj.email : null,
+  });
+}
+
 export function normalizePayload(
   platform: WebhookPlatform,
   body: Record<string, unknown>,
 ): NormalizedOrder | null {
+  if (isPlatformWebhookSmokeTestPayload(platform, body)) {
+    return null;
+  }
+
   if (platform === "hotmart") {
     const rawEvent = String(body.event ?? "").toUpperCase();
     if (
@@ -406,6 +501,43 @@ export function normalizePayload(
 }
 
 /**
+ * Deletes known synthetic webhook configuration smoke-test rows (such as Hotmart's
+ * "Produto test postback2" / HP16015479281022) from `sales_orders`.
+ */
+export async function purgeSyntheticSmokeTestOrders(
+  supabase: SupabaseClient,
+  userId?: string,
+): Promise<number> {
+  let q = supabase
+    .from("sales_orders")
+    .select("id,platform,external_order_id,product_name")
+    .or(
+      "external_order_id.in.(HP16015479281022,HP12345678901234),product_name.ilike.Produto test postback%,product_name.ilike.Produto teste postback%",
+    );
+  if (userId) {
+    q = q.eq("user_id", userId);
+  }
+  const { data } = await q;
+  const rows = (data ?? []) as Array<{
+    id: string;
+    platform?: string | null;
+    external_order_id?: string | null;
+    product_name?: string | null;
+  }>;
+  const idsToDelete = rows
+    .filter((r) => isSyntheticWebhookSmokeTestOrder(r))
+    .map((r) => r.id);
+  if (idsToDelete.length === 0) return 0;
+
+  let delQ = supabase.from("sales_orders").delete().in("id", idsToDelete);
+  if (userId) {
+    delQ = delQ.eq("user_id", userId);
+  }
+  const { error } = await delQ;
+  return error ? 0 : idsToDelete.length;
+}
+
+/**
  * Re-parses stored raw Hotmart payloads in `webhook_events` to fix historical orders
  * that previously stored `commissions[0]` (`MARKETPLACE` fee) instead of `PRODUCER` commission
  * or missed/truncated UTMs from `xcod`/`sck`.
@@ -414,6 +546,8 @@ export async function repairHotmartOrdersForUser(
   supabase: SupabaseClient,
   userId?: string,
 ): Promise<number> {
+  const purged = await purgeSyntheticSmokeTestOrders(supabase, userId).catch(() => 0);
+
   let evQuery = supabase
     .from("webhook_events")
     .select("payload,created_at")
@@ -426,7 +560,7 @@ export async function repairHotmartOrdersForUser(
   }
 
   const { data: events } = await evQuery;
-  if (!events || events.length === 0) return 0;
+  if (!events || events.length === 0) return purged;
 
   const hasMetaId = (v: string | null | undefined) =>
     Boolean(v && /(?:^|\|)\d{8,}$/.test(v.trim()));
@@ -556,5 +690,5 @@ export async function repairHotmartOrdersForUser(
     }
   }
 
-  return repaired;
+  return repaired + purged;
 }

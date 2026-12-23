@@ -10,6 +10,8 @@ import {
   orderBelongsToDashboard,
 } from "@/lib/data/order-routing";
 import {
+  isSyntheticWebhookSmokeTestOrder,
+  purgeSyntheticSmokeTestOrders,
   repairHotmartOrdersForUser,
   rootCheckoutKey,
 } from "@/lib/webhooks/normalize";
@@ -377,6 +379,11 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
 
   const metaRows = (metaRes.data ?? []) as MetaMetricRow[];
   let rawOrders = (ordersRes.data ?? []) as unknown as SalesOrderRow[];
+
+  if (rawOrders.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
+    await purgeSyntheticSmokeTestOrders(supabase).catch(() => 0);
+    rawOrders = rawOrders.filter((o) => !isSyntheticWebhookSmokeTestOrder(o));
+  }
 
   // Auto-repair any historical Hotmart order whose net_amount accidentally stored the MARKETPLACE fee
   const hasSuspectHotmartOrder = rawOrders.some(
