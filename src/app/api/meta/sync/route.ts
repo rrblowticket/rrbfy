@@ -261,6 +261,8 @@ export async function POST(request: Request) {
   ];
 
   let totalRows = 0;
+  let activeAdsCount = 0;
+  const accountNames = accountsToSync.map((a) => a.name);
   const errors: string[] = [];
 
   for (const acc of accountsToSync) {
@@ -304,6 +306,13 @@ export async function POST(request: Request) {
       }
 
       const catalog = await catalogPromise;
+      if (catalog.fetchedOk) {
+        for (const ad of catalog.ads.values()) {
+          if (ad.effective_status === "ACTIVE") activeAdsCount += 1;
+        }
+      } else if (catalog.errorMessage) {
+        errors.push(`${acc.name}: ${catalog.errorMessage}`);
+      }
 
       if (insights.length > 0) {
         const dates = Array.from(new Set(insights.map((r) => r.date_start)));
@@ -513,6 +522,8 @@ export async function POST(request: Request) {
     ok: errors.length === 0,
     syncedAccounts: accountsToSync.length,
     syncedRows: totalRows,
+    activeAdsCount,
+    accountNames,
     syncedAt: new Date().toISOString(),
     hotmartConnected: hotmartRes.connected,
     hotmartSynced: hotmartRes.synced,

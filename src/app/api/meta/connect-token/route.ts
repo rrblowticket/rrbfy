@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import { discoverMetaAdAccounts } from "@/lib/meta/ad-status";
 
 /**
  * 1-click Meta connection via access token:
- * Calls /me and /me/adaccounts and imports every ad account grouped by profile_name.
+ * Calls discoverMetaAdAccounts (/me, paginated /me/adaccounts, and /me/businesses)
+ * and imports every ad account grouped by profile_name.
  */
 export async function POST(request: Request) {
   if (!isSupabaseConfigured) {
@@ -29,40 +31,19 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false, error: "Cole o Token de Acesso da Meta." }, { status: 400 });
   }
 
-  const [meRes, accountsRes] = await Promise.all([
-    fetch(
-      `https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(accessToken)}`,
-      { cache: "no-store" },
-    ),
-    fetch(
-      `https://graph.facebook.com/v21.0/me/adaccounts?fields=id,account_id,name,account_status&limit=100&access_token=${encodeURIComponent(accessToken)}`,
-      { cache: "no-store" },
-    ),
-  ]);
-
-  const meJson = (await meRes.json()) as {
-    name?: string;
-    error?: { message?: string };
-  };
-  const accJson = (await accountsRes.json()) as {
-    data?: { id: string; account_id: string; name: string; account_status: number }[];
-    error?: { message?: string };
-  };
-
-  if (!accountsRes.ok || accJson.error) {
+  const discovery = await discoverMetaAdAccounts(accessToken, { timeoutMs: 9000 });
+  if (!discovery.ok) {
     return NextResponse.json(
       {
         ok: false,
         error:
-          accJson.error?.message ??
-          meJson.error?.message ??
-          "Token inválido ou sem permissão ads_read.",
+          discovery.error ?? "Token inválido ou sem permissão ads_read.",
       },
       { status: 400 },
     );
   }
 
-  const list = accJson.data ?? [];
+  const list = discovery.accounts;
   if (list.length === 0) {
     return NextResponse.json(
       { ok: false, error: "Nenhuma conta de anúncios encontrada neste token." },
@@ -70,14 +51,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const profileName = meJson.name ?? "Perfil Meta (Token)";
+  const profileName = discovery.profileName ?? "Perfil Meta (Token)";
   let savedCount = 0;
 
   for (const acc of list) {
-    const extId = String(acc.account_id || acc.id || "").replace(/^act_/, "");
+    const extId = acc.accountId;
     if (!extId) continue;
-    const accName = acc.name || `Conta ${extId}`;
-    const accStatus = acc.account_status === 1 ? "active" : "paused";
+    const accName = acc.name;
+    const accStatus = acc.status;
 
     // Check if already exists for this dashboard
     let existingQuery = supabase

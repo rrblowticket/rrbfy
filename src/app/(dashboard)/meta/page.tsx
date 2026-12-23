@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
-import { PageHeader } from "@/components/ui/page-header";
 import { MetaView } from "@/components/meta/meta-view";
 import { getMetaPageData, resolveMetaFilters } from "@/lib/data/meta";
 
@@ -23,10 +22,16 @@ async function MetaContent({
 
 function MetaSkeleton() {
   return (
-    <div className="animate-pulse space-y-4">
-      <div className="h-10 rounded-xl border border-line bg-surface" />
-      <div className="h-28 rounded-xl border border-line bg-surface" />
-      <div className="h-96 rounded-xl border border-line bg-surface" />
+    <div className="animate-pulse space-y-3">
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="h-11 rounded-t-lg border border-line bg-surface" />
+        <div className="h-11 rounded-t-lg border border-line bg-surface" />
+        <div className="h-11 rounded-t-lg border border-line bg-surface" />
+        <div className="h-11 rounded-t-lg border border-line bg-surface" />
+      </div>
+      <div className="h-10 rounded-md border border-line bg-surface" />
+      <div className="h-20 rounded-md border border-line bg-surface" />
+      <div className="h-80 rounded-lg border border-line bg-surface" />
     </div>
   );
 }
@@ -37,14 +42,8 @@ export default function MetaPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   return (
-    <>
-      <PageHeader
-        title="Meta Ads"
-        description="Gerencie contas, campanhas, conjuntos e anúncios com atribuição automática de vendas por UTM."
-      />
-      <Suspense fallback={<MetaSkeleton />}>
-        <MetaContent searchParamsPromise={searchParams} />
-      </Suspense>
-    </>
+    <Suspense fallback={<MetaSkeleton />}>
+      <MetaContent searchParamsPromise={searchParams} />
+    </Suspense>
   );
 }

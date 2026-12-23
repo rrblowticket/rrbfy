@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import { discoverMetaAdAccounts } from "@/lib/meta/ad-status";
 
 function htmlPage(title: string, message: string, ok: boolean) {
   return new NextResponse(
@@ -87,15 +88,8 @@ export async function GET(request: Request) {
     ? new Date(Date.now() + tokenJson.expires_in * 1000).toISOString()
     : null;
 
-  const [meRes, accountsRes] = await Promise.all([
-    fetch(`https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(accessToken)}`),
-    fetch(`https://graph.facebook.com/v21.0/me/adaccounts?fields=id,account_id,name,account_status&limit=100&access_token=${encodeURIComponent(accessToken)}`),
-  ]);
-
-  const me = (await meRes.json()) as { name?: string };
-  const accountsJson = (await accountsRes.json()) as {
-    data?: { id: string; account_id: string; name: string; account_status: number }[];
-  };
+  const discovery = await discoverMetaAdAccounts(accessToken, { timeoutMs: 9000 });
+  const me = { name: discovery.profileName ?? undefined };
 
   const admin = createAdminClient();
   const sessionClient = await createClient();
@@ -103,7 +97,7 @@ export async function GET(request: Request) {
     data: { user: sessionUser },
   } = await sessionClient.auth.getUser();
 
-  const list = accountsJson.data ?? [];
+  const list = discovery.accounts;
   let savedCount = 0;
   let lastDbError: string | null = null;
 
@@ -171,10 +165,10 @@ export async function GET(request: Request) {
   };
 
   for (const acc of list) {
-    const extId = String(acc.account_id || acc.id || "").replace(/^act_/, "");
+    const extId = acc.accountId;
     if (!extId) continue;
-    const accName = acc.name || `Conta ${extId}`;
-    const accStatus = acc.account_status === 1 ? "active" : "paused";
+    const accName = acc.name;
+    const accStatus = acc.status;
 
     let err = await trySaveWith(admin, extId, accName, accStatus);
     if (err && sessionUser && sessionUser.id === uid) {

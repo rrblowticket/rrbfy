@@ -163,6 +163,11 @@ function DashboardIntegrationsWizard() {
 
   const [accounts, setAccounts] = useState<AdAccountItem[]>([]);
   const [savingAccount, setSavingAccount] = useState(false);
+  const [refreshingAccounts, setRefreshingAccounts] = useState(false);
+  const [metaRefreshFeedback, setMetaRefreshFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [accountError, setAccountError] = useState<string | null>(null);
   const metaAccounts = accounts.filter((account) => account.platform === "meta");
   const selectedMetaAccounts = metaAccounts.filter((account) => account.selected);
@@ -408,6 +413,56 @@ function DashboardIntegrationsWizard() {
       setAccountError(error instanceof Error ? error.message : "Erro ao salvar a conta de anúncios.");
     } finally {
       setSavingAccount(false);
+    }
+  }
+
+  async function refreshMetaAccounts() {
+    if (!current?.id) return;
+    setRefreshingAccounts(true);
+    setMetaRefreshFeedback(null);
+    setAccountError(null);
+    try {
+      const res = await fetch("/api/meta/refresh-accounts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dashboard_id: current.id }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        discovered?: number;
+        added?: number;
+        updated?: number;
+        warning?: string | null;
+        error?: string | null;
+      };
+      if (!res.ok || !json.ok) {
+        setMetaRefreshFeedback({
+          ok: false,
+          text:
+            json.error ??
+            json.warning ??
+            "Não foi possível buscar novas contas na Meta.",
+        });
+      } else {
+        const added = Number(json.added ?? 0);
+        const discovered = Number(json.discovered ?? 0);
+        const base =
+          added > 0
+            ? `${discovered} conta(s) encontrada(s) na Meta (${added} nova(s) adicionada(s)). Selecione a conta desejada abaixo.`
+            : `${discovered} conta(s) sincronizada(s) com a Meta.`;
+        setMetaRefreshFeedback({
+          ok: true,
+          text: json.warning ? `${base} Aviso: ${json.warning}` : base,
+        });
+      }
+      await loadAll(false);
+    } catch {
+      setMetaRefreshFeedback({
+        ok: false,
+        text: "Falha de rede ao consultar contas na Meta.",
+      });
+    } finally {
+      setRefreshingAccounts(false);
     }
   }
 
@@ -823,16 +878,35 @@ function DashboardIntegrationsWizard() {
             description="Autorize seu perfil do Facebook (inclusive via navegador multi-login como Dolphin Anty) e selecione a conta de anúncios."
             action={
               <div className="flex items-center gap-2">
-                <Button variant="secondary" size="sm" disabled={savingAccount} onClick={() => loadAll(false)}>
-                  <RefreshCw /> Atualizar
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={savingAccount || refreshingAccounts}
+                  onClick={() => void refreshMetaAccounts()}
+                >
+                  <RefreshCw className={cn(refreshingAccounts && "animate-spin")} />
+                  {refreshingAccounts ? "Buscando…" : "Atualizar"}
                 </Button>
-                <Button size="sm" disabled={savingAccount} onClick={openMetaModal}>
+                <Button size="sm" disabled={savingAccount || refreshingAccounts} onClick={openMetaModal}>
                   <Plus /> Adicionar perfil
                 </Button>
               </div>
             }
           />
           <div className="space-y-5 p-5">
+            {metaRefreshFeedback && (
+              <div
+                role={metaRefreshFeedback.ok ? "status" : "alert"}
+                className={cn(
+                  "rounded-lg border px-3.5 py-2.5 text-xs",
+                  metaRefreshFeedback.ok
+                    ? "border-positive/30 bg-positive/10 text-positive"
+                    : "border-negative/30 bg-negative/10 text-negative",
+                )}
+              >
+                {metaRefreshFeedback.text}
+              </div>
+            )}
             {metaAccounts.length === 0 ? (
               <div className="rounded-xl border border-dashed border-line bg-app/60 p-8 text-center">
                 <Megaphone className="mx-auto mb-2 size-7 text-primary" />

@@ -6,6 +6,52 @@ export type OperationalStatusClassification = {
   labelPtBr: string;
 };
 
+export type DiscoveredMetaAdAccount = {
+  accountId: string;
+  name: string;
+  accountStatus: number;
+  status: "active" | "paused";
+  currency: string | null;
+  amountSpent: number | null;
+  spendCap: number | null;
+  fundingSourceDisplay: string | null;
+  businessName: string | null;
+};
+
+export type LiveMetaAccountDetails = {
+  id: string;
+  name: string | null;
+  account_status: number | null;
+  account_status_label: string;
+  is_restricted: boolean;
+  currency: string | null;
+  amount_spent: number | null;
+  spend_cap: number | null;
+  funding_source_display: string | null;
+};
+
+export type LiveMetaCampaignDetail = {
+  id: string;
+  name: string;
+  effective_status: string;
+  budget: number;
+  budget_type: "CBO" | "ABO" | null;
+  max_spend: number | null;
+  updated_time: string | null;
+};
+
+export type LiveMetaAdsetDetail = {
+  id: string;
+  name: string;
+  campaign_id: string | null;
+  effective_status: string;
+  budget: number;
+  bid_cap: number | null;
+  min_spend: number | null;
+  max_spend: number | null;
+  updated_time: string | null;
+};
+
 export type LiveMetaAdEnrichment = {
   effective_status: string;
   paused_at: string | null;
@@ -15,6 +61,13 @@ export type LiveMetaAdEnrichment = {
   thumbnail_url: string | null;
   adset_id: string | null;
   campaign_id: string | null;
+  name?: string | null;
+  updated_time?: string | null;
+  adset_name?: string | null;
+  campaign_name?: string | null;
+  bid_cap?: number | null;
+  min_spend?: number | null;
+  max_spend?: number | null;
 };
 
 export type LiveMetaAccountAdsCatalog = {
@@ -23,6 +76,10 @@ export type LiveMetaAccountAdsCatalog = {
   ads: Map<string, LiveMetaAdEnrichment>;
   adsets: Map<string, string>;
   campaigns: Map<string, string>;
+  accountDetails?: LiveMetaAccountDetails | null;
+  campaignDetails?: Map<string, LiveMetaCampaignDetail>;
+  adsetDetails?: Map<string, LiveMetaAdsetDetail>;
+  errorMessage?: string | null;
 };
 
 type MetaAdGraphNode = {
@@ -33,17 +90,25 @@ type MetaAdGraphNode = {
   updated_time?: string;
   adset?: {
     id?: string;
+    name?: string;
     effective_status?: string;
     status?: string;
     daily_budget?: string;
     lifetime_budget?: string;
+    bid_amount?: string;
+    daily_min_spend_target?: string;
+    daily_spend_cap?: string;
+    updated_time?: string;
   };
   campaign?: {
     id?: string;
+    name?: string;
     effective_status?: string;
     status?: string;
     daily_budget?: string;
     lifetime_budget?: string;
+    spend_cap?: string;
+    updated_time?: string;
   };
   creative?: {
     id?: string;
@@ -63,6 +128,22 @@ type MetaAdGraphNode = {
         url?: string;
       };
     };
+  };
+};
+
+type MetaAdAccountGraphNode = {
+  id?: string;
+  account_id?: string;
+  name?: string;
+  account_status?: number;
+  currency?: string;
+  amount_spent?: string;
+  spend_cap?: string;
+  funding_source_details?: {
+    display_string?: string;
+  };
+  business?: {
+    name?: string;
   };
 };
 
@@ -234,13 +315,238 @@ export function parseImportedMetaStatus(rawStatus?: string | null): string {
   return "PAUSED";
 }
 
-function emptyCatalog(): LiveMetaAccountAdsCatalog {
+function centsToUnits(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.round(n) / 100;
+}
+
+export function mapMetaAccountStatusLabel(code?: number | null): {
+  label: string;
+  isRestricted: boolean;
+  isActive: boolean;
+} {
+  switch (code) {
+    case 1:
+      return { label: "Ativa", isRestricted: false, isActive: true };
+    case 2:
+      return { label: "Desativada", isRestricted: true, isActive: false };
+    case 3:
+      return { label: "Pendente", isRestricted: true, isActive: false };
+    case 7:
+      return { label: "Em análise", isRestricted: true, isActive: false };
+    case 8:
+      return { label: "Aguardando pagamento", isRestricted: true, isActive: false };
+    case 9:
+      return { label: "Em carência", isRestricted: true, isActive: false };
+    case 100:
+    case 101:
+      return { label: "Encerrada", isRestricted: true, isActive: false };
+    default:
+      return { label: "Pausada", isRestricted: false, isActive: false };
+  }
+}
+
+export function isRestrictedOperationalStatus(
+  rawEffectiveStatus?: string | null,
+): boolean {
+  const s = normStatus(rawEffectiveStatus);
+  return (
+    s === "DISAPPROVED" ||
+    s === "WITH_ISSUES" ||
+    s === "PENDING_BILLING_INFO" ||
+    s === "CAMPAIGN_DISAPPROVED" ||
+    s === "ADSET_DISAPPROVED" ||
+    s === "ACCOUNT_DISABLED" ||
+    s === "IN_GRACE_PERIOD" ||
+    s === "UNSETTLED"
+  );
+}
+
+function normalizeDiscoveredAccount(
+  raw: MetaAdAccountGraphNode,
+  fallbackBusinessName: string | null = null,
+): DiscoveredMetaAdAccount | null {
+  const accountId = String(raw.account_id || raw.id || "")
+    .trim()
+    .replace(/^act_/, "");
+  if (!accountId) return null;
+  const statusCode = Number(raw.account_status ?? 0);
+  return {
+    accountId,
+    name: (raw.name ?? "").trim() || `Conta ${accountId}`,
+    accountStatus: Number.isFinite(statusCode) ? statusCode : 0,
+    status: statusCode === 1 ? "active" : "paused",
+    currency: raw.currency ?? null,
+    amountSpent: centsToUnits(raw.amount_spent),
+    spendCap: centsToUnits(raw.spend_cap),
+    fundingSourceDisplay: raw.funding_source_details?.display_string ?? null,
+    businessName: raw.business?.name ?? fallbackBusinessName ?? null,
+  };
+}
+
+async function fetchRawJsonWithTimeout<T>(
+  urlStr: string,
+  timeoutMs: number,
+): Promise<{ ok: boolean; json?: T; error?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(urlStr, {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    const json = (await res.json().catch(() => null)) as
+      | (T & { error?: { message?: string } })
+      | null;
+    if (!res.ok || !json || json.error) {
+      return {
+        ok: false,
+        error: json?.error?.message ?? `HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, json };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Falha de rede na Meta API",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function discoverMetaAdAccounts(
+  accessToken: string,
+  opts?: { timeoutMs?: number },
+): Promise<{
+  ok: boolean;
+  profileName: string | null;
+  accounts: DiscoveredMetaAdAccount[];
+  error: string | null;
+}> {
+  const token = accessToken.trim();
+  if (!token) {
+    return {
+      ok: false,
+      profileName: null,
+      accounts: [],
+      error: "Token de acesso Meta ausente.",
+    };
+  }
+
+  const timeoutMs = opts?.timeoutMs ?? 8000;
+  const accountFields =
+    "id,account_id,name,account_status,currency,amount_spent,spend_cap,funding_source_details,business{name}";
+
+  const meUrl = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/me`);
+  meUrl.searchParams.set("fields", "id,name");
+  meUrl.searchParams.set("access_token", token);
+
+  const accUrl = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/me/adaccounts`);
+  accUrl.searchParams.set("fields", accountFields);
+  accUrl.searchParams.set("limit", "100");
+  accUrl.searchParams.set("access_token", token);
+
+  const mePromise = fetchRawJsonWithTimeout<{ id?: string; name?: string }>(
+    meUrl.toString(),
+    timeoutMs,
+  );
+
+  const accountsMap = new Map<string, DiscoveredMetaAdAccount>();
+  let firstError: string | null = null;
+  let fetchedAnyOk = false;
+
+  let nextAccUrl: string | null = accUrl.toString();
+  let pageCount = 0;
+  while (nextAccUrl && pageCount < 5) {
+    pageCount += 1;
+    const page: {
+      ok: boolean;
+      json?: {
+        data?: MetaAdAccountGraphNode[];
+        paging?: { next?: string };
+      };
+      error?: string;
+    } = await fetchRawJsonWithTimeout<{
+      data?: MetaAdAccountGraphNode[];
+      paging?: { next?: string };
+    }>(nextAccUrl, timeoutMs);
+    if (!page.ok || !page.json) {
+      if (!fetchedAnyOk) firstError = page.error ?? "Erro ao consultar contas na Meta.";
+      break;
+    }
+    fetchedAnyOk = true;
+    for (const rawAcc of page.json.data ?? []) {
+      const normalized = normalizeDiscoveredAccount(rawAcc);
+      if (normalized && !accountsMap.has(normalized.accountId)) {
+        accountsMap.set(normalized.accountId, normalized);
+      }
+    }
+    nextAccUrl = page.json.paging?.next ?? null;
+  }
+
+  // Best-effort Business Portfolio discovery so newly created accounts (e.g. IAB2) always appear
+  try {
+    const bizFields =
+      "id,name,owned_ad_accounts.limit(100){id,account_id,name,account_status,currency,amount_spent,spend_cap,funding_source_details},client_ad_accounts.limit(100){id,account_id,name,account_status,currency,amount_spent,spend_cap,funding_source_details}";
+    const bizUrl = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/me/businesses`);
+    bizUrl.searchParams.set("fields", bizFields);
+    bizUrl.searchParams.set("limit", "50");
+    bizUrl.searchParams.set("access_token", token);
+
+    const bizRes = await fetchRawJsonWithTimeout<{
+      data?: Array<{
+        id?: string;
+        name?: string;
+        owned_ad_accounts?: { data?: MetaAdAccountGraphNode[] };
+        client_ad_accounts?: { data?: MetaAdAccountGraphNode[] };
+      }>;
+    }>(bizUrl.toString(), timeoutMs);
+
+    if (bizRes.ok && bizRes.json?.data) {
+      fetchedAnyOk = true;
+      for (const biz of bizRes.json.data) {
+        const bizName = biz.name ?? null;
+        const nodes = [
+          ...(biz.owned_ad_accounts?.data ?? []),
+          ...(biz.client_ad_accounts?.data ?? []),
+        ];
+        for (const rawAcc of nodes) {
+          const normalized = normalizeDiscoveredAccount(rawAcc, bizName);
+          if (normalized && !accountsMap.has(normalized.accountId)) {
+            accountsMap.set(normalized.accountId, normalized);
+          }
+        }
+      }
+    }
+  } catch {
+    /* Optional business_management discovery; /me/adaccounts remains primary */
+  }
+
+  const meRes = await mePromise;
+  const profileName = meRes.ok ? (meRes.json?.name ?? null) : null;
+
+  return {
+    ok: fetchedAnyOk,
+    profileName,
+    accounts: Array.from(accountsMap.values()),
+    error: fetchedAnyOk ? null : (firstError ?? meRes.error ?? "Erro ao consultar Meta API."),
+  };
+}
+
+function emptyCatalog(errorMessage?: string | null): LiveMetaAccountAdsCatalog {
   return {
     fetchedOk: false,
     complete: false,
     ads: new Map(),
     adsets: new Map(),
     campaigns: new Map(),
+    accountDetails: null,
+    campaignDetails: new Map(),
+    adsetDetails: new Map(),
+    errorMessage: errorMessage ?? null,
   };
 }
 
@@ -259,20 +565,20 @@ function extractAdEnrichment(
       campaignStatus: ad.campaign?.status,
     });
 
-  const campBudgetCents = Number(
-    ad.campaign?.daily_budget ?? ad.campaign?.lifetime_budget ?? 0,
+  const campBudget = centsToUnits(
+    ad.campaign?.daily_budget ?? ad.campaign?.lifetime_budget,
   );
-  const adsetBudgetCents = Number(
-    ad.adset?.daily_budget ?? ad.adset?.lifetime_budget ?? 0,
+  const adsetBudget = centsToUnits(
+    ad.adset?.daily_budget ?? ad.adset?.lifetime_budget,
   );
   let budgetType: "CBO" | "ABO" | null = null;
   let budget = 0;
-  if (Number.isFinite(campBudgetCents) && campBudgetCents > 0) {
+  if (campBudget !== null) {
     budgetType = "CBO";
-    budget = Math.round(campBudgetCents) / 100;
-  } else if (Number.isFinite(adsetBudgetCents) && adsetBudgetCents > 0) {
+    budget = campBudget;
+  } else if (adsetBudget !== null) {
     budgetType = "ABO";
-    budget = Math.round(adsetBudgetCents) / 100;
+    budget = adsetBudget;
   }
 
   const spec = ad.creative?.object_story_spec;
@@ -310,6 +616,15 @@ function extractAdEnrichment(
     thumbnail_url: thumbnailUrl,
     adset_id: ad.adset?.id ?? null,
     campaign_id: ad.campaign?.id ?? null,
+    name: ad.name ?? null,
+    updated_time: ad.updated_time ?? null,
+    adset_name: ad.adset?.name ?? null,
+    campaign_name: ad.campaign?.name ?? null,
+    bid_cap: centsToUnits(ad.adset?.bid_amount),
+    min_spend: centsToUnits(ad.adset?.daily_min_spend_target),
+    max_spend:
+      centsToUnits(ad.adset?.daily_spend_cap) ??
+      centsToUnits(ad.campaign?.spend_cap),
   };
 }
 
@@ -329,13 +644,14 @@ async function fetchJsonWithTimeout(
       cache: "no-store",
       signal: controller.signal,
     });
-    if (!res.ok) return { ok: false };
-    const json = (await res.json()) as {
+    const json = (await res.json().catch(() => ({}))) as {
       data?: MetaAdGraphNode[];
       paging?: { next?: string };
       error?: { message?: string };
     };
-    if (json.error || !Array.isArray(json.data)) return { ok: false };
+    if (!res.ok || json.error || !Array.isArray(json.data)) {
+      return { ok: false, error: json.error ?? { message: `HTTP ${res.status}` } };
+    }
     return { ok: true, data: json.data, paging: json.paging };
   } catch {
     return null;
@@ -365,11 +681,75 @@ export async function fetchLiveMetaAccountAdsCatalog(
 
   const timeoutMs = opts?.timeoutMs ?? 6000;
   const fields =
-    "id,name,effective_status,status,updated_time,adset{id,effective_status,status,daily_budget,lifetime_budget},campaign{id,effective_status,status,daily_budget,lifetime_budget},creative{id,thumbnail_url,image_url,video_id,object_story_spec}";
+    "id,name,effective_status,status,updated_time,adset{id,name,effective_status,status,daily_budget,lifetime_budget,bid_amount,daily_min_spend_target,daily_spend_cap,updated_time},campaign{id,name,effective_status,status,daily_budget,lifetime_budget,spend_cap,updated_time},creative{id,thumbnail_url,image_url,video_id,object_story_spec}";
 
   const ads = new Map<string, LiveMetaAdEnrichment>();
   const adsets = new Map<string, string>();
   const campaigns = new Map<string, string>();
+  const campaignDetails = new Map<string, LiveMetaCampaignDetail>();
+  const adsetDetails = new Map<string, LiveMetaAdsetDetail>();
+  let accountDetails: LiveMetaAccountDetails | null = null;
+  let errorMessage: string | null = null;
+
+  // Lightweight parallel GET fetches for account metadata, campaigns & adsets (including 0-spend entities!)
+  const accountUrl = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/act_${cleanId}`);
+  accountUrl.searchParams.set(
+    "fields",
+    "id,name,account_status,currency,amount_spent,spend_cap,funding_source_details",
+  );
+  accountUrl.searchParams.set("access_token", token);
+
+  const campaignsUrl = new URL(
+    `https://graph.facebook.com/${GRAPH_VERSION}/act_${cleanId}/campaigns`,
+  );
+  campaignsUrl.searchParams.set(
+    "fields",
+    "id,name,effective_status,status,daily_budget,lifetime_budget,spend_cap,updated_time",
+  );
+  campaignsUrl.searchParams.set("limit", "500");
+  campaignsUrl.searchParams.set("access_token", token);
+
+  const adsetsUrl = new URL(
+    `https://graph.facebook.com/${GRAPH_VERSION}/act_${cleanId}/adsets`,
+  );
+  adsetsUrl.searchParams.set(
+    "fields",
+    "id,name,campaign_id,effective_status,status,daily_budget,lifetime_budget,bid_amount,daily_min_spend_target,daily_spend_cap,updated_time",
+  );
+  adsetsUrl.searchParams.set("limit", "500");
+  adsetsUrl.searchParams.set("access_token", token);
+
+  const accountPromise = fetchRawJsonWithTimeout<MetaAdAccountGraphNode>(
+    accountUrl.toString(),
+    timeoutMs,
+  );
+  const campaignsPromise = fetchRawJsonWithTimeout<{
+    data?: Array<{
+      id?: string;
+      name?: string;
+      effective_status?: string;
+      status?: string;
+      daily_budget?: string;
+      lifetime_budget?: string;
+      spend_cap?: string;
+      updated_time?: string;
+    }>;
+  }>(campaignsUrl.toString(), timeoutMs);
+  const adsetsPromise = fetchRawJsonWithTimeout<{
+    data?: Array<{
+      id?: string;
+      name?: string;
+      campaign_id?: string;
+      effective_status?: string;
+      status?: string;
+      daily_budget?: string;
+      lifetime_budget?: string;
+      bid_amount?: string;
+      daily_min_spend_target?: string;
+      daily_spend_cap?: string;
+      updated_time?: string;
+    }>;
+  }>(adsetsUrl.toString(), timeoutMs);
 
   const primaryUrl = new URL(
     `https://graph.facebook.com/${GRAPH_VERSION}/act_${cleanId}/ads`,
@@ -388,7 +768,11 @@ export async function fetchLiveMetaAccountAdsCatalog(
     pages += 1;
     const page = await fetchJsonWithTimeout(nextUrl, timeoutMs);
     if (!page || !page.ok || !page.data) {
-      if (fetchedAnyPageOk) abortedMidPagination = true;
+      if (fetchedAnyPageOk) {
+        abortedMidPagination = true;
+      } else if (page?.error?.message) {
+        errorMessage = page.error.message;
+      }
       break;
     }
     fetchedAnyPageOk = true;
@@ -404,6 +788,20 @@ export async function fetchLiveMetaAccountAdsCatalog(
           normStatus(ad.campaign.status) ||
           "ACTIVE";
         campaigns.set(ad.campaign.id, campStatus);
+        if (!campaignDetails.has(ad.campaign.id)) {
+          const campBudget = centsToUnits(
+            ad.campaign.daily_budget ?? ad.campaign.lifetime_budget,
+          );
+          campaignDetails.set(ad.campaign.id, {
+            id: ad.campaign.id,
+            name: ad.campaign.name ?? ad.campaign.id,
+            effective_status: campStatus,
+            budget: campBudget ?? 0,
+            budget_type: campBudget !== null ? "CBO" : null,
+            max_spend: centsToUnits(ad.campaign.spend_cap),
+            updated_time: ad.campaign.updated_time ?? null,
+          });
+        }
       }
       if (ad.adset?.id) {
         const campStatus =
@@ -415,10 +813,97 @@ export async function fetchLiveMetaAccountAdsCatalog(
           campaignEffectiveStatus: campStatus,
         });
         adsets.set(ad.adset.id, adsetStatus);
+        if (!adsetDetails.has(ad.adset.id)) {
+          const asBudget = centsToUnits(
+            ad.adset.daily_budget ?? ad.adset.lifetime_budget,
+          );
+          adsetDetails.set(ad.adset.id, {
+            id: ad.adset.id,
+            name: ad.adset.name ?? ad.adset.id,
+            campaign_id: ad.campaign?.id ?? null,
+            effective_status: adsetStatus,
+            budget: asBudget ?? 0,
+            bid_cap: centsToUnits(ad.adset.bid_amount),
+            min_spend: centsToUnits(ad.adset.daily_min_spend_target),
+            max_spend: centsToUnits(ad.adset.daily_spend_cap),
+            updated_time: ad.adset.updated_time ?? null,
+          });
+        }
       }
     }
 
     nextUrl = page.paging?.next ?? null;
+  }
+
+  const [accRes, campsRes, adsetsRes] = await Promise.all([
+    accountPromise,
+    campaignsPromise,
+    adsetsPromise,
+  ]);
+
+  if (accRes.ok && accRes.json) {
+    const code = Number(accRes.json.account_status ?? 0);
+    const statusInfo = mapMetaAccountStatusLabel(
+      Number.isFinite(code) ? code : null,
+    );
+    accountDetails = {
+      id: cleanId,
+      name: accRes.json.name ?? null,
+      account_status: Number.isFinite(code) ? code : null,
+      account_status_label: statusInfo.label,
+      is_restricted: statusInfo.isRestricted,
+      currency: accRes.json.currency ?? null,
+      amount_spent: centsToUnits(accRes.json.amount_spent),
+      spend_cap: centsToUnits(accRes.json.spend_cap),
+      funding_source_display:
+        accRes.json.funding_source_details?.display_string ?? null,
+    };
+  }
+
+  if (campsRes.ok && Array.isArray(campsRes.json?.data)) {
+    for (const c of campsRes.json.data) {
+      if (!c.id) continue;
+      const campStatus =
+        normStatus(c.effective_status) || normStatus(c.status) || "PAUSED";
+      const campBudget = centsToUnits(c.daily_budget ?? c.lifetime_budget);
+      campaigns.set(c.id, campStatus);
+      campaignDetails.set(c.id, {
+        id: c.id,
+        name: c.name ?? c.id,
+        effective_status: campStatus,
+        budget: campBudget ?? 0,
+        budget_type: campBudget !== null ? "CBO" : null,
+        max_spend: centsToUnits(c.spend_cap),
+        updated_time: c.updated_time ?? null,
+      });
+    }
+  }
+
+  if (adsetsRes.ok && Array.isArray(adsetsRes.json?.data)) {
+    for (const a of adsetsRes.json.data) {
+      if (!a.id) continue;
+      const parentCampStatus = a.campaign_id
+        ? campaigns.get(a.campaign_id)
+        : undefined;
+      const adsetStatus = resolveEffectiveMetaAdStatus({
+        adEffectiveStatus: a.effective_status,
+        adStatus: a.status,
+        campaignEffectiveStatus: parentCampStatus,
+      });
+      const asBudget = centsToUnits(a.daily_budget ?? a.lifetime_budget);
+      adsets.set(a.id, adsetStatus);
+      adsetDetails.set(a.id, {
+        id: a.id,
+        name: a.name ?? a.id,
+        campaign_id: a.campaign_id ?? null,
+        effective_status: adsetStatus,
+        budget: asBudget ?? 0,
+        bid_cap: centsToUnits(a.bid_amount),
+        min_spend: centsToUnits(a.daily_min_spend_target),
+        max_spend: centsToUnits(a.daily_spend_cap),
+        updated_time: a.updated_time ?? null,
+      });
+    }
   }
 
   const complete = fetchedAnyPageOk && !abortedMidPagination && nextUrl === null;
@@ -468,6 +953,10 @@ export async function fetchLiveMetaAccountAdsCatalog(
     ads,
     adsets,
     campaigns,
+    accountDetails,
+    campaignDetails,
+    adsetDetails,
+    errorMessage,
   };
 
   if (catalog.fetchedOk) {

@@ -170,7 +170,10 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
           body: JSON.stringify({ dashboardId: targetDashboardId }),
         });
         const json = (await res.json().catch(() => ({}))) as {
+          syncedAccounts?: number;
           syncedRows?: number;
+          activeAdsCount?: number;
+          accountNames?: string[];
           hotmartConnected?: boolean;
           hotmartSynced?: number;
           hotmartError?: string | null;
@@ -186,13 +189,24 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         } else {
           const metaCount = Number(json.syncedRows ?? 0);
           const hotmartCount = Number(json.hotmartSynced ?? 0);
+          const syncedAccounts = Number(json.syncedAccounts ?? 0);
+          const activeAdsCount = Number(json.activeAdsCount ?? 0);
+          const accountLabel = json.accountNames?.filter(Boolean).join(", ");
           const parts: string[] = [];
-          if (metaCount > 0) parts.push(`${metaCount} linha(s) Meta`);
+          if (metaCount > 0) {
+            parts.push(`${metaCount} linha(s) Meta`);
+          } else if (syncedAccounts > 0) {
+            parts.push(
+              activeAdsCount > 0
+                ? `${accountLabel || "Conta Meta"}: ${activeAdsCount} anúncio(s) ativo(s) (sem gasto no período)`
+                : `${accountLabel || "Conta Meta"}: 0 anúncios ativos no momento`,
+            );
+          }
           if (json.hotmartConnected && hotmartCount > 0) {
             parts.push(`${hotmartCount} pedido(s) Hotmart`);
           }
           if (parts.length > 0) {
-            setSyncMessage(`${parts.join(" · ")} sincronizado(s).`);
+            setSyncMessage(`${parts.join(" · ")}${metaCount > 0 || hotmartCount > 0 ? " sincronizado(s)." : "."}`);
           }
         }
       } catch {
