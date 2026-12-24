@@ -1,5 +1,52 @@
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
+import { buildWebTestScript, parseWebTest, sendWebTest, validMode, validTestConfig, TEST_CONFIG_ID, TEST_ORIGIN } from "@/lib/meta/web-event-test";
+
+const pilotHeaders = {
+  "Access-Control-Allow-Origin": TEST_ORIGIN,
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Cache-Control": "no-store",
+  "Vary": "Origin",
+};
+function pilotReply(body: Record<string, unknown>, status = 200) {
+  return NextResponse.json(body, {status, headers: pilotHeaders});
+}
+async function getPilotPixel() {
+  const admin = createAdminClient();
+  return admin.from("pixels_config").select("pixel_id,platform,status,delivery_method,ic_enabled,ic_rule_type,ic_button_text,access_token,test_event_code")
+    .eq("id", TEST_CONFIG_ID).maybeSingle();
+}
+export function OPTIONS(request: Request) {
+  if (request.headers.get("origin") !== TEST_ORIGIN || new URL(request.url).searchParams.get("id") !== TEST_CONFIG_ID) {
+    return new NextResponse(null, {status:403});
+  }
+  return new NextResponse(null, {status:204, headers:pilotHeaders});
+}
+export async function POST(request: Request) {
+  // Dedicated test dataset only; no new public production-event ingress.
+  if (request.headers.get("origin") !== TEST_ORIGIN || new URL(request.url).searchParams.get("id") !== TEST_CONFIG_ID) {
+    return pilotReply({status:"forbidden"},403);
+  }
+  if (!isAdminConfigured) return pilotReply({status:"unavailable"},503);
+  if (!request.headers.get("content-type")?.includes("application/json")) return pilotReply({status:"invalid_request"},415);
+  const raw = await request.text().catch(()=>"");
+  if (raw.length > 2048) return pilotReply({status:"invalid_request"},413);
+  let data: unknown;
+  try {data=JSON.parse(raw);} catch {return pilotReply({status:"invalid_request"},400);}
+  const event = parseWebTest(data);
+  if (!event) return pilotReply({status:"invalid_request"},400);
+  const {data: px, error} = await getPilotPixel();
+  if (error || !px || !validTestConfig(px) || px.delivery_method === "browser" || !px.access_token) return pilotReply({status:"invalid_configuration"},409);
+  if (event.eventName === "InitiateCheckout" && (!px.ic_enabled || px.ic_rule_type !== "contains_text" ||
+      !String(px.ic_button_text ?? "").toLowerCase().split(/[|\n]+/).some(t=>t.trim() && "testar clique".includes(t.trim())))) return pilotReply({status:"disabled"},409);
+  // Vercel's platform-provided client address; never consume IP or UA from payload.
+  const ip = (request.headers.get("x-vercel-forwarded-for") ?? request.headers.get("x-forwarded-for") ?? "").split(",")[0].trim();
+  const result = await sendWebTest({...event, token:String(px.access_token), code:String(px.test_event_code).trim(), userAgent:request.headers.get("user-agent") ?? "",ip});
+  console.info("[rrbfy web test]",event.eventName,result); // technical status only, no IP, UA, token, or payload.
+  return pilotReply(result);
+}
+
 
 /**
  * Serves the generated Pixel script (<script src=".../api/pixel.js?id=..."></script>)
@@ -15,6 +62,17 @@ export async function GET(request: Request) {
     return new NextResponse("/* rrbfy pixel: missing id */", {
       headers: { "Content-Type": "application/javascript; charset=utf-8" },
     });
+  }
+
+  // Pilot is deliberately isolated; existing sales-page behavior is untouched.
+  if (configId === TEST_CONFIG_ID) {
+    const {data: pilot, error} = await getPilotPixel();
+    if (error || !pilot || !validTestConfig(pilot) || !validMode(pilot.delivery_method)) {
+      return new NextResponse("/* RRBFY: piloto inativo ou codigo TEST ausente */", {headers:{"Content-Type":"application/javascript; charset=utf-8","Cache-Control":"no-store"}});
+    }
+    const texts = String(pilot.ic_button_text ?? "").split(/[|\n]+/).map(s=>s.trim().toLowerCase()).filter(Boolean);
+    const script = buildWebTestScript(pilot.delivery_method,Boolean(pilot.ic_enabled),String(pilot.ic_rule_type),texts,url.origin+"/api/pixel.js?id="+TEST_CONFIG_ID);
+    return new NextResponse(script,{headers:{"Content-Type":"application/javascript; charset=utf-8","Cache-Control":"no-store"}});
   }
 
   const admin = createAdminClient();
@@ -119,3 +177,4 @@ export async function GET(request: Request) {
     },
   });
 }
+
