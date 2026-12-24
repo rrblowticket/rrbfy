@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import type { PixelConnectionResult, PixelConnectionStatus } from "@/lib/meta/pixel-connection";
 import {
   Check,
   CheckCircle2,
@@ -36,6 +37,80 @@ export type PixelConfigItem = {
   purchase_send_mode?: string;
   purchase_value_mode?: string;
 };
+
+const connectionLabels: Record<PixelConnectionStatus, string> = {
+  readable: "Acesso de leitura confirmado",
+  invalid_id: "ID de pixel inválido",
+  missing_token: "Token não configurado",
+  auth_rejected: "Autenticação rejeitada pela Meta",
+  access_unconfirmed: "Acesso de leitura não confirmado (pode ser um token somente de envio)",
+  rate_limited: "Limite de requisições atingido",
+  unavailable: "Conexão indisponível ou resposta inconclusiva",
+};
+
+function PixelConnectionCheck({ id }: { id: string }) {
+  const [loading, setLoading] = useState(false);
+  const [results, setResults] = useState<PixelConnectionResult[] | null>(null);
+  const [checkedAt, setCheckedAt] = useState("");
+  const [error, setError] = useState("");
+
+  async function run() {
+    setLoading(true);
+    setError("");
+    setResults(null);
+    setCheckedAt("");
+    try {
+      const res = await fetch("/api/integrations/pixel-connection", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const data = await res.json() as {
+        ok?: boolean;
+        results?: PixelConnectionResult[];
+        checkedAt?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !Array.isArray(data.results)) {
+        setError(data.error || "Não foi possível realizar o diagnóstico.");
+        return;
+      }
+      setResults(data.results);
+      setCheckedAt(data.checkedAt || "");
+    } catch {
+      setError("Falha de comunicação. Tente novamente mais tarde.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="mt-3 space-y-2 border-t border-line pt-3">
+      <Button type="button" variant="secondary" size="sm" disabled={loading} onClick={run}>
+        {loading ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
+        {loading ? "Verificando..." : "Testar conexão Meta"}
+      </Button>
+      <div aria-live="polite" className="space-y-2 text-xs">
+        {error && <p className="text-negative">{error}</p>}
+        {results && (
+          <div className="space-y-2 rounded-lg border border-line bg-app/60 p-3">
+            {results.map((r) => (
+              <div key={r.pixelId} className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-fg">Pixel {r.pixelId}</span>
+                <span className={r.status === "readable" ? "text-positive" : "text-muted"}>
+                  {connectionLabels[r.status]}{r.httpStatus ? ` · HTTP ${r.httpStatus}` : ""}{r.metaCode !== undefined ? ` · código ${r.metaCode}` : ""}
+                </span>
+              </div>
+            ))}
+            {checkedAt && <p className="text-muted">Verificado em: {new Date(checkedAt).toLocaleString("pt-BR")}</p>}
+            <p className="text-muted">Diagnóstico de leitura. Nenhum evento ou dado de cliente foi enviado. Este resultado não confirma recebimento de eventos, desduplicação ou autorização para otimizar anúncios.</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function CopyBtn({ text, label = "Copiar" }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
@@ -348,6 +423,7 @@ export function PixelPanel({
                       </Button>
                     </div>
                   </div>
+                  <PixelConnectionCheck key={`${p.id}:${p.pixel_id}:${p.access_token_masked}:${p.status}`} id={p.id} />
                 </div>
               ))}
             </div>
