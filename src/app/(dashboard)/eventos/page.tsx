@@ -8,6 +8,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { formatCurrency } from "@/lib/utils";
+import { CAPI_LOG_EVENT } from "@/lib/meta/capi-diagnostic";
 
 export const metadata: Metadata = {
   title: "Eventos",
@@ -150,6 +151,7 @@ async function EventosList() {
     const { data } = await supabase
       .from("webhook_events")
       .select("id,platform,event_type,status,error_message,payload,created_at")
+      .neq("event_type", CAPI_LOG_EVENT)
       .order("created_at", { ascending: false })
       .limit(100);
 
