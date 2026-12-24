@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import type { CapiDiagnostic, CapiDiagnosticStatus } from "@/lib/meta/capi-diagnostic";
 
 type TrackingTest = {
   id: string;
@@ -23,6 +24,77 @@ type TrackingTest = {
   details: Record<string, unknown>;
   created_at: string;
 };
+
+type CapiHistoryItem = CapiDiagnostic & { id: string; createdAt: string };
+
+const capiLabels: Record<CapiDiagnosticStatus, string> = {
+  accepted: "Meta recebeu o evento",
+  rejected: "Meta rejeitou o envio",
+  unavailable: "API indisponível ou limite atingido",
+  inconclusive: "Resposta inconclusiva",
+  skipped_pending: "Não enviado: pagamento pendente",
+  skipped_test: "Não enviado: teste de funil",
+  skipped_no_pixel: "Não enviado: sem pixel elegível neste dashboard",
+  skipped_test_code: "Não enviado: código de teste ativo",
+  skipped_invalid_pixel: "Não enviado: ID de pixel inválido",
+};
+
+function CapiHistory({ dashboardId }: { dashboardId: string | null }) {
+  const [items, setItems] = useState<CapiHistoryItem[]>([]);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    if (!dashboardId) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    fetch(`/api/integrations/capi-diagnostics?dashboardId=${encodeURIComponent(dashboardId)}`, {
+      cache: "no-store", signal: controller.signal,
+    }).then(async (res) => {
+      const data = await res.json() as { ok?: boolean; results?: CapiHistoryItem[]; error?: string };
+      if (cancelled) return;
+      if (!res.ok || !data.ok || !Array.isArray(data.results)) {
+        setError(data.error || "Falha ao consultar o histórico.");
+      } else {
+        setItems(data.results);
+        setError("");
+      }
+    }).catch(() => {
+      if (!cancelled) setError("Não foi possível consultar o histórico.");
+    }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; controller.abort(); };
+  }, [dashboardId, refresh]);
+
+  return (
+    <div className="lg:col-span-2">
+      <Card>
+        <CardHeader
+          title="Histórico de envio à Meta (CAPI)"
+          description="Respostas técnicas recebidas pela RRBFY ao processar novos webhooks. Esta consulta não envia nenhum evento."
+          action={<Button variant="secondary" size="sm" disabled={loading || !dashboardId} onClick={() => { setLoading(true); setRefresh((n) => n + 1); }}><RefreshCw /> Atualizar</Button>}
+        />
+        <div className="space-y-3 p-5">
+          <p className="text-xs text-muted">Somente Purchase aprovado é elegível. PageView, ViewContent, InitiateCheckout e desduplicação não são comprovados por este histórico. A aceitação técnica não confirma atribuição nem autorização para anúncios.</p>
+          {!dashboardId ? <p className="text-xs text-muted">Selecione um dashboard.</p>
+            : error ? <p className="text-xs text-negative" role="alert">{error}</p>
+            : items.length === 0 ? <p className="rounded-lg border border-line p-4 text-xs text-muted">Nenhum registro novo até o momento. Os registros anteriores à atualização não aparecem aqui.</p>
+            : <div className="divide-y divide-line overflow-hidden rounded-lg border border-line" aria-live="polite">
+              {items.map((r) => (
+                <div key={r.id} className="flex flex-wrap items-center justify-between gap-3 p-3">
+                  <div>
+                    <p className="text-sm font-medium text-fg">{r.event}{r.pixelId ? ` · Pixel ${r.pixelId}` : ""}</p>
+                    <p className="text-xs text-muted">{new Date(r.createdAt).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })}{r.httpStatus !== undefined ? ` · HTTP ${r.httpStatus}` : ""}{r.metaCode !== undefined ? ` · Código Meta ${r.metaCode}` : ""}{r.eventsReceived !== undefined ? ` · Recebidos: ${r.eventsReceived}` : ""}</p>
+                  </div>
+                  <Badge tone={r.status === "accepted" ? "positive" : r.status === "rejected" ? "negative" : "warning"}>{capiLabels[r.status]}</Badge>
+                </div>
+              ))}
+            </div>}
+        </div>
+      </Card>
+    </div>
+  );
+}
 
 export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
   const [trafficSource, setTrafficSource] = useState("meta");
@@ -155,11 +227,12 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
 
   return (
     <div className="grid gap-4 lg:grid-cols-2">
+      <CapiHistory key={dashboardId ?? "none"} dashboardId={dashboardId} />
       {/* Teste a integração */}
       <Card>
         <CardHeader
           title="Teste a integração"
-          description="Siga do início do funil até o checkout e gere um pagamento (Pix ou Boleto). Se tudo estiver certo, o teste aparecerá validado ao lado."
+          description="O teste correlaciona o pedido de teste com a origem de tráfego. Não confirma compra aprovada nem envio à Meta."
         />
         <div className="space-y-4 p-5">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -290,7 +363,7 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
                       </span>
                       <span>
                         {t.status === "passed"
-                          ? "Teste com sucesso"
+                          ? "Pedido de teste localizado"
                           : "Aguardando compra de teste"}
                       </span>
                     </p>
@@ -303,7 +376,7 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
                   >
                     {t.status === "passed" ? (
                       <>
-                        <CheckCircle2 className="size-3" /> Validado
+                        <CheckCircle2 className="size-3" /> Localizado
                       </>
                     ) : (
                       <>
@@ -355,7 +428,7 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
                 <div className="flex items-start gap-2.5 rounded-lg border border-positive/30 bg-positive/10 p-3 text-positive">
                   <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
                   <span>
-                    Seu rastreamento foi validado com sucesso! Parabéns, tudo funcionou corretamente.
+                    Pedido de teste localizado pela RRBFY. Isso não confirma pagamento aprovado, recebimento pela Meta ou elegibilidade para anúncios.
                   </span>
                 </div>
               ) : (
