@@ -57,7 +57,7 @@ export async function GET(request: Request) {
         const testShortId = t.id.slice(0, 8).toLowerCase();
         // Hotmart only returns sck/xcod, so look for the test id in all fields.
         const match = testOrders.find(
-          (o) => extractTestShortId(o.utm_term, o.sck, o.xcod) === testShortId,
+          (o) => o.platform === t.platform && extractTestShortId(o.utm_term, o.sck, o.xcod) === testShortId,
         );
         if (match) {
           const prevDetails = (t.details ?? {}) as Record<string, unknown>;
@@ -65,9 +65,10 @@ export async function GET(request: Request) {
             .from("tracking_tests")
             .update({
               status: "passed",
-              details: { ...prevDetails, order_id: match.id },
+              details: { ...prevDetails, order_id: match.id, order_located: true },
             })
-            .eq("id", t.id);
+            .eq("id", t.id)
+            .eq("user_id", user.id);
           t.status = "passed";
         }
       }
