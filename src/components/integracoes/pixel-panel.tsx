@@ -224,7 +224,7 @@ export function PixelPanel({
       .filter(Boolean);
     setIcButtonTexts(parsedButtons.length > 0 ? parsedButtons : ["QUERO APROVEITAR"]);
     setIcButtonDraft("");
-    setPurchaseSendMode(p.purchase_send_mode || "approved_only");
+    setPurchaseSendMode("approved_only");
     setPurchaseValueMode(p.purchase_value_mode || "sale_value");
     setProductName(p.product_name ?? "");
     setTestEventCode(p.test_event_code ?? "");
@@ -537,7 +537,7 @@ export function PixelPanel({
                 </div>
                 <div>
                   <label className="label">
-                    Código de Evento de Teste CAPI (opcional — aba Eventos de Teste da Meta)
+                    Código de Evento de Teste CAPI (opcional — pausa o envio de compras reais até ser removido)
                   </label>
                   <input
                     className="input font-mono text-xs"
@@ -679,7 +679,7 @@ export function PixelPanel({
                     onChange={(e) => setPurchaseSendMode(e.target.value)}
                   >
                     <option value="approved_only">Apenas vendas aprovadas</option>
-                    <option value="all_sales">Todas as vendas</option>
+                    
                   </select>
                 </div>
                 <div>
