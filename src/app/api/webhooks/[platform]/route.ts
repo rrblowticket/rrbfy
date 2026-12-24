@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
 import { extractTestShortId } from "@/lib/tracking/sck";
+import { CAPI_LOG_EVENT, skippedPurchaseStatus, summarizeCapiResponse, type CapiDiagnostic } from "@/lib/meta/capi-diagnostic";
 import {
   isPlatformWebhookSmokeTestPayload,
   normalizePayload,
@@ -35,9 +36,33 @@ type CapiPixelRow = {
 async function dispatchMetaCapi(
   admin: ReturnType<typeof createAdminClient>,
   userId: string,
+  platform: WebhookPlatform,
   order: NormalizedOrder,
   resolvedDashboardId: string | null,
 ) {
+  // These are operational diagnostics, never sales rows. Store only an allowlist of technical fields.
+  async function record(summary: CapiDiagnostic) {
+    try {
+      const event = {
+        user_id: userId,
+        platform,
+        event_type: CAPI_LOG_EVENT,
+        status: "ignored",
+        payload: { ...summary, dashboardId: resolvedDashboardId },
+      };
+      const { error } = await admin.from("webhook_events").insert(event);
+      if (error) console.warn("RRBFY: falha ao gravar diagnóstico CAPI.");
+    } catch {
+      console.warn("RRBFY: diagnóstico CAPI indisponível.");
+    }
+  }
+
+  const skip = skippedPurchaseStatus(order.status, order);
+  if (skip) {
+    await record({ event: "Purchase", pixelId: null, status: skip });
+    return;
+  }
+
   const fullPxRes = await admin
     .from("pixels_config")
     .select(
@@ -47,103 +72,65 @@ async function dispatchMetaCapi(
     .eq("platform", "meta")
     .eq("status", "active");
 
-  let pixels = (fullPxRes.data ?? []) as CapiPixelRow[];
-  if (fullPxRes.error) {
-    const basePxRes = await admin
-      .from("pixels_config")
-      .select("pixel_id,access_token,product_name,test_event_code")
-      .eq("user_id", userId)
-      .eq("platform", "meta")
-      .eq("status", "active");
-    pixels = (basePxRes.data ?? []) as CapiPixelRow[];
+  // Fail closed on configuration errors; do not fall back to another dashboard's pixel.
+  if (fullPxRes.error || !resolvedDashboardId) {
+    await record({ event: "Purchase", pixelId: null, status: "skipped_no_pixel" });
+    return;
   }
 
-  if (pixels.length === 0) return;
-
-  const isFunnelTestOrder =
-    Boolean(extractTestShortId(order.utmTerm, order.sck, order.xcod)) ||
-    (order.utmCampaign ?? "").startsWith("CampanhaTesteUtms") ||
-    (order.sck ?? "").includes("CampanhaTesteUtms") ||
-    (order.xcod ?? "").includes("CampanhaTesteUtms");
-
-  const candidates = pixels.filter(
-    (p) => Boolean(p.access_token) && p.delivery_method !== "browser",
+  const pixels = (fullPxRes.data ?? []) as CapiPixelRow[];
+  const matching = pixels.filter((p) =>
+    p.dashboard_id === resolvedDashboardId &&
+    Boolean(p.access_token) &&
+    p.delivery_method !== "browser" &&
+    (!p.product_name || p.product_name.trim().toLowerCase() === order.productName.trim().toLowerCase()),
   );
-  if (candidates.length === 0) return;
-
-  let scopedPixels = candidates;
-  if (resolvedDashboardId) {
-    const dashScoped = candidates.filter(
-      (p) => p.dashboard_id === resolvedDashboardId,
-    );
-    scopedPixels =
-      dashScoped.length > 0
-        ? dashScoped
-        : candidates.filter((p) => !p.dashboard_id);
+  if (!matching.length) {
+    await record({ event: "Purchase", pixelId: null, status: "skipped_no_pixel" });
+    return;
   }
 
-  const matching = scopedPixels.filter(
-    (p) =>
-      !p.product_name ||
-      p.product_name.trim().toLowerCase() === order.productName.trim().toLowerCase(),
-  );
-
-  if (matching.length === 0) return;
-
-  const emailHash = order.customerEmail
-    ? await sha256Hex(order.customerEmail)
-    : undefined;
-
+  const emailHash = order.customerEmail ? await sha256Hex(order.customerEmail) : undefined;
   for (const px of matching) {
-    const sendMode = px.purchase_send_mode || "approved_only";
-    const allowedStatus =
-      order.status === "approved" ||
-      (sendMode === "all_sales" && order.status === "pending");
-    if (!allowedStatus) continue;
-    if (isFunnelTestOrder && !px.test_event_code) continue;
+    const pixelIds = Array.from(new Set(px.pixel_id.split(",").map((s) => s.trim()).filter(Boolean)));
+    for (const pixelId of pixelIds) {
+      if (!/^\d{5,32}$/.test(pixelId)) {
+        await record({ event: "Purchase", pixelId: null, status: "skipped_invalid_pixel" });
+        continue;
+      }
+      // Do not reuse a standing test code for real orders. No synthetic event is generated here.
+      if (px.test_event_code) {
+        await record({ event: "Purchase", pixelId, status: "skipped_test_code" });
+        continue;
+      }
 
-    const value =
-      px.purchase_value_mode === "commission_only"
+      const value = px.purchase_value_mode === "commission_only"
         ? order.netAmount
-        : order.grossAmount > 0
-          ? order.grossAmount
-          : order.netAmount;
+        : order.grossAmount > 0 ? order.grossAmount : order.netAmount;
 
-    const body: Record<string, unknown> = {
-      data: [
-        {
+      const body = {
+        data: [{
           event_name: "Purchase",
           event_time: Math.floor(Date.now() / 1000),
           event_id: `rrbfy_${order.externalOrderId}`,
           action_source: "website",
           user_data: emailHash ? { em: [emailHash] } : {},
-          custom_data: {
-            currency: "BRL",
-            value,
-            content_name: order.productName,
-            order_id: order.externalOrderId,
-          },
-        },
-      ],
-    };
-    if (px.test_event_code) {
-      body.test_event_code = px.test_event_code;
-    }
+          custom_data: { currency: "BRL", value, content_name: order.productName, order_id: order.externalOrderId },
+        }],
+      };
 
-    const pixelIds = px.pixel_id
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    for (const pixelId of pixelIds) {
-      await fetch(
-        `https://graph.facebook.com/v21.0/${pixelId}/events?access_token=${encodeURIComponent(px.access_token!)}`,
+      // Same existing approved-sale transport; the diagnostic does not add matching fields or generate events.
+      const response = await fetch(
+        `https://graph.facebook.com/v21.0/${pixelId}/events`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${px.access_token!}` },
           body: JSON.stringify(body),
+          redirect: "error",
+          signal: AbortSignal.timeout(8000),
         },
       ).catch(() => null);
+      await record(await summarizeCapiResponse(pixelId, response));
     }
   }
 }
@@ -382,9 +369,6 @@ export async function POST(
     await admin.from("webhook_events").insert(eventBase);
   }
 
-  // If this order came from a funnel tracking test, mark the test as passed.
-  await markTrackingTest(admin, config.user_id, normalized);
-
   if (upsertErr) {
     return NextResponse.json(
       { ok: false, error: upsertErr.message },
@@ -392,8 +376,18 @@ export async function POST(
     );
   }
 
+  // Approval webhooks may omit UTMs. Use the previously stored tracking fields too.
+  const trackedOrder = {
+    ...normalized,
+    utmTerm: orderRowBase.utm_term,
+    utmCampaign: orderRowBase.utm_campaign,
+    sck: orderRowBase.sck,
+    xcod: orderRowBase.xcod,
+  };
+  await markTrackingTest(admin, config.user_id, trackedOrder, platform, resolvedDashboardId);
+
   if (normalized.status === "approved" || normalized.status === "pending") {
-    await dispatchMetaCapi(admin, config.user_id, normalized, resolvedDashboardId);
+    await dispatchMetaCapi(admin, config.user_id, platform, trackedOrder, resolvedDashboardId);
   }
 
   return NextResponse.json({ ok: true, orderId: normalized.externalOrderId });
@@ -403,41 +397,37 @@ async function markTrackingTest(
   admin: ReturnType<typeof createAdminClient>,
   userId: string,
   order: NormalizedOrder,
+  platform: WebhookPlatform,
+  dashboardId: string | null,
 ) {
   const shortId = extractTestShortId(order.utmTerm, order.sck, order.xcod);
-  const isTestOrder =
-    Boolean(shortId) ||
-    (order.utmCampaign ?? "").startsWith("CampanhaTesteUtms") ||
-    (order.sck ?? "").includes("CampanhaTesteUtms") ||
-    (order.xcod ?? "").includes("CampanhaTesteUtms");
-  if (!isTestOrder) return;
-
+  // A generic test campaign cannot prove which specific attempt reached the checkout.
+  if (!shortId) return;
   const { data: pendingTests } = await admin
     .from("tracking_tests")
     .select("id,details")
     .eq("user_id", userId)
+    .eq("platform", platform)
     .eq("status", "pending")
     .order("created_at", { ascending: false })
-    .limit(20);
+    .limit(40);
 
-  const list = pendingTests ?? [];
-  const target = shortId
-    ? list.find((t) => String(t.id).toLowerCase().startsWith(shortId))
-    : list[0];
-  if (!target) return;
-
-  const prevDetails = (target.details ?? {}) as Record<string, unknown>;
-  await admin
-    .from("tracking_tests")
-    .update({
-      status: "passed",
-      details: {
-        ...prevDetails,
-        order_id: order.externalOrderId,
-        event_type: order.eventType,
-        order_status: order.status,
-        amount: order.netAmount,
-      },
-    })
-    .eq("id", target.id);
+  const candidates = (pendingTests ?? []).filter((t) => {
+    const details = (t.details ?? {}) as Record<string, unknown>;
+    return String(t.id).toLowerCase().startsWith(shortId) &&
+      (details.dashboard_id ?? null) === dashboardId;
+  });
+  if (candidates.length !== 1) return;
+  const target = candidates[0];
+  await admin.from("tracking_tests").update({
+    status: "passed",
+    details: {
+      ...((target.details ?? {}) as Record<string, unknown>),
+      order_id: order.externalOrderId,
+      event_type: order.eventType,
+      order_status: order.status,
+      amount: order.netAmount,
+      webhook_matched: true,
+    },
+  }).eq("id", target.id).eq("user_id", userId);
 }
