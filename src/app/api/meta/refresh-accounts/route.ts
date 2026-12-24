@@ -48,13 +48,17 @@ export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as {
     dashboard_id?: string | null;
   };
-  const dashboardId = body.dashboard_id?.trim() || null;
+  const dashboardId = body.dashboard_id?.trim();
+  if (!dashboardId) return NextResponse.json({ ok: false, error: "Informe o dashboard." }, { status: 400 });
+  const { data: ownedDashboard } = await supabase.from("dashboards").select("id").eq("id", dashboardId).eq("user_id", user.id).maybeSingle();
+  if (!ownedDashboard) return NextResponse.json({ ok: false, error: "Dashboard não encontrado." }, { status: 404 });
 
   const { data: existingRows, error: fetchErr } = await supabase
     .from("ad_accounts")
     .select("access_token,profile_name")
     .eq("user_id", user.id)
-    .eq("platform", "meta");
+    .eq("platform", "meta")
+    .eq("dashboard_id", dashboardId);
 
   if (fetchErr) {
     return NextResponse.json(
@@ -69,10 +73,6 @@ export async function POST(request: Request) {
     if (t && !tokenProfiles.has(t)) {
       tokenProfiles.set(t, row.profile_name ?? null);
     }
-  }
-  const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
-  if (envToken && !tokenProfiles.has(envToken)) {
-    tokenProfiles.set(envToken, null);
   }
 
   if (tokenProfiles.size === 0) {
@@ -248,78 +248,8 @@ export async function POST(request: Request) {
       continue;
     }
 
-    // Fallback when migration 005 unique constraint is still (user_id, platform, account_id)
-    const { data: anyExisting } = await supabase
-      .from("ad_accounts")
-      .select("id,selected")
-      .eq("user_id", user.id)
-      .eq("platform", "meta")
-      .eq("account_id", acc.accountId)
-      .maybeSingle();
+    warnings.push(`${acc.name}: ${insRes.error.message}`);
 
-    if (anyExisting) {
-      const updPatch: Record<string, unknown> = {
-        name: acc.name,
-        status: acc.status,
-        access_token: accessToken,
-        profile_name: profileName,
-        selected: Boolean(anyExisting.selected),
-      };
-      if (hasBizCols) {
-        updPatch.business_id = acc.businessId;
-        updPatch.business_name = acc.businessName;
-      }
-      const { error: updErr } = await supabase
-        .from("ad_accounts")
-        .update(updPatch)
-        .eq("id", anyExisting.id);
-
-      if (!updErr) {
-        updated += 1;
-        savedAccounts.push({
-          accountId: acc.accountId,
-          name: acc.name,
-          status: acc.status,
-          businessId: acc.businessId,
-          businessName: acc.businessName,
-          isNew: false,
-        });
-      } else {
-        warnings.push(`${acc.name}: ${updErr.message}`);
-      }
-    } else {
-      const upsertPayload: Record<string, unknown> = {
-        user_id: user.id,
-        platform: "meta",
-        account_id: acc.accountId,
-        name: acc.name,
-        access_token: accessToken,
-        profile_name: profileName,
-        dashboard_id: dashboardId,
-        status: acc.status,
-      };
-      if (hasBizCols) {
-        upsertPayload.business_id = acc.businessId;
-        upsertPayload.business_name = acc.businessName;
-      }
-      const { error: upErr } = await supabase
-        .from("ad_accounts")
-        .upsert(upsertPayload, { onConflict: "user_id,platform,account_id" });
-
-      if (!upErr) {
-        added += 1;
-        savedAccounts.push({
-          accountId: acc.accountId,
-          name: acc.name,
-          status: acc.status,
-          businessId: acc.businessId,
-          businessName: acc.businessName,
-          isNew: true,
-        });
-      } else {
-        warnings.push(`${acc.name}: ${upErr.message}`);
-      }
-    }
   }
 
   const businesses = Array.from(businessesMap.values()).sort((a, b) => {
@@ -328,12 +258,13 @@ export async function POST(request: Request) {
   });
 
   return NextResponse.json({
-    ok: true,
+    ok: added + updated > 0,
     discovered: discoveredList.length,
     added,
     updated,
     businesses,
     accounts: savedAccounts,
     warning: warnings.length > 0 ? warnings.join(" | ") : null,
+    error: added + updated === 0 ? "Nenhuma conta pôde ser salva neste dashboard." : null,
   });
 }
