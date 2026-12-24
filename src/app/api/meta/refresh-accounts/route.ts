@@ -1,15 +1,18 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 import {
   discoverMetaAdAccounts,
   type DiscoveredMetaAdAccount,
   type DiscoveredMetaBusiness,
 } from "@/lib/meta/ad-status";
+import { filterRowsForDashboard } from "@/lib/meta/portfolio-helpers";
 
 type StoredTokenRow = {
   access_token: string | null;
   profile_name: string | null;
+  dashboard_id?: string | null;
 };
 
 function isMissingColErr(
@@ -23,7 +26,8 @@ function isMissingColErr(
 
 /**
  * Re-discovers Meta ad accounts (including Business Portfolio owned/client accounts)
- * using the user's saved Meta access tokens (strictly read-only GET requests to Meta Graph API).
+ * STRICTLY using the tokens saved on the active dashboard (read-only GET requests).
+ * Never borrows tokens or accounts from other dashboards.
  */
 export async function POST(request: Request) {
   if (!isSupabaseConfigured) {
@@ -48,11 +52,14 @@ export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as {
     dashboard_id?: string | null;
   };
-  const dashboardId = body.dashboard_id?.trim() || null;
+  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(
+    supabase,
+    body.dashboard_id?.trim() || null,
+  );
 
   const { data: existingRows, error: fetchErr } = await supabase
     .from("ad_accounts")
-    .select("access_token,profile_name")
+    .select("access_token,profile_name,dashboard_id")
     .eq("user_id", user.id)
     .eq("platform", "meta");
 
@@ -63,19 +70,35 @@ export async function POST(request: Request) {
     );
   }
 
+  const dashboardRows = filterRowsForDashboard(
+    (existingRows ?? []) as StoredTokenRow[],
+    activeDashboardId,
+    isDefaultDashboard,
+    true,
+  );
+
   const tokenProfiles = new Map<string, string | null>();
-  for (const row of (existingRows ?? []) as StoredTokenRow[]) {
+  let hasRowWithoutToken = false;
+  for (const row of dashboardRows) {
     const t = (row.access_token ?? "").trim();
-    if (t && !tokenProfiles.has(t)) {
-      tokenProfiles.set(t, row.profile_name ?? null);
+    if (t) {
+      if (!tokenProfiles.has(t)) {
+        tokenProfiles.set(t, row.profile_name ?? null);
+      }
+    } else {
+      hasRowWithoutToken = true;
     }
   }
-  const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
-  if (envToken && !tokenProfiles.has(envToken)) {
-    tokenProfiles.set(envToken, null);
+  if (hasRowWithoutToken) {
+    const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
+    if (envToken && !tokenProfiles.has(envToken)) {
+      tokenProfiles.set(envToken, null);
+    }
   }
 
-  if (tokenProfiles.size === 0) {
+  if (dashboardRows.length === 0 || tokenProfiles.size === 0) {
+    const emptyMsg =
+      "Nenhum perfil Meta conectado neste dashboard. Clique em “Adicionar perfil” para conectar.";
     return NextResponse.json({
       ok: false,
       discovered: 0,
@@ -83,10 +106,8 @@ export async function POST(request: Request) {
       updated: 0,
       businesses: [],
       accounts: [],
-      warning:
-        "Nenhum token Meta salvo encontrado. Clique em “Adicionar perfil” para conectar sua conta.",
-      error:
-        "Nenhum token Meta salvo encontrado. Clique em “Adicionar perfil” para conectar sua conta.",
+      warning: emptyMsg,
+      error: emptyMsg,
     });
   }
 
@@ -126,7 +147,7 @@ export async function POST(request: Request) {
   if (discoveredList.length === 0) {
     const msg =
       warnings[0] ??
-      "Nenhuma conta de anúncios encontrada nos tokens salvos. Verifique as permissões ou reconecte o perfil.";
+      "Nenhuma conta de anúncios encontrada nos tokens deste dashboard. Verifique as permissões ou reconecte o perfil.";
     return NextResponse.json({
       ok: false,
       discovered: 0,
@@ -161,14 +182,13 @@ export async function POST(request: Request) {
       .eq("platform", "meta")
       .eq("account_id", acc.accountId);
 
-    if (dashboardId) {
-      existingQuery = existingQuery.eq("dashboard_id", dashboardId);
+    if (activeDashboardId) {
+      existingQuery = existingQuery.eq("dashboard_id", activeDashboardId);
     }
 
     const { data: existing } = await existingQuery.maybeSingle();
 
     if (existing) {
-      // Preserve existing `selected` flag!
       const patch: Record<string, unknown> = {
         name: acc.name,
         status: acc.status,
@@ -183,7 +203,8 @@ export async function POST(request: Request) {
       let updRes = await supabase
         .from("ad_accounts")
         .update(patch)
-        .eq("id", existing.id);
+        .eq("id", existing.id)
+        .eq("user_id", user.id);
 
       if (isMissingColErr(updRes.error) && hasBizCols) {
         hasBizCols = false;
@@ -192,7 +213,8 @@ export async function POST(request: Request) {
         updRes = await supabase
           .from("ad_accounts")
           .update(patch)
-          .eq("id", existing.id);
+          .eq("id", existing.id)
+          .eq("user_id", user.id);
       }
 
       if (!updRes.error) {
@@ -218,7 +240,7 @@ export async function POST(request: Request) {
       name: acc.name,
       access_token: accessToken,
       profile_name: profileName,
-      dashboard_id: dashboardId,
+      dashboard_id: activeDashboardId,
       selected: false,
       status: acc.status,
     };
@@ -245,80 +267,8 @@ export async function POST(request: Request) {
         businessName: acc.businessName,
         isNew: true,
       });
-      continue;
-    }
-
-    // Fallback when migration 005 unique constraint is still (user_id, platform, account_id)
-    const { data: anyExisting } = await supabase
-      .from("ad_accounts")
-      .select("id,selected")
-      .eq("user_id", user.id)
-      .eq("platform", "meta")
-      .eq("account_id", acc.accountId)
-      .maybeSingle();
-
-    if (anyExisting) {
-      const updPatch: Record<string, unknown> = {
-        name: acc.name,
-        status: acc.status,
-        access_token: accessToken,
-        profile_name: profileName,
-        selected: Boolean(anyExisting.selected),
-      };
-      if (hasBizCols) {
-        updPatch.business_id = acc.businessId;
-        updPatch.business_name = acc.businessName;
-      }
-      const { error: updErr } = await supabase
-        .from("ad_accounts")
-        .update(updPatch)
-        .eq("id", anyExisting.id);
-
-      if (!updErr) {
-        updated += 1;
-        savedAccounts.push({
-          accountId: acc.accountId,
-          name: acc.name,
-          status: acc.status,
-          businessId: acc.businessId,
-          businessName: acc.businessName,
-          isNew: false,
-        });
-      } else {
-        warnings.push(`${acc.name}: ${updErr.message}`);
-      }
     } else {
-      const upsertPayload: Record<string, unknown> = {
-        user_id: user.id,
-        platform: "meta",
-        account_id: acc.accountId,
-        name: acc.name,
-        access_token: accessToken,
-        profile_name: profileName,
-        dashboard_id: dashboardId,
-        status: acc.status,
-      };
-      if (hasBizCols) {
-        upsertPayload.business_id = acc.businessId;
-        upsertPayload.business_name = acc.businessName;
-      }
-      const { error: upErr } = await supabase
-        .from("ad_accounts")
-        .upsert(upsertPayload, { onConflict: "user_id,platform,account_id" });
-
-      if (!upErr) {
-        added += 1;
-        savedAccounts.push({
-          accountId: acc.accountId,
-          name: acc.name,
-          status: acc.status,
-          businessId: acc.businessId,
-          businessName: acc.businessName,
-          isNew: true,
-        });
-      } else {
-        warnings.push(`${acc.name}: ${upErr.message}`);
-      }
+      warnings.push(`${acc.name}: ${insRes.error.message}`);
     }
   }
 

@@ -663,6 +663,27 @@ export async function DELETE(request: Request) {
   const url = new URL(request.url);
   const type = url.searchParams.get("type");
   const id = url.searchParams.get("id");
+  const dashboardId = url.searchParams.get("dashboardId")?.trim() || null;
+
+  if (type === "dashboard_meta_accounts") {
+    if (!dashboardId) {
+      return NextResponse.json(
+        { ok: false, error: "Dashboard não informado." },
+        { status: 400 },
+      );
+    }
+    const { error } = await supabase
+      .from("ad_accounts")
+      .delete()
+      .eq("user_id", user.id)
+      .eq("platform", "meta")
+      .eq("dashboard_id", dashboardId);
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+    return NextResponse.json({ ok: true });
+  }
+
   if (!type || !id) {
     return NextResponse.json({ ok: false, error: "Parâmetros inválidos." }, { status: 400 });
   }

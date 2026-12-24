@@ -16,6 +16,7 @@ import {
 } from "@/components/meta/meta-columns-config";
 import {
   buildMetaPortfolioOptions,
+  filterRowsForDashboard,
   PERSONAL_BM_ID,
   resolveScopedMetaAccounts,
   type MetaAccountOption,
@@ -304,5 +305,31 @@ test("04. buildMetaPortfolioOptions agrupa múltiplas BMs + conta pessoal por ú
   assert.deepEqual(
     resolveScopedMetaAccounts(noneSelected, "all", "all").map((a) => a.name),
     ["Conta Pessoal"],
+  );
+});
+
+test("05. filterRowsForDashboard isola estritamente dashboards recém-criados (sem herdar contas de outros dashboards ou nulas)", () => {
+  const rows = [
+    { id: "acc-principal", dashboard_id: "dash-principal" },
+    { id: "acc-cavando", dashboard_id: "dash-cavando" },
+    { id: "acc-legacy-null", dashboard_id: null },
+  ];
+
+  // Newly created dashboard ("TESTE", non-default) MUST start 100% empty
+  assert.deepEqual(
+    filterRowsForDashboard(rows, "dash-teste", false).map((r) => r.id),
+    [],
+  );
+
+  // Non-default dashboard with its own rows sees ONLY its own rows
+  assert.deepEqual(
+    filterRowsForDashboard(rows, "dash-cavando", false).map((r) => r.id),
+    ["acc-cavando"],
+  );
+
+  // Default dashboard sees its own rows plus unassigned legacy null rows, never other dashboards
+  assert.deepEqual(
+    filterRowsForDashboard(rows, "dash-principal", true).map((r) => r.id),
+    ["acc-principal", "acc-legacy-null"],
   );
 });

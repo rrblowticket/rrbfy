@@ -175,6 +175,7 @@ function DashboardIntegrationsWizard() {
   const [selectedBmId, setSelectedBmId] = useState<string>("");
   const [savingAccount, setSavingAccount] = useState(false);
   const [refreshingAccounts, setRefreshingAccounts] = useState(false);
+  const [clearingAccounts, setClearingAccounts] = useState(false);
   const [metaRefreshFeedback, setMetaRefreshFeedback] = useState<{
     ok: boolean;
     text: string;
@@ -499,6 +500,53 @@ function DashboardIntegrationsWizard() {
       });
     } finally {
       setRefreshingAccounts(false);
+    }
+  }
+
+  async function clearDashboardMetaAccounts() {
+    if (!current?.id) return;
+    const confirmed = window.confirm(
+      "Remover todas as contas Meta vinculadas a este dashboard? Os outros dashboards não serão afetados.",
+    );
+    if (!confirmed) return;
+
+    setClearingAccounts(true);
+    setMetaRefreshFeedback(null);
+    setAccountError(null);
+    try {
+      const res = await fetch(
+        `/api/integrations?type=dashboard_meta_accounts&dashboardId=${encodeURIComponent(current.id)}`,
+        { method: "DELETE" },
+      );
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        setMetaRefreshFeedback({
+          ok: false,
+          text:
+            json.error ??
+            "Não foi possível remover as contas Meta deste dashboard.",
+        });
+        return;
+      }
+      setBusinesses([]);
+      setSelectedBmId("");
+      setAccounts((prev) => prev.filter((a) => a.platform !== "meta"));
+      setDiagAccountId("");
+      setMetaRefreshFeedback({
+        ok: true,
+        text: "Contas Meta deste dashboard removidas. Clique em “Adicionar perfil” para conectar um novo perfil.",
+      });
+      await loadAll(false);
+    } catch {
+      setMetaRefreshFeedback({
+        ok: false,
+        text: "Falha de rede ao limpar as contas Meta deste dashboard.",
+      });
+    } finally {
+      setClearingAccounts(false);
     }
   }
 
@@ -913,17 +961,37 @@ function DashboardIntegrationsWizard() {
             title="Conectar Meta Ads"
             description="Autorize seu perfil do Facebook (inclusive via navegador multi-login como Dolphin Anty) e selecione a conta de anúncios."
             action={
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {metaAccounts.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={savingAccount || refreshingAccounts || clearingAccounts}
+                    onClick={() => void clearDashboardMetaAccounts()}
+                    className="border-negative/30 text-negative hover:border-negative/60 hover:bg-negative/10"
+                  >
+                    {clearingAccounts ? (
+                      <Loader2 className="animate-spin" />
+                    ) : (
+                      <Trash2 />
+                    )}
+                    {clearingAccounts ? "Limpando…" : "Limpar contas"}
+                  </Button>
+                )}
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={savingAccount || refreshingAccounts}
+                  disabled={savingAccount || refreshingAccounts || clearingAccounts}
                   onClick={() => void refreshMetaAccounts()}
                 >
                   <RefreshCw className={cn(refreshingAccounts && "animate-spin")} />
                   {refreshingAccounts ? "Buscando…" : "Atualizar"}
                 </Button>
-                <Button size="sm" disabled={savingAccount || refreshingAccounts} onClick={openMetaModal}>
+                <Button
+                  size="sm"
+                  disabled={savingAccount || refreshingAccounts || clearingAccounts}
+                  onClick={openMetaModal}
+                >
                   <Plus /> Adicionar perfil
                 </Button>
               </div>

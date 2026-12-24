@@ -39,7 +39,7 @@ export async function GET(request: Request) {
     supabase,
     activeDashboardId,
     isDefaultDashboard,
-    { forceRefresh },
+    { forceRefresh, syncNewAccounts: forceRefresh },
   );
 
   if (hierarchy.notMigrated) {

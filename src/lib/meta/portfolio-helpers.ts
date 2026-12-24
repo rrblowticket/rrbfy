@@ -106,3 +106,23 @@ export function resolveScopedMetaAccounts<
   if (allAccounts.length > 0) return [allAccounts[0]];
   return [];
 }
+
+/**
+ * Strictly scopes rows to the active dashboard so newly created dashboards
+ * never inherit accounts, profiles, or BMs from other dashboards or unassigned rows.
+ */
+export function filterRowsForDashboard<
+  T extends { dashboard_id?: string | null },
+>(
+  rows: T[],
+  activeDashboardId: string | null,
+  isDefaultDashboard: boolean,
+  hasDashboardCol = true,
+): T[] {
+  if (!hasDashboardCol || !activeDashboardId) return rows;
+  return rows.filter(
+    (r) =>
+      r.dashboard_id === activeDashboardId ||
+      (isDefaultDashboard && !r.dashboard_id),
+  );
+}

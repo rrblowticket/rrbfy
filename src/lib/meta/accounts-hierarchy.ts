@@ -3,10 +3,10 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   discoverMetaAdAccounts,
   type DiscoveredMetaAdAccount,
-  type DiscoveredMetaBusiness,
 } from "@/lib/meta/ad-status";
 import {
   buildMetaPortfolioOptions,
+  filterRowsForDashboard,
   PERSONAL_BM_ID,
   type MetaAccountOption,
   type MetaBusinessOption,
@@ -67,15 +67,15 @@ function cleanExtId(raw: string | null | undefined): string {
 }
 
 /**
- * Loads the full Business Portfolio (BM) -> Ad Account hierarchy for the active
- * dashboard using cached read-only Meta Graph API discovery + DB rows, and
- * auto-syncs newly discovered accounts (e.g. IAB2) into `ad_accounts`.
+ * Loads the Business Portfolio (BM) -> Ad Account hierarchy STRICTLY scoped to
+ * the active dashboard. Never borrows tokens, profiles, BMs, or accounts from
+ * other dashboards. Newly created dashboards always start empty (0 accounts).
  */
 export async function loadDashboardMetaHierarchy(
   supabase: SupabaseClient,
   activeDashboardId: string | null,
   isDefaultDashboard: boolean,
-  opts?: { forceRefresh?: boolean },
+  opts?: { forceRefresh?: boolean; syncNewAccounts?: boolean },
 ): Promise<DashboardMetaHierarchyResult> {
   const empty: DashboardMetaHierarchyResult = {
     businesses: [],
@@ -139,16 +139,13 @@ export async function loadDashboardMetaHierarchy(
     rows = (fullRes.data ?? []) as RawDbAccount[];
   }
 
-  // Non-meta accounts scoped to active dashboard (preserving existing behavior)
-  const scopedOtherRaw =
-    hasExtraCols && activeDashboardId
-      ? rows.filter(
-          (a) =>
-            a.platform !== "meta" &&
-            (a.dashboard_id === activeDashboardId ||
-              (isDefaultDashboard && !a.dashboard_id)),
-        )
-      : rows.filter((a) => a.platform !== "meta");
+  // Non-meta accounts scoped to active dashboard
+  const scopedOtherRaw = filterRowsForDashboard(
+    rows.filter((a) => a.platform !== "meta"),
+    activeDashboardId,
+    isDefaultDashboard,
+    hasExtraCols,
+  );
 
   let enabledOther = scopedOtherRaw.filter((a) => a.status === "active");
   if (hasExtraCols) {
@@ -169,18 +166,45 @@ export async function loadDashboardMetaHierarchy(
     }),
   );
 
-  // Collect unique Meta access tokens across ALL user Meta accounts + env token
-  const allMetaRows = rows.filter((a) => a.platform === "meta");
+  // STRICT isolation: filter Meta rows strictly to the active dashboard BEFORE any token lookup
+  const dashboardMetaRows = filterRowsForDashboard(
+    rows.filter((a) => a.platform === "meta"),
+    activeDashboardId,
+    isDefaultDashboard,
+    hasExtraCols,
+  );
+
+  // Short-circuit immediately when this dashboard has NO Meta accounts connected yet.
+  // Never borrow tokens from other dashboards, never read META_ACCESS_TOKEN, never call Meta API.
+  if (dashboardMetaRows.length === 0) {
+    return {
+      businesses: [],
+      accounts: [],
+      selectedAccountId: null,
+      selectedBusinessId: null,
+      otherPlatformAccounts,
+      notMigrated: false,
+    };
+  }
+
+  // Collect unique Meta access tokens ONLY from this dashboard's own rows
   const tokenProfiles = new Map<string, string | null>();
-  for (const r of allMetaRows) {
+  let hasRowWithoutToken = false;
+  for (const r of dashboardMetaRows) {
     const t = (r.access_token ?? "").trim();
-    if (t && !tokenProfiles.has(t)) {
-      tokenProfiles.set(t, r.profile_name ?? null);
+    if (t) {
+      if (!tokenProfiles.has(t)) {
+        tokenProfiles.set(t, r.profile_name ?? null);
+      }
+    } else {
+      hasRowWithoutToken = true;
     }
   }
-  const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
-  if (envToken && !tokenProfiles.has(envToken)) {
-    tokenProfiles.set(envToken, null);
+  if (hasRowWithoutToken) {
+    const envToken = (process.env.META_ACCESS_TOKEN ?? "").trim();
+    if (envToken && !tokenProfiles.has(envToken)) {
+      tokenProfiles.set(envToken, null);
+    }
   }
 
   // Live cached read-only Meta discovery (5-min TTL unless forceRefresh is true)
@@ -192,7 +216,6 @@ export async function loadDashboardMetaHierarchy(
       profileName: string | null;
     }
   >();
-  const extraBusinessesMap = new Map<string, DiscoveredMetaBusiness>();
 
   if (tokenProfiles.size > 0) {
     const discoveries = await Promise.all(
@@ -208,11 +231,6 @@ export async function loadDashboardMetaHierarchy(
     for (const { token, savedProfile, res } of discoveries) {
       if (!res || !res.ok) continue;
       const profileName = res.profileName || savedProfile || null;
-      for (const bm of res.businesses) {
-        if (!extraBusinessesMap.has(bm.id)) {
-          extraBusinessesMap.set(bm.id, bm);
-        }
-      }
       for (const acc of res.accounts) {
         const extId = cleanExtId(acc.accountId);
         if (!extId) continue;
@@ -227,203 +245,169 @@ export async function loadDashboardMetaHierarchy(
     }
   }
 
-  // Build map of DB Meta rows scoped to this dashboard + fallback rows across user
   const dashboardMetaByExtId = new Map<string, RawDbAccount>();
-  const anyUserMetaByExtId = new Map<string, RawDbAccount>();
-
-  for (const r of allMetaRows) {
+  for (const r of dashboardMetaRows) {
     const extId = cleanExtId(r.account_id);
     if (!extId) continue;
-    if (!anyUserMetaByExtId.has(extId)) {
-      anyUserMetaByExtId.set(extId, r);
+    const existing = dashboardMetaByExtId.get(extId);
+    if (!existing || (r.selected && !existing.selected)) {
+      dashboardMetaByExtId.set(extId, r);
     }
-    const belongsHere =
-      !hasExtraCols ||
-      !activeDashboardId ||
-      r.dashboard_id === activeDashboardId ||
-      (isDefaultDashboard && !r.dashboard_id);
-    if (belongsHere) {
-      const existing = dashboardMetaByExtId.get(extId);
-      if (!existing || (r.selected && !existing.selected)) {
-        dashboardMetaByExtId.set(extId, r);
+  }
+
+  const effectiveMetaRows: RawDbAccount[] = [];
+  const handledExtIds = new Set<string>();
+  const allowInsertNew = Boolean(opts?.syncNewAccounts);
+
+  // Enrich existing dashboard rows with live BM metadata (never insert deleted accounts on normal loads)
+  if (userId && discoveredByExtId.size > 0) {
+    const existingUpdateTasks = Array.from(dashboardMetaByExtId.entries()).map(
+      async ([extId, existingInDash]) => {
+        const discovered = discoveredByExtId.get(extId);
+        if (!discovered) {
+          return { extId, row: existingInDash };
+        }
+        const { account: acc, accessToken, profileName } = discovered;
+
+        const needsNameStatus =
+          existingInDash.name !== acc.name ||
+          existingInDash.status !== acc.status;
+        const needsBiz =
+          hasBizCols &&
+          ((acc.businessId && existingInDash.business_id !== acc.businessId) ||
+            (acc.businessName &&
+              existingInDash.business_name !== acc.businessName));
+
+        if (needsNameStatus || needsBiz) {
+          const patch: Record<string, unknown> = {
+            name: acc.name,
+            status: acc.status,
+          };
+          if (hasBizCols) {
+            patch.business_id = acc.businessId;
+            patch.business_name = acc.businessName;
+          }
+          if (profileName && !existingInDash.profile_name && hasExtraCols) {
+            patch.profile_name = profileName;
+          }
+          const updRes = await supabase
+            .from("ad_accounts")
+            .update(patch)
+            .eq("id", existingInDash.id)
+            .eq("user_id", userId);
+          if (isMissingColErr(updRes.error) && hasBizCols) {
+            hasBizCols = false;
+            await supabase
+              .from("ad_accounts")
+              .update({ name: acc.name, status: acc.status })
+              .eq("id", existingInDash.id)
+              .eq("user_id", userId);
+          }
+        }
+
+        return {
+          extId,
+          row: {
+            ...existingInDash,
+            name: acc.name,
+            status: acc.status,
+            profile_name: existingInDash.profile_name ?? profileName,
+            business_id: acc.businessId ?? existingInDash.business_id ?? null,
+            business_name:
+              acc.businessName ?? existingInDash.business_name ?? null,
+            access_token: existingInDash.access_token || accessToken,
+          } satisfies RawDbAccount,
+        };
+      },
+    );
+
+    const updatedItems = await Promise.all(existingUpdateTasks);
+    for (const item of updatedItems) {
+      handledExtIds.add(item.extId);
+      effectiveMetaRows.push(item.row);
+    }
+
+    // Only insert newly discovered accounts for THIS dashboard's token on explicit refresh
+    if (allowInsertNew) {
+      const insertTasks = Array.from(discoveredByExtId.entries())
+        .filter(([extId]) => !dashboardMetaByExtId.has(extId))
+        .map(async ([extId, discovered]) => {
+          const { account: acc, accessToken, profileName } = discovered;
+          const insertPayload: Record<string, unknown> = {
+            user_id: userId,
+            platform: "meta",
+            account_id: extId,
+            name: acc.name,
+            access_token: accessToken,
+            status: acc.status,
+          };
+          if (hasExtraCols) {
+            insertPayload.dashboard_id = activeDashboardId;
+            insertPayload.profile_name = profileName;
+            insertPayload.selected = false;
+          }
+          if (hasBizCols) {
+            insertPayload.business_id = acc.businessId;
+            insertPayload.business_name = acc.businessName;
+          }
+
+          let insRes = await supabase
+            .from("ad_accounts")
+            .insert(insertPayload)
+            .select(
+              hasBizCols
+                ? "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token,profile_name,business_id,business_name"
+                : hasExtraCols
+                  ? "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token,profile_name"
+                  : "id,name,platform,account_id,status,last_sync_at,access_token",
+            )
+            .single();
+
+          if (isMissingColErr(insRes.error) && hasBizCols) {
+            hasBizCols = false;
+            delete insertPayload.business_id;
+            delete insertPayload.business_name;
+            insRes = await supabase
+              .from("ad_accounts")
+              .insert(insertPayload)
+              .select(
+                hasExtraCols
+                  ? "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token,profile_name"
+                  : "id,name,platform,account_id,status,last_sync_at,access_token",
+              )
+              .single();
+          }
+
+          if (!insRes.error && insRes.data) {
+            const inserted = insRes.data as unknown as RawDbAccount;
+            return {
+              extId,
+              row: {
+                ...inserted,
+                business_id: acc.businessId ?? inserted.business_id ?? null,
+                business_name:
+                  acc.businessName ?? inserted.business_name ?? null,
+                access_token: inserted.access_token || accessToken,
+              } satisfies RawDbAccount,
+            };
+          }
+          return null;
+        });
+
+      const insertedItems = await Promise.all(insertTasks);
+      for (const item of insertedItems) {
+        if (!item) continue;
+        handledExtIds.add(item.extId);
+        effectiveMetaRows.push(item.row);
       }
     }
   }
 
-  // Auto-sync newly discovered accounts into ad_accounts for activeDashboardId (best-effort)
-  const effectiveMetaRows: RawDbAccount[] = [];
-  const handledExtIds = new Set<string>();
-
-  if (userId && discoveredByExtId.size > 0) {
-    const syncTasks = Array.from(discoveredByExtId.entries()).map(
-      async ([extId, discovered]) => {
-        const { account: acc, accessToken, profileName } = discovered;
-        const existingInDash = dashboardMetaByExtId.get(extId);
-
-        if (existingInDash) {
-          // Update metadata if changed while preserving `selected`
-          const needsNameStatus =
-            existingInDash.name !== acc.name ||
-            existingInDash.status !== acc.status;
-          const needsBiz =
-            hasBizCols &&
-            ((acc.businessId && existingInDash.business_id !== acc.businessId) ||
-              (acc.businessName &&
-                existingInDash.business_name !== acc.businessName));
-
-          if (needsNameStatus || needsBiz) {
-            const patch: Record<string, unknown> = {
-              name: acc.name,
-              status: acc.status,
-            };
-            if (hasBizCols) {
-              patch.business_id = acc.businessId;
-              patch.business_name = acc.businessName;
-            }
-            if (profileName && !existingInDash.profile_name && hasExtraCols) {
-              patch.profile_name = profileName;
-            }
-            const updRes = await supabase
-              .from("ad_accounts")
-              .update(patch)
-              .eq("id", existingInDash.id);
-            if (isMissingColErr(updRes.error) && hasBizCols) {
-              hasBizCols = false;
-              await supabase
-                .from("ad_accounts")
-                .update({ name: acc.name, status: acc.status })
-                .eq("id", existingInDash.id);
-            }
-          }
-          return {
-            extId,
-            row: {
-              ...existingInDash,
-              name: acc.name,
-              status: acc.status,
-              profile_name: existingInDash.profile_name ?? profileName,
-              business_id: acc.businessId ?? existingInDash.business_id ?? null,
-              business_name:
-                acc.businessName ?? existingInDash.business_name ?? null,
-              access_token: existingInDash.access_token || accessToken,
-            } satisfies RawDbAccount,
-          };
-        }
-
-        // Not present in this dashboard yet — attempt insert
-        const insertPayload: Record<string, unknown> = {
-          user_id: userId,
-          platform: "meta",
-          account_id: extId,
-          name: acc.name,
-          access_token: accessToken,
-          status: acc.status,
-        };
-        if (hasExtraCols) {
-          insertPayload.dashboard_id = activeDashboardId;
-          insertPayload.profile_name = profileName;
-          insertPayload.selected = false;
-        }
-        if (hasBizCols) {
-          insertPayload.business_id = acc.businessId;
-          insertPayload.business_name = acc.businessName;
-        }
-
-        let insRes = await supabase
-          .from("ad_accounts")
-          .insert(insertPayload)
-          .select(
-            hasBizCols
-              ? "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token,profile_name,business_id,business_name"
-              : hasExtraCols
-                ? "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token,profile_name"
-                : "id,name,platform,account_id,status,last_sync_at,access_token",
-          )
-          .single();
-
-        if (isMissingColErr(insRes.error) && hasBizCols) {
-          hasBizCols = false;
-          delete insertPayload.business_id;
-          delete insertPayload.business_name;
-          insRes = await supabase
-            .from("ad_accounts")
-            .insert(insertPayload)
-            .select(
-              hasExtraCols
-                ? "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token,profile_name"
-                : "id,name,platform,account_id,status,last_sync_at,access_token",
-            )
-            .single();
-        }
-
-        if (!insRes.error && insRes.data) {
-          const inserted = insRes.data as unknown as RawDbAccount;
-          return {
-            extId,
-            row: {
-              ...inserted,
-              business_id: acc.businessId ?? inserted.business_id ?? null,
-              business_name: acc.businessName ?? inserted.business_name ?? null,
-              access_token: inserted.access_token || accessToken,
-            } satisfies RawDbAccount,
-          };
-        }
-
-        // Fallback if migration 005 isn't applied and row already exists on another dashboard
-        const fallbackRow = anyUserMetaByExtId.get(extId);
-        if (fallbackRow) {
-          return {
-            extId,
-            row: {
-              ...fallbackRow,
-              name: acc.name,
-              status: acc.status,
-              selected:
-                fallbackRow.dashboard_id === activeDashboardId
-                  ? Boolean(fallbackRow.selected)
-                  : false,
-              profile_name: fallbackRow.profile_name ?? profileName,
-              business_id: acc.businessId ?? fallbackRow.business_id ?? null,
-              business_name:
-                acc.businessName ?? fallbackRow.business_name ?? null,
-              access_token: fallbackRow.access_token || accessToken,
-            } satisfies RawDbAccount,
-          };
-        }
-
-        return null;
-      },
-    );
-
-    const synced = await Promise.all(syncTasks);
-    for (const item of synced) {
-      if (!item) continue;
-      handledExtIds.add(item.extId);
-      effectiveMetaRows.push(item.row);
-    }
-  }
-
-  // Include any DB-only Meta rows belonging to this dashboard that weren't returned by live discovery
+  // Include any DB-only Meta rows belonging to this dashboard that weren't processed above
   for (const [extId, row] of dashboardMetaByExtId.entries()) {
     if (!handledExtIds.has(extId)) {
       handledExtIds.add(extId);
       effectiveMetaRows.push(row);
-    }
-  }
-
-  // If dashboard still has 0 Meta accounts but user has Meta rows elsewhere (e.g. migration 005 pending), expose them
-  if (effectiveMetaRows.length === 0 && anyUserMetaByExtId.size > 0) {
-    for (const [extId, row] of anyUserMetaByExtId.entries()) {
-      if (!handledExtIds.has(extId)) {
-        handledExtIds.add(extId);
-        effectiveMetaRows.push({
-          ...row,
-          selected:
-            row.dashboard_id === activeDashboardId
-              ? Boolean(row.selected)
-              : false,
-        });
-      }
     }
   }
 
@@ -458,10 +442,8 @@ export async function loadDashboardMetaHierarchy(
     },
   );
 
-  const { businesses, accounts } = buildMetaPortfolioOptions(
-    enrichedRecords,
-    Array.from(extraBusinessesMap.values()),
-  );
+  // Only pass enrichedRecords so BMs with 0 accounts in this dashboard never clutter dropdowns
+  const { businesses, accounts } = buildMetaPortfolioOptions(enrichedRecords);
 
   const selectedAccounts = accounts.filter((a) => a.selected);
   const selectedRecord =

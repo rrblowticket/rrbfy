@@ -13,9 +13,8 @@ function isMissingColErr(
 }
 
 /**
- * Selects the tracked Meta ad account for the active dashboard (persisting in
- * Supabase with graceful fallback when migrations 005/007/010 aren't applied).
- * Strictly local DB update — zero write calls to Meta Graph API.
+ * Selects the tracked Meta ad account for the active dashboard (strictly scoped
+ * — never copies accounts across dashboards). Local DB update only.
  */
 export async function POST(request: Request) {
   if (!isSupabaseConfigured) {
@@ -48,7 +47,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const { activeDashboardId } = await resolveActiveDashboard(
+  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(
     supabase,
     body.dashboard_id?.trim() || null,
   );
@@ -63,35 +62,25 @@ export async function POST(request: Request) {
     id: string;
     account_id: string;
     name: string;
-    platform: string;
-    status: string;
-    access_token: string | null;
-    profile_name: string | null;
     dashboard_id: string | null;
-    business_id?: string | null;
-    business_name?: string | null;
   };
 
   let targetRes = await supabase
     .from("ad_accounts")
-    .select(
-      "id,account_id,name,platform,status,access_token,profile_name,dashboard_id,business_id,business_name",
-    )
+    .select("id,account_id,name,dashboard_id")
     .eq("id", requestedAccountId)
     .eq("user_id", user.id)
     .eq("platform", "meta")
     .maybeSingle();
 
   if (isMissingColErr(targetRes.error)) {
-    targetRes = await supabase
+    targetRes = (await supabase
       .from("ad_accounts")
-      .select(
-        "id,account_id,name,platform,status,access_token,profile_name,dashboard_id",
-      )
+      .select("id,account_id,name")
       .eq("id", requestedAccountId)
       .eq("user_id", user.id)
       .eq("platform", "meta")
-      .maybeSingle();
+      .maybeSingle()) as typeof targetRes;
   }
 
   const targetRow = targetRes.data as TargetRow | null;
@@ -102,69 +91,23 @@ export async function POST(request: Request) {
     );
   }
 
-  let targetRowId = targetRow.id;
-  const targetExternalId = targetRow.account_id;
-  const targetName = targetRow.name;
+  const belongsToDashboard =
+    targetRow.dashboard_id === activeDashboardId ||
+    (isDefaultDashboard && !targetRow.dashboard_id);
+  if (!belongsToDashboard) {
+    return NextResponse.json(
+      { ok: false, error: "Conta Meta não pertence a este dashboard." },
+      { status: 404 },
+    );
+  }
 
-  // Ensure a row scoped to activeDashboardId exists when user picks an account from another/null dashboard
-  if (targetRow.dashboard_id !== activeDashboardId) {
-    const existingInDash = await supabase
+  // Bind unassigned legacy row on default dashboard before calling RPC
+  if (!targetRow.dashboard_id && isDefaultDashboard) {
+    await supabase
       .from("ad_accounts")
-      .select("id")
-      .eq("user_id", user.id)
-      .eq("platform", "meta")
-      .eq("account_id", targetRow.account_id)
-      .eq("dashboard_id", activeDashboardId)
-      .maybeSingle();
-
-    if (existingInDash.data?.id) {
-      targetRowId = String(existingInDash.data.id);
-    } else {
-      const insertPayload: Record<string, unknown> = {
-        user_id: user.id,
-        platform: "meta",
-        account_id: targetRow.account_id,
-        name: targetRow.name,
-        access_token: targetRow.access_token,
-        profile_name: targetRow.profile_name,
-        dashboard_id: activeDashboardId,
-        selected: false,
-        status: targetRow.status,
-      };
-      if (targetRow.business_id !== undefined) {
-        insertPayload.business_id = targetRow.business_id;
-      }
-      if (targetRow.business_name !== undefined) {
-        insertPayload.business_name = targetRow.business_name;
-      }
-
-      let copyRes = await supabase
-        .from("ad_accounts")
-        .insert(insertPayload)
-        .select("id")
-        .single();
-
-      if (isMissingColErr(copyRes.error)) {
-        delete insertPayload.business_id;
-        delete insertPayload.business_name;
-        copyRes = await supabase
-          .from("ad_accounts")
-          .insert(insertPayload)
-          .select("id")
-          .single();
-      }
-
-      if (!copyRes.error && copyRes.data?.id) {
-        targetRowId = String(copyRes.data.id);
-      } else if (!targetRow.dashboard_id) {
-        // If migration 005 blocks duplicate account_id, bind the unassigned row to activeDashboardId
-        await supabase
-          .from("ad_accounts")
-          .update({ dashboard_id: activeDashboardId })
-          .eq("id", targetRow.id)
-          .eq("user_id", user.id);
-      }
-    }
+      .update({ dashboard_id: activeDashboardId })
+      .eq("id", targetRow.id)
+      .eq("user_id", user.id);
   }
 
   // Primary atomic selection via RPC (migration 007)
@@ -172,24 +115,23 @@ export async function POST(request: Request) {
     "select_dashboard_meta_account",
     {
       p_dashboard_id: activeDashboardId,
-      p_account_id: targetRowId,
+      p_account_id: targetRow.id,
     },
   );
 
   if (rpcError || !rpcSelected) {
-    // Graceful fallback if migration 007 isn't applied or row spans dashboards (missing migration 005)
     await supabase
       .from("ad_accounts")
       .update({ selected: false })
       .eq("user_id", user.id)
       .eq("platform", "meta")
       .eq("dashboard_id", activeDashboardId)
-      .neq("id", targetRowId);
+      .neq("id", targetRow.id);
 
     const { error: selErr } = await supabase
       .from("ad_accounts")
       .update({ selected: true })
-      .eq("id", targetRowId)
+      .eq("id", targetRow.id)
       .eq("user_id", user.id);
 
     if (selErr) {
@@ -202,8 +144,8 @@ export async function POST(request: Request) {
 
   return NextResponse.json({
     ok: true,
-    id: targetRowId,
-    accountId: targetExternalId,
-    name: targetName,
+    id: targetRow.id,
+    accountId: targetRow.account_id,
+    name: targetRow.name,
   });
 }
