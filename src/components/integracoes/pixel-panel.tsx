@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { PixelConnectionResult, PixelConnectionStatus } from "@/lib/meta/pixel-connection";
+import type { CapiTestResult } from "@/lib/meta/capi-test";
 import {
   Check,
   CheckCircle2,
@@ -105,6 +106,71 @@ function PixelConnectionCheck({ id }: { id: string }) {
             ))}
             {checkedAt && <p className="text-muted">Verificado em: {new Date(checkedAt).toLocaleString("pt-BR")}</p>}
             <p className="text-muted">Diagnóstico de leitura. Nenhum evento ou dado de cliente foi enviado. Este resultado não confirma recebimento de eventos, desduplicação ou autorização para otimizar anúncios.</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PixelCapiTest({ pixel, dashboardId }: { pixel: PixelConfigItem; dashboardId: string | null }) {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<CapiTestResult | null>(null);
+  const [checkedAt, setCheckedAt] = useState("");
+  const ready = Boolean(dashboardId && pixel.status === "active" && pixel.has_access_token && /^TEST[A-Z0-9]{1,64}$/i.test(pixel.test_event_code ?? "") && /^\d{5,32}$/.test(pixel.pixel_id.trim()) && pixel.delivery_method !== "browser");
+
+  async function run() {
+    if (!ready || loading) return;
+    if (!window.confirm("Enviar um único evento de diagnóstico usando o código TEST salvo? Use somente um conjunto de dados dedicado a testes. Nenhuma compra será criada.")) return;
+    setLoading(true);
+    setError("");
+    setResult(null);
+    setCheckedAt("");
+    try {
+      const res = await fetch("/api/integrations/pixel-capi-test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: pixel.id, dashboardId, confirm: true }),
+        signal: AbortSignal.timeout(25000),
+      });
+      const data = await res.json() as { ok?: boolean; result?: CapiTestResult; checkedAt?: string; error?: string };
+      if (!res.ok || !data.ok || !data.result) {
+        setError(data.error || "Não foi possível iniciar o teste.");
+        return;
+      }
+      setResult(data.result);
+      setCheckedAt(data.checkedAt ?? "");
+    } catch {
+      setError("Resposta não confirmada. Confira os Eventos de teste da Meta antes de tentar novamente.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="mt-3 space-y-2 border-t border-line pt-3">
+      <Button type="button" variant="secondary" size="sm" disabled={loading || !ready} onClick={run}>
+        {loading ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
+        {loading ? "Enviando teste..." : "Enviar evento de teste CAPI"}
+      </Button>
+      <p className="text-xs text-muted">
+        {ready ? "Envia RRBFYDiagnostic pelo servidor, somente com o código de teste e sem dados de compradores." : "Requer um Pixel ativo com um único ID, token CAPI, código TEST e envio pelo servidor."}
+      </p>
+      <div aria-live="polite" className="space-y-2 text-xs">
+        {error && <p className="text-negative">{error}</p>}
+        {result && (
+          <div className="space-y-1.5 rounded-lg border border-line bg-app/60 p-3">
+            <p className={result.status === "accepted" ? "text-positive" : result.status === "rejected" ? "text-negative" : "text-muted"}>
+              {result.status === "accepted" ? "Aceito pela API da Meta" : result.status === "rejected" ? "Rejeitado pela API da Meta" : result.status === "invalid_configuration" ? "Configuração inválida" : "Recebimento não confirmado"}
+            </p>
+            {result.httpStatus !== undefined && <p>HTTP: {result.httpStatus}</p>}
+            {result.eventsReceived !== undefined && <p>Eventos recebidos: {result.eventsReceived}</p>}
+            {result.metaCode !== undefined && <p>Código Meta: {result.metaCode}{result.metaSubcode !== undefined ? ` · Subcódigo: ${result.metaSubcode}` : ""}</p>}
+            {result.traceId && <p className="break-all">Rastreio Meta: {result.traceId}</p>}
+            {result.eventId && <p className="break-all">ID do evento: {result.eventId}</p>}
+            {checkedAt && <p className="text-muted">Verificado em: {new Date(checkedAt).toLocaleString("pt-BR")}</p>}
+            <p className="text-muted">Procure RRBFYDiagnostic com origem Servidor na aba Eventos de teste da Meta. Este envio não testa compras, atribuição ou desduplicação.</p>
           </div>
         )}
       </div>
@@ -424,6 +490,7 @@ export function PixelPanel({
                     </div>
                   </div>
                   <PixelConnectionCheck key={`${p.id}:${p.pixel_id}:${p.access_token_masked}:${p.status}`} id={p.id} />
+                  <PixelCapiTest key={`${p.id}:${p.pixel_id}:${p.test_event_code}:${p.access_token_masked}:${p.status}`} pixel={p} dashboardId={dashboardId} />
                 </div>
               ))}
             </div>
