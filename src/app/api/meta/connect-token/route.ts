@@ -25,7 +25,10 @@ export async function POST(request: Request) {
   };
 
   const accessToken = (body.access_token ?? "").trim();
-  const dashboardId = body.dashboard_id || null;
+  const dashboardId = body.dashboard_id?.trim();
+  if (!dashboardId) return NextResponse.json({ ok: false, error: "Informe o dashboard." }, { status: 400 });
+  const { data: ownedDashboard } = await supabase.from("dashboards").select("id").eq("id", dashboardId).eq("user_id", user.id).maybeSingle();
+  if (!ownedDashboard) return NextResponse.json({ ok: false, error: "Dashboard não encontrado." }, { status: 404 });
 
   if (!accessToken) {
     return NextResponse.json({ ok: false, error: "Cole o Token de Acesso da Meta." }, { status: 400 });
@@ -130,29 +133,12 @@ export async function POST(request: Request) {
           status: accStatus,
         });
 
-        if (error) {
-          // Fallback if migration 005 isn't applied yet and unique constraint is on (user_id, platform, account_id)
-          const { error: upErr } = await supabase.from("ad_accounts").upsert(
-            {
-              user_id: user.id,
-              platform: "meta",
-              account_id: extId,
-              name: accName,
-              access_token: accessToken,
-              profile_name: profileName,
-              dashboard_id: dashboardId,
-              status: accStatus,
-            },
-            { onConflict: "user_id,platform,account_id" },
-          );
-          if (!upErr) savedCount += 1;
-        } else {
-          savedCount += 1;
-        }
+        if (!error) savedCount += 1;
       }
     }
   }
 
+  if (!savedCount) return NextResponse.json({ ok: false, error: "Não foi possível salvar contas neste dashboard. Verifique as migrações do banco." }, { status: 409 });
   return NextResponse.json({
     ok: true,
     profileName,
