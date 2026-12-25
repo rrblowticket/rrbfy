@@ -324,6 +324,7 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
       supabase
         .from("taxes_expenses")
         .select("type,value_type,value,active")
+        .eq("dashboard_id",activeDashboardId!)
         .eq("active", true),
     ]);
 

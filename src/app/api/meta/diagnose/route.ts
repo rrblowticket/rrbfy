@@ -1,3 +1,4 @@
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
@@ -118,14 +119,15 @@ export async function POST(request: Request) {
     );
   }
 
-  await repairHotmartOrdersForUser(supabase, user.id).catch(() => 0);
+  const {activeDashboardId}=await resolveActiveDashboard(supabase,body.dashboard_id);
+  if (!activeDashboardId) return NextResponse.json({ok:false,error:"Dashboard inválido."},{status:404});
 
   const fetchAccount = async (withDash: boolean) =>
     supabase
       .from("ad_accounts")
       .select(withDash ? "id,account_id,name,access_token,dashboard_id" : "id,account_id,name,access_token")
       .eq("id", accountId)
-      .eq("user_id", user.id)
+      .eq("user_id", user.id).eq("dashboard_id",activeDashboardId).eq("selected",true)
       .maybeSingle();
 
   const fetchOrders = (withDash: boolean) =>
@@ -136,7 +138,7 @@ export async function POST(request: Request) {
           ? "id,external_order_id,platform,product_name,status,utm_source,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,created_at,dashboard_id"
           : "id,external_order_id,platform,product_name,status,utm_source,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,created_at",
       )
-      .eq("user_id", user.id)
+      .eq("user_id", user.id).eq("dashboard_id",activeDashboardId)
       .order("created_at", { ascending: false })
       .limit(150);
 
@@ -144,7 +146,7 @@ export async function POST(request: Request) {
     supabase
       .from("webhooks_config")
       .select(withDash ? "id,platform,status,dashboard_id" : "id,platform,status")
-      .eq("user_id", user.id)
+      .eq("user_id", user.id).eq("dashboard_id",activeDashboardId)
       .eq("status", "active");
 
   const [
@@ -167,7 +169,7 @@ export async function POST(request: Request) {
       .from("webhook_events")
       .select("payload,created_at")
       .eq("user_id", user.id)
-      .eq("platform", "hotmart")
+      .eq("platform", "hotmart").eq("dashboard_id",activeDashboardId)
       .order("created_at", { ascending: false })
       .limit(60),
     supabase
@@ -183,41 +185,12 @@ export async function POST(request: Request) {
     access_token: string | null;
     dashboard_id?: string | null;
   };
-  let accRow = (initialAccRes.data ?? null) as unknown as AccRow | null;
-  if (initialAccRes.error?.message.includes("dashboard_id")) {
-    const fb = await fetchAccount(false);
-    accRow = (fb.data ?? null) as unknown as AccRow | null;
-  }
-
-  let orderRows = (initialOrdRes.data ?? []) as unknown as RawOrderRow[];
-  if (initialOrdRes.error?.message.includes("dashboard_id")) {
-    const fb = await fetchOrders(false);
-    orderRows = (fb.data ?? []) as unknown as RawOrderRow[];
-  }
-
-  if (orderRows.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
-    await purgeSyntheticSmokeTestOrders(supabase, user.id).catch(() => 0);
-    orderRows = orderRows.filter((o) => !isSyntheticWebhookSmokeTestOrder(o));
-  }
-
-  let whRows = (initialWhRes.data ?? []) as unknown as WebhookConfigRow[];
-  if (initialWhRes.error?.message.includes("dashboard_id")) {
-    const fb = await fetchWebhooks(false);
-    whRows = (fb.data ?? []) as unknown as WebhookConfigRow[];
-  }
-
-  const targetDashboardId = body.dashboard_id ?? accRow?.dashboard_id ?? null;
-  const dashList = (dashRes.data ?? []) as { id: string; is_default: boolean }[];
-  const isDefaultDashboard = targetDashboardId
-    ? Boolean(dashList.find((d) => d.id === targetDashboardId)?.is_default)
-    : false;
-
-  const routingCtx = await loadOrderRoutingContext(supabase, user.id, orderRows);
-  const scopedOrders = targetDashboardId
-    ? orderRows.filter((o) =>
-        orderBelongsToDashboard(o, targetDashboardId, isDefaultDashboard, routingCtx),
-      )
-    : orderRows;
+  const accRow = (initialAccRes.data ?? null) as unknown as AccRow | null;
+  if (!accRow || accRow.dashboard_id!==activeDashboardId) return NextResponse.json({ok:false,error:"Conta não selecionada neste dashboard."},{status:404});
+  const targetDashboardId=activeDashboardId;
+  const isDefaultDashboard=Boolean(dashRes.data?.find(d=>d.id===targetDashboardId)?.is_default);
+  const scopedOrders=((initialOrdRes.data ?? []) as unknown as RawOrderRow[]).filter(o=>o.dashboard_id===targetDashboardId && !isSyntheticWebhookSmokeTestOrder(o));
+  const whRows=(initialWhRes.data ?? []) as unknown as WebhookConfigRow[];
 
   const emptyOriginTxSet = new Set<string>();
   for (const ev of eventsRes.data ?? []) {

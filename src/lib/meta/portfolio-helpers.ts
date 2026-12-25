@@ -95,16 +95,10 @@ export function buildMetaPortfolioOptions<T extends MetaAccountOption>(
 export function resolveScopedMetaAccounts<
   T extends { id: string; businessId: string; selected: boolean },
 >(allAccounts: T[], bmFilter: string, contaFilter: string): T[] {
-  if (contaFilter && contaFilter !== "all") {
-    return allAccounts.filter((a) => a.id === contaFilter);
-  }
-  if (bmFilter && bmFilter !== "all") {
-    return allAccounts.filter((a) => a.businessId === bmFilter);
-  }
-  const selected = allAccounts.filter((a) => a.selected);
-  if (selected.length > 0) return selected;
-  if (allAccounts.length > 0) return [allAccounts[0]];
-  return [];
+  const selected = allAccounts.filter(a => a.selected);
+  if (selected.length !== 1) return [];
+  return selected.filter(a => (!contaFilter || contaFilter === "all" || a.id === contaFilter)
+    && (!bmFilter || bmFilter === "all" || a.businessId === bmFilter));
 }
 
 /**
@@ -119,10 +113,6 @@ export function filterRowsForDashboard<
   isDefaultDashboard: boolean,
   hasDashboardCol = true,
 ): T[] {
-  if (!hasDashboardCol || !activeDashboardId) return rows;
-  return rows.filter(
-    (r) =>
-      r.dashboard_id === activeDashboardId ||
-      (isDefaultDashboard && !r.dashboard_id),
-  );
+  if (!hasDashboardCol || !activeDashboardId) return [];
+  return rows.filter(r=>r.dashboard_id===activeDashboardId);
 }

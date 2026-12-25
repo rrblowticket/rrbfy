@@ -795,7 +795,7 @@ export async function getDiagnosticoData(
 
   const liveCatalogsPromise = Promise.all(
     filteredAccounts.map(async (acc) => {
-      const token = (acc.access_token || process.env.META_ACCESS_TOKEN || "").trim();
+      const token = (acc.access_token || "").trim();
       if (!token || !acc.account_id || acc.account_id === "csv_import") return null;
       const cat = await fetchLiveMetaAccountAdsCatalog(acc.account_id, token, {
         timeoutMs: 3500,
@@ -934,7 +934,7 @@ export async function getDiagnosticoData(
   let accountDeduplicatedReach: number | null = null;
   if (filteredAccounts.length === 1 && since !== until) {
     const acc = filteredAccounts[0];
-    const token = (acc.access_token || process.env.META_ACCESS_TOKEN || "").trim();
+    const token = (acc.access_token || "").trim();
     if (token) {
       accountDeduplicatedReach = await fetchDeduplicatedAccountReach(
         acc.account_id,
@@ -958,6 +958,7 @@ export async function getDiagnosticoData(
           : "id,platform,external_order_id,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,created_at",
       )
       .eq("user_id", user.id)
+      .eq("dashboard_id",activeDashboardId!)
       .gte("created_at", ordersSinceIso)
       .lte("created_at", ordersUntilIso)
       .order("created_at", { ascending: false })
@@ -998,9 +999,7 @@ export async function getDiagnosticoData(
   ]);
 
   let ordersRes = initialOrdersRes;
-  if (ordersRes.error && ordersRes.error.message.includes("dashboard_id")) {
-    ordersRes = await buildOrdersQuery(false);
-  }
+
 
   if (isMissingTableError(telemetryRes.error)) {
     migration008Applied = false;
@@ -1030,18 +1029,8 @@ export async function getDiagnosticoData(
     (o) => !isSyntheticFunnelTestOrder(o),
   );
 
-  if (rawFetchedOrders.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
-    await purgeSyntheticSmokeTestOrders(supabase, user.id).catch(() => 0);
-    rawFetchedOrders = rawFetchedOrders.filter(
-      (o) => !isSyntheticWebhookSmokeTestOrder(o),
-    );
-  }
-
-  const routingCtx = await loadOrderRoutingContext(supabase, user.id, rawFetchedOrders);
   const allScopedOrders: DiagnosticRawOrder[] = rawFetchedOrders
-    .filter((o) =>
-      orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
-    )
+    .filter(o=>Boolean(activeDashboardId) && o.dashboard_id===activeDashboardId && !isSyntheticWebhookSmokeTestOrder(o))
     .map((o) => ({
       id: o.id,
       platform: o.platform,

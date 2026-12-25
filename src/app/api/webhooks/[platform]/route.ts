@@ -342,10 +342,14 @@ export async function POST(
   const routingCtx = await loadOrderRoutingContext(admin, config.user_id, [
     mergedForRouting,
   ]);
-  const resolvedDashboardId = resolveOrderDashboardId(
-    mergedForRouting,
-    routingCtx,
-  );
+  const inferredDashboardId = resolveOrderDashboardId(mergedForRouting,routingCtx);
+  // A webhook may never move an existing sale or write into another dashboard.
+  const resolvedDashboardId = config.dashboard_id ?? null;
+  if (!resolvedDashboardId || (existingOrder?.dashboard_id && existingOrder.dashboard_id!==resolvedDashboardId)
+    || (!existingOrder?.dashboard_id && inferredDashboardId && inferredDashboardId!==resolvedDashboardId)) {
+    await admin.from("webhook_events").insert({user_id:config.user_id,dashboard_id:resolvedDashboardId,platform,event_type:String(body.event ?? body.order_status ?? "routing_conflict"),status:"ignored",error_message:"Evento ignorado: vínculo de dashboard divergente ou ausente.",payload:body});
+    return NextResponse.json({ok:true,status:"dashboard_routing_conflict"});
+  }
 
   const orderRowBase = {
     user_id: config.user_id,

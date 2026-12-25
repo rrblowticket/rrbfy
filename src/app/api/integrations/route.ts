@@ -76,6 +76,7 @@ export async function GET(request: Request) {
     supabase,
     activeDashboardId,
     isDefaultDashboard,
+    { includeAllProfiles: true },
   );
 
   // Never send raw secrets (access_token, client_secret, hottok) to the client
@@ -104,6 +105,7 @@ export async function GET(request: Request) {
     status: a.status,
     last_sync_at: a.lastSyncAt,
     profile_name: a.profileName,
+    profile_connection_id: a.profileConnectionId,
     selected: a.selected,
     dashboard_id: a.dashboardId,
     has_token: Boolean(a.accessToken),
@@ -179,6 +181,11 @@ export async function POST(request: Request) {
   const body = (await request.json()) as Record<string, unknown>;
   const action = String(body.action ?? "");
 
+  const scopedDashboardId=String(body.dashboard_id ?? "").trim();
+  if (!scopedDashboardId) return NextResponse.json({ok:false,error:"Dashboard não informado."},{status:400});
+  const {data:ownedDashboard}=await supabase.from("dashboards").select("id").eq("id",scopedDashboardId).eq("user_id",user.id).maybeSingle();
+  if (!ownedDashboard) return NextResponse.json({ok:false,error:"Dashboard inválido."},{status:404});
+
   if (action === "update_wizard") {
     const dashboardId = String(body.dashboard_id ?? "");
     if (!dashboardId) {
@@ -202,40 +209,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
-  if (action === "create_ad_account") {
-    const accountId = String(body.account_id ?? "").trim().replace(/^act_/, "");
-    const name = String(body.name ?? "").trim();
-    const accessToken = String(body.access_token ?? "").trim();
-    const profileName = String(body.profile_name ?? "").trim() || null;
-    const dashboardId = body.dashboard_id ? String(body.dashboard_id) : null;
-
-    if (!accountId || !name) {
-      return NextResponse.json({ ok: false, error: "Informe o ID e o nome da conta." }, { status: 400 });
-    }
-
-    const { data, error } = await supabase
-      .from("ad_accounts")
-      .upsert(
-        {
-          user_id: user.id,
-          platform: "meta",
-          account_id: accountId,
-          name,
-          access_token: accessToken || null,
-          profile_name: profileName,
-          dashboard_id: dashboardId,
-          selected: false,
-          status: "active",
-        },
-        { onConflict: "user_id,platform,account_id" },
-      )
-      .select("id,name,account_id")
-      .single();
-
-    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-    return NextResponse.json({ ok: true, account: data });
-  }
-
+  if (action === "create_ad_account") return NextResponse.json({ok:false,error:"Use Adicionar perfil para verificar a identidade Meta."},{status:400});
   if (action === "select_ad_account") {
     const id = String(body.id ?? "").trim();
     const dashboardId = String(body.dashboard_id ?? "").trim();
@@ -363,7 +337,7 @@ export async function POST(request: Request) {
         const { data: existingRow } = await supabase
           .from("webhooks_config")
           .select("client_id,client_secret,hottok")
-          .eq("id", id)
+          .eq("id", id).eq("dashboard_id",scopedDashboardId)
           .eq("user_id", user.id)
           .maybeSingle();
 
@@ -396,7 +370,7 @@ export async function POST(request: Request) {
     const { data, error } = await supabase
       .from("webhooks_config")
       .update(patch)
-      .eq("id", id)
+      .eq("id", id).eq("dashboard_id",scopedDashboardId)
       .eq("user_id", user.id)
       .select("id,platform,name,secret_token,status,created_at,client_id")
       .single();
@@ -470,23 +444,7 @@ export async function POST(request: Request) {
         data = withDash.data;
         error = null;
       } else {
-        // Last-resort fallback if migration 003 (dashboard_id) is also not applied yet
-        const baseRes = await supabase
-          .from("pixels_config")
-          .insert({
-            user_id: user.id,
-            platform: "meta",
-            name,
-            pixel_id: pixelId,
-            access_token: accessToken,
-            product_name: productName,
-            test_event_code: testEventCode,
-            status: "active",
-          })
-          .select("id,name,pixel_id,platform,product_name,status")
-          .single();
-        data = baseRes.data;
-        error = baseRes.error;
+        error = withDash.error;
       }
     }
 
@@ -539,7 +497,7 @@ export async function POST(request: Request) {
     let { data, error } = await supabase
       .from("pixels_config")
       .update(fullPatch)
-      .eq("id", id)
+      .eq("id", id).eq("dashboard_id",scopedDashboardId)
       .eq("user_id", user.id)
       .select("id,name,pixel_id,platform,product_name,status")
       .single();
@@ -559,7 +517,7 @@ export async function POST(request: Request) {
       const fallback = await supabase
         .from("pixels_config")
         .update(minimalPatch)
-        .eq("id", id)
+        .eq("id", id).eq("dashboard_id",scopedDashboardId)
         .eq("user_id", user.id)
         .select("id,name,pixel_id,platform,product_name,status")
         .single();
@@ -589,26 +547,9 @@ export async function DELETE(request: Request) {
   const id = url.searchParams.get("id");
   const dashboardId = url.searchParams.get("dashboardId")?.trim() || null;
 
-  if (type === "dashboard_meta_accounts") {
-    if (!dashboardId) {
-      return NextResponse.json(
-        { ok: false, error: "Dashboard não informado." },
-        { status: 400 },
-      );
-    }
-    const { error } = await supabase
-      .from("ad_accounts")
-      .delete()
-      .eq("user_id", user.id)
-      .eq("platform", "meta")
-      .eq("dashboard_id", dashboardId);
-    if (error) {
-      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-    }
-    return NextResponse.json({ ok: true });
-  }
+  if (type === "dashboard_meta_accounts" || type === "account") return NextResponse.json({ok:false,error:"A exclusão de contas foi bloqueada para preservar o histórico."},{status:409});
 
-  if (!type || !id) {
+  if (!type || !id || !dashboardId) {
     return NextResponse.json({ ok: false, error: "Parâmetros inválidos." }, { status: 400 });
   }
 
@@ -623,7 +564,7 @@ export async function DELETE(request: Request) {
 
   if (!table) return NextResponse.json({ ok: false, error: "Tipo inválido." }, { status: 400 });
 
-  const { error } = await supabase.from(table).delete().eq("id", id).eq("user_id", user.id);
+  const { error } = await supabase.from(table).delete().eq("id", id).eq("user_id", user.id).eq("dashboard_id",dashboardId);
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   return NextResponse.json({ ok: true });
 }
