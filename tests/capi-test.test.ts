@@ -41,3 +41,23 @@ test("2xx without acknowledgment and network timeout are not accepted", async ()
   assert.equal((await sendCapiTest(input, async () => Response.json({ events_received: 0 }))).status, "unavailable");
   assert.equal((await sendCapiTest(input, async () => { throw new Error("network"); })).status, "unavailable");
 });
+
+test("simulated Purchase has zero value and a synthetic order, with test code", async () => {
+ const result=await sendCapiTest({...input,simulatedPurchase:true},async (_url,init)=>{
+   const body=JSON.parse(String(init?.body)); const e=body.data[0];
+   assert.equal(body.test_event_code,input.testEventCode);
+   assert.equal(e.event_name,"Purchase"); assert.equal(e.custom_data.value,0); assert.equal(e.custom_data.currency,"BRL");
+   assert.match(e.event_id,/^rrbfy_sim_purchase_/); assert.equal(e.custom_data.order_id,e.event_id);
+   assert.equal(e.event_source_url,input.sourceUrl); assert.equal(e.user_data.client_user_agent,input.userAgent);
+   return Response.json({events_received:1});
+ }); assert.equal(result.status,"accepted");
+});
+
+import fs from "node:fs";
+test("simulated Purchase is confined to the dedicated pixel and requires explicit confirmation",()=>{
+ const route=fs.readFileSync("src/app/api/integrations/pixel-capi-test/route.ts","utf8");
+ assert.match(route,/body\.confirm !== true/);
+ assert.match(route,/simulatedPurchase && \(id !== TEST_CONFIG_ID \|\| pixelId !== TEST_PIXEL_ID\)/);
+ assert.match(route,/\.eq\("user_id", user\.id\)\.eq\("dashboard_id", dashboardId\)/);
+ assert.doesNotMatch(route,/sales_orders|meta_purchase_dispatches/);
+});

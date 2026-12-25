@@ -118,11 +118,13 @@ function PixelCapiTest({ pixel, dashboardId }: { pixel: PixelConfigItem; dashboa
   const [error, setError] = useState("");
   const [result, setResult] = useState<CapiTestResult | null>(null);
   const [checkedAt, setCheckedAt] = useState("");
+  const [eventName, setEventName] = useState("RRBFYDiagnostic");
+  const dedicated = pixel.id === "8acd0199-f4eb-46a2-91f9-1457c9de19bb" && pixel.pixel_id.trim() === "1074323015695100";
   const ready = Boolean(dashboardId && pixel.status === "active" && pixel.has_access_token && /^TEST[A-Z0-9]{1,64}$/i.test(pixel.test_event_code ?? "") && /^\d{5,32}$/.test(pixel.pixel_id.trim()) && pixel.delivery_method !== "browser");
 
-  async function run() {
-    if (!ready || loading) return;
-    if (!window.confirm("Enviar um único evento de diagnóstico usando o código TEST salvo? Use somente um conjunto de dados dedicado a testes. Nenhuma compra será criada.")) return;
+  async function run(kind: "diagnostic" | "simulated_purchase" = "diagnostic") {
+    if (!ready || loading || (kind === "simulated_purchase" && !dedicated)) return;
+    if (!window.confirm(kind === "simulated_purchase" ? "Enviar um Purchase simulado de R$ 0,00 exclusivamente ao pixel de testes? Não há pagamento, pedido real nem reenvio da venda." : "Enviar um único evento de diagnóstico usando o código TEST salvo? Use somente um conjunto de dados dedicado a testes. Nenhuma compra será criada.")) return;
     setLoading(true);
     setError("");
     setResult(null);
@@ -131,15 +133,16 @@ function PixelCapiTest({ pixel, dashboardId }: { pixel: PixelConfigItem; dashboa
       const res = await fetch("/api/integrations/pixel-capi-test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: pixel.id, dashboardId, confirm: true }),
+        body: JSON.stringify({ id: pixel.id, dashboardId, confirm: true, kind }),
         signal: AbortSignal.timeout(25000),
       });
-      const data = await res.json() as { ok?: boolean; result?: CapiTestResult; checkedAt?: string; error?: string };
+      const data = await res.json() as { ok?: boolean; result?: CapiTestResult; checkedAt?: string; eventName?: string; error?: string };
       if (!res.ok || !data.ok || !data.result) {
         setError(data.error || "Não foi possível iniciar o teste.");
         return;
       }
       setResult(data.result);
+      setEventName(data.eventName ?? "RRBFYDiagnostic");
       setCheckedAt(data.checkedAt ?? "");
     } catch {
       setError("Resposta não confirmada. Confira os Eventos de teste da Meta antes de tentar novamente.");
@@ -150,10 +153,11 @@ function PixelCapiTest({ pixel, dashboardId }: { pixel: PixelConfigItem; dashboa
 
   return (
     <div className="mt-3 space-y-2 border-t border-line pt-3">
-      <Button type="button" variant="secondary" size="sm" disabled={loading || !ready} onClick={run}>
+      <Button type="button" variant="secondary" size="sm" disabled={loading || !ready} onClick={() => run("diagnostic")}>
         {loading ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
         {loading ? "Enviando teste..." : "Enviar evento de teste CAPI"}
       </Button>
+      {dedicated && <Button type="button" variant="secondary" size="sm" disabled={loading || !ready} onClick={() => run("simulated_purchase")}>Testar Purchase simulado (R$ 0,00)</Button>}
       <p className="text-xs text-muted">
         {ready ? "Envia RRBFYDiagnostic pelo servidor, somente com o código de teste e sem dados de compradores." : "Requer um Pixel ativo com um único ID, token CAPI, código TEST e envio pelo servidor."}
       </p>
@@ -170,7 +174,7 @@ function PixelCapiTest({ pixel, dashboardId }: { pixel: PixelConfigItem; dashboa
             {result.traceId && <p className="break-all">Rastreio Meta: {result.traceId}</p>}
             {result.eventId && <p className="break-all">ID do evento: {result.eventId}</p>}
             {checkedAt && <p className="text-muted">Verificado em: {new Date(checkedAt).toLocaleString("pt-BR")}</p>}
-            <p className="text-muted">Procure RRBFYDiagnostic com origem Servidor na aba Eventos de teste da Meta. Este envio não testa compras, atribuição ou desduplicação.</p>
+            <p className="text-muted">Procure {eventName} com origem Servidor na aba Eventos de teste da Meta. {eventName === "Purchase" ? "Simulação sem venda real; confira o ID do evento. Não valida atribuição nem a entrega de uma compra real." : "Este envio não testa compras, atribuição ou desduplicação."}</p>
           </div>
         )}
       </div>

@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
-import { CAPI_TEST_EVENT, sendCapiTest, validCapiTestCode } from "@/lib/meta/capi-test";
+import { CAPI_TEST_EVENT, CAPI_TEST_PURCHASE, sendCapiTest, validCapiTestCode } from "@/lib/meta/capi-test";
+import { TEST_CONFIG_ID, TEST_PIXEL_ID } from "@/lib/meta/web-event-test";
 
 function reply(body: Record<string, unknown>, status = 200) {
   return NextResponse.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
@@ -20,6 +21,8 @@ export async function POST(request: Request) {
 
   const raw: unknown = await request.json().catch(() => null);
   const body = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+  const simulatedPurchase = body.kind === "simulated_purchase";
+  if (body.kind !== undefined && body.kind !== "diagnostic" && !simulatedPurchase) return reply({ok:false,error:"Tipo de teste inválido."},400);
   const id = typeof body.id === "string" ? body.id.trim() : "";
   const dashboardId = typeof body.dashboardId === "string" ? body.dashboardId.trim() : "";
   if (!uuid.test(id) || !uuid.test(dashboardId) || body.confirm !== true) {
@@ -42,11 +45,12 @@ export async function POST(request: Request) {
   if (!validCapiTestCode(code) || !token || !/^\d{5,32}$/.test(pixelId)) {
     return reply({ ok: false, error: "Configure um único ID Meta, o token CAPI e um código TEST válido antes de enviar." }, 400);
   }
+  if (simulatedPurchase && (id !== TEST_CONFIG_ID || pixelId !== TEST_PIXEL_ID)) return reply({ok:false,error:"Purchase simulado disponível somente no pixel de teste dedicado."},403);
   const userAgent = request.headers.get("user-agent") ?? "";
   if (!userAgent.trim()) return reply({ ok: false, error: "Abra este teste pelo navegador." }, 400);
 
   const result = await sendCapiTest({
-    pixelId, accessToken: token, testEventCode: code, sourceUrl: origin + "/integracoes", userAgent,
+    pixelId, accessToken: token, testEventCode: code, sourceUrl: origin + "/integracoes", userAgent, simulatedPurchase,
   });
-  return reply({ ok: true, result, pixelId, eventName: CAPI_TEST_EVENT, checkedAt: new Date().toISOString() });
+  return reply({ ok: true, result, pixelId, eventName: simulatedPurchase ? CAPI_TEST_PURCHASE : CAPI_TEST_EVENT, checkedAt: new Date().toISOString() });
 }
