@@ -2,9 +2,9 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { syncHotmartSalesForUser } from "@/lib/webhooks/hotmart-sync";
-import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 
-export async function POST() {
+export async function POST(request: Request) {
   if (!isSupabaseConfigured) {
     return NextResponse.json(
       { ok: false, error: "Supabase não configurado." },
@@ -24,13 +24,15 @@ export async function POST() {
     );
   }
 
-  const [result] = await Promise.all([
-    syncHotmartSalesForUser(supabase, user.id, {
-      force: true,
-      daysBack: 30,
-    }),
-    repairHotmartOrdersForUser(supabase, user.id),
-  ]);
+  const body = await request.json().catch(() => ({})) as { dashboardId?: string; dashboard_id?: string };
+  const requestedId = body.dashboardId || body.dashboard_id || null;
+  const { activeDashboardId } = await resolveActiveDashboard(supabase, requestedId);
+  if (!activeDashboardId || (requestedId && requestedId !== activeDashboardId)) {
+    return NextResponse.json({ ok: false, error: "Dashboard inválido." }, { status: 404 });
+  }
+  const result = await syncHotmartSalesForUser(supabase, user.id, {
+    dashboardId: activeDashboardId, force: true, daysBack: 30,
+  });
 
   return NextResponse.json({
     ok: !result.error,

@@ -5,8 +5,6 @@ import {
   loadDashboardAdAccounts,
   resolveActiveDashboard,
 } from "@/lib/data/active-dashboard";
-import { repairHotmartOrdersForUser } from "@/lib/webhooks/normalize";
-import { syncHotmartSalesForUser } from "@/lib/webhooks/hotmart-sync";
 import {
   fetchLiveMetaAccountAdsCatalog,
   isSyntheticCsvAdId,
@@ -163,29 +161,21 @@ export async function POST(request: Request) {
     /* optional body */
   }
 
-  // Run Hotmart official API sync and commission repair alongside Meta Ads sync
-  const hotmartPromise = syncHotmartSalesForUser(supabase, user.id, {
-    since,
-    until,
-    force: true,
-  }).catch((e) => ({
-    connected: false,
-    synced: 0,
-    validatedTests: 0,
-    error: e instanceof Error ? e.message : "Erro ao sincronizar Hotmart.",
-  }));
-  const repairPromise = repairHotmartOrdersForUser(supabase, user.id);
-
-  // 1. Buscar contas Meta ativas do dashboard selecionado
-  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(
-    supabase,
-    bodyDashboardId,
-  );
+  // Resolve the dashboard before accessing any integration.
+  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(supabase, bodyDashboardId);
+  if (!activeDashboardId || (bodyDashboardId && bodyDashboardId !== activeDashboardId)) {
+    return NextResponse.json({ ok: false, error: "Dashboard inválido." }, { status: 404 });
+  }
+  // Refreshing Meta must not import account-wide Hotmart history.
+  // Hotmart sales are received by webhooks; manual sync is separately scoped.
+  const hotmartPromise = Promise.resolve({
+    connected: false, synced: 0, validatedTests: 0, error: null as string | null,
+  });
   const { accounts: dashboardAccounts, notMigrated } =
     await loadDashboardAdAccounts(supabase, activeDashboardId, isDefaultDashboard);
 
   if (notMigrated) {
-    await Promise.all([hotmartPromise, repairPromise]);
+    await Promise.all([hotmartPromise]);
     return NextResponse.json(
       { ok: false, error: "Tabela ad_accounts não encontrada." },
       { status: 500 },
@@ -213,7 +203,7 @@ export async function POST(request: Request) {
   }
 
   if (accountsToSync.length === 0) {
-    const [hotmartRes] = await Promise.all([hotmartPromise, repairPromise]);
+    const [hotmartRes] = await Promise.all([hotmartPromise]);
     return NextResponse.json({
       ok: true,
       syncedAccounts: 0,
@@ -516,7 +506,7 @@ export async function POST(request: Request) {
     }
   }
 
-  const [hotmartRes] = await Promise.all([hotmartPromise, repairPromise]);
+  const [hotmartRes] = await Promise.all([hotmartPromise]);
 
   return NextResponse.json({
     ok: errors.length === 0,

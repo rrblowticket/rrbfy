@@ -25,7 +25,9 @@ export async function GET(request: Request) {
   if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
 
   const url = new URL(request.url);
-  const dashboardId = url.searchParams.get("dashboardId")?.trim() || null;
+  const requestedId = url.searchParams.get("dashboardId")?.trim() || null;
+  const { activeDashboardId: dashboardId, isDefaultDashboard } = await resolveActiveDashboard(supabase, requestedId);
+  if (!dashboardId || (requestedId && dashboardId !== requestedId)) return NextResponse.json({ ok: false, error: "Dashboard inválido." }, { status: 404 });
 
   let accQuery = supabase
     .from("ad_accounts")
@@ -53,16 +55,7 @@ export async function GET(request: Request) {
     pxQuery = pxQuery.eq("dashboard_id", dashboardId);
   }
 
-  const sharedHotmartQuery = supabase
-    .from("webhooks_config")
-    .select("id,name,secret_token,client_id,client_secret,hottok,status")
-    .eq("user_id", user.id)
-    .eq("platform", "hotmart")
-    .eq("status", "active")
-    .order("created_at", { ascending: false })
-    .limit(5);
-
-  const [accountsRes, webhooksRes, pixelsRes, dashboardsRes, sharedHotmartRes] =
+  const [accountsRes, webhooksRes, pixelsRes, dashboardsRes] =
     await Promise.all([
       accQuery,
       whQuery,
@@ -72,25 +65,13 @@ export async function GET(request: Request) {
         .select("id,name,wizard_step,ad_platforms,strategies,scripts_installed,utms_confirmed,diagnostic_status")
         .eq("user_id", user.id)
         .order("created_at", { ascending: true }),
-      sharedHotmartQuery,
     ]);
 
-  let accountsData: Record<string, unknown>[] = [];
-  if (accountsRes.error) {
-    const fallbackAcc = await supabase
-      .from("ad_accounts")
-      .select("id,platform,account_id,name,status,last_sync_at,access_token")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: true });
-    accountsData = (fallbackAcc.data ?? []) as Record<string, unknown>[];
-  } else {
-    accountsData = (accountsRes.data ?? []) as Record<string, unknown>[];
+  if (accountsRes.error || webhooksRes.error || pixelsRes.error) {
+    return NextResponse.json({ ok: false, error: "Não foi possível carregar as integrações do dashboard." }, { status: 500 });
   }
-
-  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(
-    supabase,
-    dashboardId,
-  );
+  const accountsData = (accountsRes.data ?? []) as Record<string, unknown>[];
+  const activeDashboardId = dashboardId;
   const metaHierarchy = await loadDashboardMetaHierarchy(
     supabase,
     activeDashboardId,
@@ -132,17 +113,7 @@ export async function GET(request: Request) {
 
   const accounts = [...metaAccountsEnriched, ...otherAccounts];
 
-  let webhooksData: Record<string, unknown>[] = [];
-  if (webhooksRes.error) {
-    const fallbackWh = await supabase
-      .from("webhooks_config")
-      .select("id,platform,name,secret_token,status,created_at")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: false });
-    webhooksData = (fallbackWh.data ?? []) as Record<string, unknown>[];
-  } else {
-    webhooksData = (webhooksRes.data ?? []) as Record<string, unknown>[];
-  }
+  const webhooksData = (webhooksRes.data ?? []) as Record<string, unknown>[];
 
   const webhooks = webhooksData.map((w) => ({
     id: String(w.id),
@@ -159,30 +130,7 @@ export async function GET(request: Request) {
     dashboard_id: (w.dashboard_id as string | null) ?? null,
   }));
 
-  let pixelsData: Record<string, unknown>[] = [];
-  if (pixelsRes.error) {
-    let fallbackPxQuery = supabase
-      .from("pixels_config")
-      .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code,dashboard_id")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: false });
-    if (dashboardId) {
-      fallbackPxQuery = fallbackPxQuery.eq("dashboard_id", dashboardId);
-    }
-    const fallbackPx = await fallbackPxQuery;
-    if (fallbackPx.error) {
-      const basePx = await supabase
-        .from("pixels_config")
-        .select("id,name,pixel_id,platform,product_name,status,access_token,test_event_code")
-        .eq("user_id", user.id)
-        .order("created_at", { ascending: false });
-      pixelsData = (basePx.data ?? []) as Record<string, unknown>[];
-    } else {
-      pixelsData = (fallbackPx.data ?? []) as Record<string, unknown>[];
-    }
-  } else {
-    pixelsData = (pixelsRes.data ?? []) as Record<string, unknown>[];
-  }
+  const pixelsData = (pixelsRes.data ?? []) as Record<string, unknown>[];
 
   const pixels = pixelsData.map((p) => ({
     id: String(p.id),
@@ -207,19 +155,6 @@ export async function GET(request: Request) {
     purchase_value_mode: (p.purchase_value_mode as string | undefined) ?? "sale_value",
   }));
 
-  const sharedHotmartRows = (sharedHotmartRes.data ?? []) as {
-    id: string;
-    name: string;
-    secret_token: string;
-    client_id?: string | null;
-    client_secret?: string | null;
-    hottok?: string | null;
-  }[];
-  const preferredHotmart =
-    sharedHotmartRows.find((w) => w.client_id && w.client_secret) ??
-    sharedHotmartRows[0] ??
-    null;
-
   return NextResponse.json({
     ok: true,
     businesses: metaHierarchy.businesses,
@@ -227,18 +162,7 @@ export async function GET(request: Request) {
     webhooks,
     pixels,
     dashboards: dashboardsRes.data ?? [],
-    sharedHotmart: {
-      connected: Boolean(preferredHotmart),
-      id: preferredHotmart ? String(preferredHotmart.id) : null,
-      hasApiCredentials: Boolean(
-        preferredHotmart?.client_id && preferredHotmart?.client_secret,
-      ),
-      name: preferredHotmart ? String(preferredHotmart.name) : null,
-      client_id: preferredHotmart?.client_id ? String(preferredHotmart.client_id) : null,
-      has_client_secret: Boolean(preferredHotmart?.client_secret),
-      has_hottok: Boolean(preferredHotmart?.hottok),
-      secret_token: preferredHotmart ? String(preferredHotmart.secret_token) : null,
-    },
+    sharedHotmart: { connected: false },
   });
 }
 

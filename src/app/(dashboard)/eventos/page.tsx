@@ -8,6 +8,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { formatCurrency } from "@/lib/utils";
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 
 export const metadata: Metadata = {
   title: "Eventos",
@@ -147,11 +148,13 @@ async function EventosList() {
   let rows: EventRow[] = [];
   if (isSupabaseConfigured) {
     const supabase = await createClient();
-    const { data } = await supabase
+    const { activeDashboardId } = await resolveActiveDashboard(supabase);
+    const { data } = activeDashboardId ? await supabase
       .from("webhook_events")
       .select("id,platform,event_type,status,error_message,payload,created_at")
+      .eq("dashboard_id", activeDashboardId)
       .order("created_at", { ascending: false })
-      .limit(100);
+      .limit(100) : { data: [] };
 
     rows = (data ?? []).map((e) => {
       const summary = summarizePayload(
@@ -182,7 +185,7 @@ async function EventosList() {
 
   return (
     <Card className="overflow-hidden">
-      <CardHeader title="Log de eventos" description="Últimos 100 eventos recebidos" />
+      <CardHeader title="Log de eventos" description="Últimos 100 eventos do dashboard selecionado" />
       <DataTable
         columns={columns}
         rows={rows}

@@ -9,13 +9,7 @@ import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 import {
-  loadOrderRoutingContext,
-  orderBelongsToDashboard,
-} from "@/lib/data/order-routing";
-import {
   isSyntheticWebhookSmokeTestOrder,
-  purgeSyntheticSmokeTestOrders,
-  repairHotmartOrdersForUser,
 } from "@/lib/webhooks/normalize";
 import { formatCurrency } from "@/lib/utils";
 
@@ -112,57 +106,17 @@ async function PedidosList() {
   let rows: OrderRow[] = [];
   if (isSupabaseConfigured) {
     const supabase = await createClient();
-    const { activeDashboardId, isDefaultDashboard } =
+    const { activeDashboardId } =
       await resolveActiveDashboard(supabase);
 
-    const fetchOrders = (withDashboardCol: boolean) =>
-      supabase
-        .from("sales_orders")
-        .select(
-          withDashboardCol
-            ? "id,external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_term,sck,xcod,created_at,dashboard_id"
-            : "id,external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_term,sck,xcod,created_at",
-        )
-        .order("created_at", { ascending: false })
-        .limit(120);
-
-    const initialRes = await fetchOrders(true);
-
-    let ordersRes = initialRes;
-    let hasDashCol = true;
-    if (ordersRes.error && ordersRes.error.message.includes("dashboard_id")) {
-      hasDashCol = false;
-      ordersRes = await fetchOrders(false);
-    }
-
-    let rawOrders = (ordersRes.data ?? []) as unknown as RawPedido[];
-
-    if (rawOrders.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
-      await purgeSyntheticSmokeTestOrders(supabase).catch(() => 0);
-      rawOrders = rawOrders.filter((o) => !isSyntheticWebhookSmokeTestOrder(o));
-    }
-
-    const hasSuspectHotmartOrder = rawOrders.some(
-      (o) =>
-        o.platform === "hotmart" &&
-        Number(o.gross_amount ?? 0) > 0 &&
-        Number(o.net_amount ?? 0) > 0 &&
-        Number(o.net_amount ?? 0) <= Number(o.gross_amount ?? 0) * 0.45,
-    );
-    if (hasSuspectHotmartOrder) {
-      const fixed = await repairHotmartOrdersForUser(supabase);
-      if (fixed > 0) {
-        const refreshed = await fetchOrders(hasDashCol);
-        if (refreshed.data) {
-          rawOrders = refreshed.data as unknown as RawPedido[];
-        }
-      }
-    }
-
-    const routingCtx = await loadOrderRoutingContext(supabase, undefined, rawOrders);
-    const filtered = rawOrders.filter((o) =>
-      orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
-    );
+    const ordersRes = activeDashboardId ? await supabase
+      .from("sales_orders")
+      .select("id,external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,created_at,dashboard_id")
+      .eq("dashboard_id", activeDashboardId)
+      .order("created_at", { ascending: false })
+      .limit(120) : { data: [] };
+    const filtered = ((ordersRes.data ?? []) as unknown as RawPedido[])
+      .filter((o) => o.dashboard_id === activeDashboardId && !isSyntheticWebhookSmokeTestOrder(o));
 
     rows = filtered.map((o) => ({
       id: o.id,

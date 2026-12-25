@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { extractTestShortId } from "@/lib/tracking/sck";
-import { syncHotmartSalesForUser } from "@/lib/webhooks/hotmart-sync";
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 
 export async function GET(request: Request) {
   if (!isSupabaseConfigured) {
@@ -15,36 +15,28 @@ export async function GET(request: Request) {
   if (!user) return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
 
   const url = new URL(request.url);
-  const dashboardId = url.searchParams.get("dashboardId")?.trim() || null;
+  const requestedId = url.searchParams.get("dashboardId")?.trim() || null;
+  const { activeDashboardId: dashboardId } = await resolveActiveDashboard(supabase, requestedId);
+  if (!dashboardId || (requestedId && dashboardId !== requestedId)) return NextResponse.json({ ok: false, error: "Dashboard inválido." }, { status: 404 });
 
   const { data: tests, error } = await supabase
     .from("tracking_tests")
     .select("id,traffic_source,platform,test_url,status,details,created_at")
     .eq("user_id", user.id)
+    .eq("details->>dashboard_id", dashboardId)
     .order("created_at", { ascending: false })
     .limit(40);
 
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
 
-  const list = (tests ?? []).filter((t) => {
-    if (!dashboardId) return true;
-    const det = (t.details ?? {}) as Record<string, unknown>;
-    return !det.dashboard_id || det.dashboard_id === dashboardId;
-  });
-
+  const list = tests ?? [];
   const pendingIds = list.filter((t) => t.status === "pending").map((t) => t.id);
   if (pendingIds.length > 0) {
-    if (list.some((t) => t.status === "pending" && t.platform === "hotmart")) {
-      await syncHotmartSalesForUser(supabase, user.id, {
-        daysBack: 2,
-        throttleMs: 8000,
-      }).catch(() => null);
-    }
-
     const { data: testOrders } = await supabase
       .from("sales_orders")
       .select("id,utm_term,utm_campaign,sck,xcod,platform,created_at")
       .eq("user_id", user.id)
+      .eq("dashboard_id", dashboardId)
       .or(
         "utm_campaign.ilike.CampanhaTesteUtms%,utm_term.ilike.rrbfy_test_%,sck.ilike.%rrbfy_test_%,xcod.ilike.%rrbfy_test_%",
       )
@@ -95,6 +87,10 @@ export async function POST(request: Request) {
     dashboard_id?: string | null;
   };
 
+  const requestedId = body.dashboard_id?.trim() || null;
+  const { activeDashboardId: dashboardId } = await resolveActiveDashboard(supabase, requestedId);
+  if (!dashboardId || (requestedId && dashboardId !== requestedId)) return NextResponse.json({ ok: false, error: "Dashboard inválido." }, { status: 404 });
+
   const rawLink = (body.link ?? "").trim();
   if (!rawLink) {
     return NextResponse.json({ ok: false, error: "Cole o link da sua página de vendas." }, { status: 400 });
@@ -130,7 +126,7 @@ export async function POST(request: Request) {
       status: "pending",
       details: {
         uses_pixel: Boolean(body.uses_pixel),
-        dashboard_id: body.dashboard_id || null,
+        dashboard_id: dashboardId,
       },
     })
     .select("id,traffic_source,platform,test_url,status,details,created_at")
