@@ -29,6 +29,7 @@ import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { PixelPanel, type PixelConfigItem } from "./pixel-panel";
 import { TestsPanel } from "./tests-panel";
+import { PageDiagnosticPanel } from "./page-diagnostic-panel";
 import { cn } from "@/lib/utils";
 import type { AdUtmAuditItem } from "@/lib/tracking/meta-ad-utm-audit";
 
@@ -788,7 +789,7 @@ function DashboardIntegrationsWizard() {
         />
       )}
 
-      {hubTab === "testes" && <TestsPanel dashboardId={current?.id ?? null} />}
+      {hubTab === "testes" && <div className="space-y-4"><PageDiagnosticPanel key={current?.id ?? "none"} dashboardId={current?.id ?? null} pixels={pixels} /><TestsPanel dashboardId={current?.id ?? null} /></div>}
 
       {hubTab === "wizard" && (
       <>

@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { UTM_SCRIPT } from "@/lib/tracking/utm-script-source";
 import {
   isPlatformWebhookSmokeTestPayload,
   isSyntheticWebhookSmokeTestOrder,
@@ -181,13 +180,7 @@ test("2. Multi-dashboard product stem matching and Order Bump sibling inheritanc
 });
 
 test("3. utm-script.js replaces static placeholder sck=lp_claudio2_hero while preserving it in src", () => {
-  const routeSrc = fs.readFileSync(
-    path.join(process.cwd(), "src/app/api/utm-script.js/route.ts"),
-    "utf8",
-  );
-  const match = /const SCRIPT = `([\s\S]*?)`;/.exec(routeSrc);
-  assert.ok(match, "SCRIPT template literal must exist in utm-script.js route");
-  const scriptCode = match[1].replace(/\\\\/g, "\\");
+  const scriptCode = UTM_SCRIPT;
 
   const anchor = {
     attrs: {
