@@ -1,3 +1,5 @@
+import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
+import { hashOAuthState, newOAuthState } from "@/lib/meta/profile-connection";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
@@ -29,9 +31,14 @@ export async function GET(request: Request) {
   const dashboardId = reqUrl.searchParams.get("dashboardId") ?? "";
   const origin = reqUrl.origin;
   const redirectUri = `${origin}/api/meta/oauth/callback`;
-  const state = Buffer.from(
-    JSON.stringify({ uid: user.id, dashboardId, ts: Date.now() }),
-  ).toString("base64url");
+  if (!dashboardId || !isAdminConfigured) return NextResponse.json({ok:false,error:"Dashboard ou serviço indisponível."},{status:400});
+  const {data: owned} = await supabase.from("dashboards").select("id").eq("id",dashboardId).eq("user_id",user.id).maybeSingle();
+  if (!owned) return NextResponse.json({ok:false,error:"Dashboard inválido."},{status:404});
+  const state = newOAuthState();
+  const admin = createAdminClient();
+  await admin.from("meta_oauth_states").delete().lt("expires_at",new Date().toISOString());
+  const {error} = await admin.from("meta_oauth_states").insert({state_hash:hashOAuthState(state),user_id:user.id,dashboard_id:dashboardId,redirect_uri:redirectUri,expires_at:new Date(Date.now()+15*60_000).toISOString()});
+  if (error) return NextResponse.json({ok:false,error:"Não foi possível iniciar a autorização segura."},{status:503});
 
   const oauthUrl = new URL("https://www.facebook.com/v21.0/dialog/oauth");
   oauthUrl.searchParams.set("client_id", appId);

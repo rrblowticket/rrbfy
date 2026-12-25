@@ -448,7 +448,7 @@ export async function getMetaPageData(
     accounts
       .filter((a) => validAccountIds.includes(a.id))
       .map(async (a) => {
-        const token = (a.access_token || process.env.META_ACCESS_TOKEN || "").trim();
+        const token = (a.access_token || "").trim();
         if (!token || !a.account_id || a.account_id === "csv_import") {
           return {
             id: a.id,
@@ -490,6 +490,7 @@ export async function getMetaPageData(
       .from("sales_orders")
       .select(cols)
       .eq("status", "approved")
+      .eq("dashboard_id", activeDashboardId!)
       .gte("created_at", fromIso)
       .lte("created_at", toIso);
     if (filters.produto !== "all") {
@@ -502,7 +503,7 @@ export async function getMetaPageData(
     .from("taxes_expenses")
     .select("value_type,value")
     .eq("active", true)
-    .eq("type", "product_cost");
+    .eq("type", "product_cost").eq("dashboard_id",activeDashboardId!);
 
   const [metrics, initialOrdersRes, liveCatalogEntries, productCostsRes] =
     await Promise.all([
@@ -536,41 +537,7 @@ export async function getMetaPageData(
     });
   }
 
-  let ordersRes = initialOrdersRes;
-  let hasOrdersDashboardCol = true;
-  if (ordersRes.error && ordersRes.error.message.includes("dashboard_id")) {
-    hasOrdersDashboardCol = false;
-    ordersRes = await buildOrdersQuery(false);
-  }
-
-  let rawOrders = (ordersRes.data ?? []) as unknown as OrderDb[];
-
-  if (rawOrders.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
-    await purgeSyntheticSmokeTestOrders(supabase).catch(() => 0);
-    rawOrders = rawOrders.filter((o) => !isSyntheticWebhookSmokeTestOrder(o));
-  }
-
-  const hasSuspectHotmartOrder = rawOrders.some(
-    (o) =>
-      o.platform === "hotmart" &&
-      Number(o.gross_amount ?? 0) > 0 &&
-      Number(o.net_amount ?? 0) > 0 &&
-      Number(o.net_amount ?? 0) <= Number(o.gross_amount ?? 0) * 0.45,
-  );
-  if (hasSuspectHotmartOrder) {
-    const fixed = await repairHotmartOrdersForUser(supabase);
-    if (fixed > 0) {
-      const refreshed = await buildOrdersQuery(hasOrdersDashboardCol);
-      if (refreshed.data) {
-        rawOrders = refreshed.data as unknown as OrderDb[];
-      }
-    }
-  }
-
-  const routingCtx = await loadOrderRoutingContext(supabase, undefined, rawOrders);
-  const orders = rawOrders.filter((o) =>
-    orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
-  );
+  const orders = ((initialOrdersRes.data ?? []) as unknown as OrderDb[]).filter(o=>Boolean(activeDashboardId) && o.dashboard_id===activeDashboardId && !isSyntheticWebhookSmokeTestOrder(o));
 
   const products = Array.from(
     new Set(orders.map((o) => o.product_name).filter(Boolean)),

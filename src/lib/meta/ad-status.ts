@@ -1,3 +1,7 @@
+async function credentialCacheKey(token: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+}
 export type OperationalStatusClassification = {
   effectiveStatus: string;
   isActive: boolean;
@@ -375,6 +379,7 @@ export function isRestrictedOperationalStatus(
 type DiscoveryResult = {
   ok: boolean;
   profileName: string | null;
+  profileId: string | null;
   businesses: DiscoveredMetaBusiness[];
   accounts: DiscoveredMetaAdAccount[];
   error: string | null;
@@ -473,13 +478,14 @@ export async function discoverMetaAdAccounts(
     return {
       ok: false,
       profileName: null,
+      profileId: null,
       businesses: [],
       accounts: [],
       error: "Token de acesso Meta ausente.",
     };
   }
 
-  const cacheKey = token.slice(-12);
+  const cacheKey = await credentialCacheKey(token);
   if (!opts?.forceRefresh) {
     const cached = DISCOVERY_CACHE.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -646,6 +652,7 @@ export async function discoverMetaAdAccounts(
   const result: DiscoveryResult = {
     ok: fetchedAnyOk,
     profileName,
+    profileId: meRes.ok ? (meRes.json?.id ?? null) : null,
     businesses,
     accounts,
     error: fetchedAnyOk ? null : (firstError ?? meRes.error ?? "Erro ao consultar Meta API."),
@@ -796,7 +803,7 @@ export async function fetchLiveMetaAccountAdsCatalog(
     return emptyCatalog();
   }
 
-  const cacheKey = `${cleanId}:${token.slice(-8)}`;
+  const cacheKey = `${cleanId}:${await credentialCacheKey(token)}`;
   if (!opts?.forceRefresh) {
     const cached = CATALOG_CACHE.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {

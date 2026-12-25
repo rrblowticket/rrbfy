@@ -191,7 +191,7 @@ export async function POST(request: Request) {
 
   for (const acc of dashboardAccounts) {
     if (acc.platform !== "meta") continue;
-    const token = (acc.access_token || process.env.META_ACCESS_TOKEN || "").trim();
+    const token = (acc.access_token || "").trim();
     if (token) {
       accountsToSync.push({
         id: acc.id,

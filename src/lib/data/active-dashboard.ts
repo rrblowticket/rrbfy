@@ -41,6 +41,7 @@ export async function resolveActiveDashboard(
     return { activeDashboardId: null, isDefaultDashboard: true };
   }
 
+  if (explicitDashboardId?.trim() && !list.some(d=>d.id===explicitDashboardId.trim())) return {activeDashboardId:null,isDefaultDashboard:false};
   const matched =
     (preferredId && list.find((d) => d.id === preferredId)) ||
     list.find((d) => d.is_default) ||
@@ -61,73 +62,16 @@ export async function loadDashboardAdAccounts(
   activeDashboardId: string | null,
   isDefaultDashboard: boolean,
 ): Promise<{ accounts: DashboardAccountRow[]; notMigrated: boolean }> {
-  type RawAcc = {
-    id: string;
-    name: string;
-    platform: string;
-    account_id: string;
-    status: string;
-    selected?: boolean | null;
-    dashboard_id?: string | null;
-    last_sync_at?: string | null;
-    access_token?: string | null;
-  };
-
-  let rows: RawAcc[] = [];
-  let hasExtraCols = true;
-
-  const fullRes = await supabase
-    .from("ad_accounts")
-    .select(
-      "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token",
-    )
-    .order("name", { ascending: true });
-
-  if (fullRes.error) {
-    hasExtraCols = false;
-    const baseRes = await supabase
-      .from("ad_accounts")
-      .select("id,name,platform,account_id,status,last_sync_at,access_token")
-      .order("name", { ascending: true });
-    if (baseRes.error) {
-      return { accounts: [], notMigrated: baseRes.error.code === "42P01" };
-    }
-    rows = (baseRes.data ?? []) as RawAcc[];
-  } else {
-    rows = (fullRes.data ?? []) as RawAcc[];
-  }
-
-  let scoped = rows;
-  if (hasExtraCols && activeDashboardId) {
-    scoped = rows.filter(
-      (a) =>
-        a.dashboard_id === activeDashboardId ||
-        (isDefaultDashboard && !a.dashboard_id && a.platform !== "meta"),
-    );
-  }
-
-  const otherAccounts = scoped.filter((a) => a.platform !== "meta");
-  let enabled = otherAccounts.filter((a) => a.status === "active");
-  if (hasExtraCols) {
-    const selected = otherAccounts.filter((a) => a.selected === true);
-    if (selected.length > 0 || otherAccounts.length !== 1) enabled = selected;
-  }
-
-  const selectedMeta = hasExtraCols && activeDashboardId
-    ? scoped.filter((a) => a.platform === "meta" && a.selected === true)
-    : [];
-  if (selectedMeta.length === 1) enabled.push(selectedMeta[0]);
-
-  return {
-    accounts: enabled.map((a) => ({
-      id: a.id,
-      name: a.name,
-      platform: a.platform,
-      account_id: a.account_id,
-      status: a.status,
-      last_sync_at: a.last_sync_at ?? null,
-      access_token: a.access_token ?? null,
-    })),
-    notMigrated: false,
-  };
+  if (!activeDashboardId) return {accounts:[],notMigrated:false};
+  const {data:{user}}=await supabase.auth.getUser();
+  if (!user) return {accounts:[],notMigrated:false};
+  const {data,error}=await supabase.from("ad_accounts")
+    .select("id,name,platform,account_id,status,last_sync_at,access_token,profile_connection_id")
+    .eq("user_id",user.id).eq("dashboard_id",activeDashboardId).eq("selected",true);
+  if (error) return {accounts:[],notMigrated:true};
+  const rows=data ?? [];
+  const meta=rows.filter(r=>r.platform==="meta" && r.profile_connection_id && r.access_token);
+  return {accounts:rows.filter(r=>r.platform!=="meta" ? r.status==="active" : meta.length===1 && meta[0].id===r.id).map(r=>({
+    id:r.id,name:r.name,platform:r.platform,account_id:r.account_id,status:r.status,last_sync_at:r.last_sync_at,access_token:r.access_token,
+  })),notMigrated:false};
 }

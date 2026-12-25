@@ -1,3 +1,4 @@
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
@@ -22,12 +23,14 @@ export async function PATCH(request: Request) {
     active: boolean;
   };
 
+  const {activeDashboardId}=await resolveActiveDashboard(supabase);
+  if (!activeDashboardId || !["accounts","campaigns","adsets","ads"].includes(body.level)) return NextResponse.json({ok:false,error:"Dashboard ou nível inválido."},{status:400});
   if (body.level === "accounts") {
     const { error } = await supabase
       .from("ad_accounts")
       .update({ status: body.active ? "active" : "paused" })
       .eq("id", body.externalId)
-      .eq("user_id", user.id);
+      .eq("user_id", user.id).eq("dashboard_id",activeDashboardId).eq("selected",true);
 
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     return NextResponse.json({ ok: true });
@@ -37,7 +40,7 @@ export async function PATCH(request: Request) {
     .from("ad_accounts")
     .select("id")
     .eq("user_id", user.id)
-    .eq("platform", "meta");
+    .eq("platform", "meta").eq("dashboard_id",activeDashboardId).eq("selected",true);
 
   const accountIds = (accounts ?? []).map((a) => a.id);
   if (accountIds.length === 0) return NextResponse.json({ ok: true });

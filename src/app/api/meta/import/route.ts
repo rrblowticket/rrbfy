@@ -1,3 +1,4 @@
+import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
@@ -55,37 +56,11 @@ export async function POST(request: Request) {
     );
   }
 
-  // Reuse first active Meta account or create a CSV account
-  let { data: account } = await supabase
-    .from("ad_accounts")
-    .select("id")
-    .eq("user_id", user.id)
-    .eq("platform", "meta")
-    .order("created_at", { ascending: true })
-    .limit(1)
-    .maybeSingle();
-
-  if (!account) {
-    const { data: created, error: accErr } = await supabase
-      .from("ad_accounts")
-      .insert({
-        user_id: user.id,
-        platform: "meta",
-        account_id: "csv_import",
-        name: body.accountName?.trim() || "Meta Ads (Importação CSV)",
-        status: "active",
-      })
-      .select("id")
-      .single();
-
-    if (accErr || !created) {
-      return NextResponse.json(
-        { ok: false, error: accErr?.message ?? "Erro ao criar conta." },
-        { status: 500 },
-      );
-    }
-    account = created;
-  }
+  const {activeDashboardId}=await resolveActiveDashboard(supabase);
+  if (!activeDashboardId) return NextResponse.json({ok:false,error:"Dashboard não encontrado."},{status:404});
+  const {data: account,error: accountError}=await supabase.from("ad_accounts").select("id")
+    .eq("user_id",user.id).eq("dashboard_id",activeDashboardId).eq("platform","meta").eq("selected",true).maybeSingle();
+  if (accountError || !account) return NextResponse.json({ok:false,error:"Selecione uma conta Meta neste dashboard antes de importar."},{status:409});
 
   const payload = rows.map((r, idx) => {
     const adName = r.ad_name || `Anúncio ${idx + 1}`;

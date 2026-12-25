@@ -416,7 +416,7 @@ export function PixelPanel({
   }
 
   async function onDelete(id: string) {
-    await fetch(`/api/integrations?type=pixel&id=${encodeURIComponent(id)}`, {
+    await fetch(`/api/integrations?type=pixel&id=${encodeURIComponent(id)}&dashboardId=${encodeURIComponent(dashboardId ?? "")}`, {
       method: "DELETE",
     });
     await onReload();

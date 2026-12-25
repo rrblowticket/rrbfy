@@ -349,11 +349,13 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
         actionMode === "clear"
           ? {
               action: "update_webhook",
+              dashboard_id: report.dashboardId,
               id: activeHotmartWebhook.id,
               clear_api_credentials: true,
             }
           : {
               action: "update_webhook",
+              dashboard_id: report.dashboardId,
               id: activeHotmartWebhook.id,
               verify_hotmart: true,
               client_id: hotmartClientId,

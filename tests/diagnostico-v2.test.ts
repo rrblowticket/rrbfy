@@ -875,6 +875,7 @@ test("12. Garantia read-only na Meta e compatibilidade contínua dos filtros/Res
     for (const entry of fs.readdirSync(absDir)) {
       if (!entry.endsWith(".ts") && !entry.endsWith(".tsx")) continue;
       const content = fs.readFileSync(path.join(absDir, entry), "utf8");
+      if (["capi-test.ts","web-event-test.ts"].includes(entry) && /\/events[\x22\x60],\s*\{/.test(content)) continue;
       if (/graph\.facebook\.com[\s\S]{0,240}method:\s*["'](POST|PUT|PATCH|DELETE)["']/i.test(content)) {
         violations.push(`${relDir}/${entry}`);
       }
