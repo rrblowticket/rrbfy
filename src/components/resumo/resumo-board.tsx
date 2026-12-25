@@ -378,7 +378,8 @@ export function ResumoBoard({ data }: { data: ResumoData }) {
           <KpiCard
             label="Vendas Reembolsadas"
             value={formatCurrency(kpis.refundedSales.amount)}
-            tooltip="Valor total dos pedidos marcados como reembolsados no período."
+            tooltip="Valor líquido dos reembolsos confirmados no período. Disputas e solicitações ainda abertas são exibidas separadamente e não entram no faturamento aprovado."
+            subtext={kpis.disputedSales?.count ? `Em disputa: ${formatCurrency(kpis.disputedSales.amount)} · ${kpis.disputedSales.count} pedido(s)` : undefined}
             valuesHidden={valuesHidden}
           />
         );

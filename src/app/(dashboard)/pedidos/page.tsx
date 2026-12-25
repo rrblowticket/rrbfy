@@ -18,7 +18,7 @@ export const metadata: Metadata = {
   description: "Todos os pedidos recebidos com status e atribuição de campanha.",
 };
 
-type OrderStatus = "approved" | "pending" | "refunded" | "chargeback" | "refused";
+type OrderStatus = "approved" | "pending" | "refunded" | "disputed" | "chargeback" | "refused";
 type OrderRow = {
   id: string;
   date: string;
@@ -39,6 +39,7 @@ const STATUS: Record<
   approved: { label: "Aprovado", tone: "positive" },
   pending: { label: "Pendente", tone: "warning" },
   refunded: { label: "Reembolsado", tone: "lilac" },
+  disputed: { label: "Em disputa / reembolso solicitado", tone: "warning" },
   chargeback: { label: "Chargeback", tone: "negative" },
   refused: { label: "Recusado", tone: "neutral" },
 };
