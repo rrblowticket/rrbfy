@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
-import { buildWebTestScript, parseWebTest, sendWebTest, validMode, validTestConfig, TEST_CONFIG_ID, TEST_ORIGIN } from "@/lib/meta/web-event-test";
+import { buildWebTestScript, parseWebTest, sendWebTest, validMode, validTestConfig, TEST_CONFIG_ID, TEST_ORIGIN, TEST_PIXEL_ID } from "@/lib/meta/web-event-test";
 
 const pilotHeaders = {
   "Access-Control-Allow-Origin": TEST_ORIGIN,
@@ -12,10 +12,44 @@ const pilotHeaders = {
 function pilotReply(body: Record<string, unknown>, status = 200) {
   return NextResponse.json(body, {status, headers: pilotHeaders});
 }
+// Fetch the same required columns used by the authenticated CAPI diagnostic.
 async function getPilotPixel() {
   const admin = createAdminClient();
-  return admin.from("pixels_config").select("pixel_id,platform,status,delivery_method,ic_enabled,ic_rule_type,ic_button_text,access_token,test_event_code")
+  const {data: core, error} = await admin.from("pixels_config")
+    .select("id,pixel_id,platform,status,delivery_method,access_token,test_event_code")
     .eq("id", TEST_CONFIG_ID).maybeSingle();
+  if (error) {
+    console.warn("[rrbfy web test config] database_query_failed", error.code);
+    return {data:null, reason:"database_query_failed"};
+  }
+  if (!core) return {data:null,reason:"config_not_found"};
+  const normalized = {...core, pixel_id:String(core.pixel_id ?? "").trim(), delivery_method:String(core.delivery_method ?? "").trim(), test_event_code:String(core.test_event_code ?? "").trim()};
+  if (normalized.platform !== "meta") return {data:null,reason:"wrong_platform"};
+  if (normalized.status !== "active") return {data:null,reason:"inactive_pixel"};
+  if (normalized.pixel_id !== TEST_PIXEL_ID) return {data:null,reason:"pixel_id_mismatch"};
+  if (!validMode(normalized.delivery_method)) return {data:null,reason:"invalid_delivery_mode"};
+  if (!validTestConfig(normalized)) return {data:null,reason:"test_code_missing_or_invalid"};
+  if (normalized.delivery_method !== "browser" && !String(normalized.access_token ?? "").trim()) return {data:null,reason:"token_missing"};
+  // Keep optional rules separate: an older schema must not mask a valid test Pixel.
+  const rules = await admin.from("pixels_config")
+    .select("ic_enabled,ic_rule_type,ic_button_text").eq("id",TEST_CONFIG_ID).maybeSingle();
+  if (rules.error) {
+    if (rules.error.code === "42703" || rules.error.code === "PGRST204") {
+      // Only this isolated, explicitly opted-in neutral test page; never apply to sales pages.
+      console.warn("[rrbfy web test config] legacy_rules_schema; diagnostic click only");
+      return {data:{...normalized,ic_enabled:true,ic_rule_type:"contains_text",ic_button_text:"Testar clique"},reason:"legacy_rules_schema"};
+    }
+    console.warn("[rrbfy web test config] rules_query_failed",rules.error.code);
+    return {data:null,reason:"rules_query_failed"};
+  }
+  if (!rules.data) return {data:null,reason:"rules_not_found"};
+  return {data:{...normalized,...rules.data},reason:"ok"};
+}
+function unavailableScript(reason: string) {
+  console.warn("[rrbfy web test config]", reason);
+  return new NextResponse("/* RRBFY piloto: "+reason+" */\nconsole.warn('[RRBFY test] configuração indisponível: "+reason+"');", {
+    headers:{"Content-Type":"application/javascript; charset=utf-8","Cache-Control":"no-store"}
+  });
 }
 export function OPTIONS(request: Request) {
   if (request.headers.get("origin") !== TEST_ORIGIN || new URL(request.url).searchParams.get("id") !== TEST_CONFIG_ID) {
@@ -36,8 +70,8 @@ export async function POST(request: Request) {
   try {data=JSON.parse(raw);} catch {return pilotReply({status:"invalid_request"},400);}
   const event = parseWebTest(data);
   if (!event) return pilotReply({status:"invalid_request"},400);
-  const {data: px, error} = await getPilotPixel();
-  if (error || !px || !validTestConfig(px) || px.delivery_method === "browser" || !px.access_token) return pilotReply({status:"invalid_configuration"},409);
+  const {data: px, reason} = await getPilotPixel();
+  if (!px || !validTestConfig(px) || px.delivery_method === "browser" || !px.access_token) return pilotReply({status:"invalid_configuration",reason:!px?reason:"server_disabled"},409);
   if (event.eventName === "InitiateCheckout" && (!px.ic_enabled || px.ic_rule_type !== "contains_text" ||
       !String(px.ic_button_text ?? "").toLowerCase().split(/[|\n]+/).some(t=>t.trim() && "testar clique".includes(t.trim())))) return pilotReply({status:"disabled"},409);
   // Vercel's platform-provided client address; never consume IP or UA from payload.
@@ -66,9 +100,9 @@ export async function GET(request: Request) {
 
   // Pilot is deliberately isolated; existing sales-page behavior is untouched.
   if (configId === TEST_CONFIG_ID) {
-    const {data: pilot, error} = await getPilotPixel();
-    if (error || !pilot || !validTestConfig(pilot) || !validMode(pilot.delivery_method)) {
-      return new NextResponse("/* RRBFY: piloto inativo ou codigo TEST ausente */", {headers:{"Content-Type":"application/javascript; charset=utf-8","Cache-Control":"no-store"}});
+    const {data: pilot, reason} = await getPilotPixel();
+    if (!pilot || !validTestConfig(pilot) || !validMode(pilot.delivery_method)) {
+      return unavailableScript(reason);
     }
     const texts = String(pilot.ic_button_text ?? "").split(/[|\n]+/).map(s=>s.trim().toLowerCase()).filter(Boolean);
     const script = buildWebTestScript(pilot.delivery_method,Boolean(pilot.ic_enabled),String(pilot.ic_rule_type),texts,url.origin+"/api/pixel.js?id="+TEST_CONFIG_ID);
