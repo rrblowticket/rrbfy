@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
 import { extractTestShortId } from "@/lib/tracking/sck";
+import { sendPurchaseOnce } from "@/lib/webhooks/purchase-delivery";
 import {
   isPlatformWebhookSmokeTestPayload,
   normalizePayload,
@@ -36,6 +37,7 @@ type CapiPixelRow = {
 async function dispatchMetaCapi(
   admin: ReturnType<typeof createAdminClient>,
   userId: string,
+  platform: WebhookPlatform,
   order: NormalizedOrder,
   resolvedDashboardId: string | null,
 ) {
@@ -79,6 +81,11 @@ async function dispatchMetaCapi(
 
   if (matching.length === 0) return;
 
+  const legacy = await admin.from("meta_purchase_dispatches").select("pixel_id")
+    .eq("user_id", userId).eq("platform", platform)
+    .eq("external_order_id", order.externalOrderId).eq("pixel_id", "__legacy__").maybeSingle();
+  if (legacy.error || legacy.data) return; // Fail closed; historical deliveries were not verifiable.
+
   const emailHash = order.customerEmail
     ? await sha256Hex(order.customerEmail)
     : undefined;
@@ -121,14 +128,34 @@ async function dispatchMetaCapi(
       .filter(Boolean);
 
     for (const pixelId of pixelIds) {
-      await fetch(
-        `https://graph.facebook.com/v21.0/${pixelId}/events?access_token=${encodeURIComponent(px.access_token!)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
+      if (!/^\d+$/.test(pixelId)) continue;
+      const key = { user_id: userId, platform, external_order_id: order.externalOrderId, pixel_id: pixelId };
+      await sendPurchaseOnce(
+        async () => {
+          const { error } = await admin.from("meta_purchase_dispatches").insert({
+            ...key, dashboard_id: resolvedDashboardId, status: "claimed", test_mode: isFunnelTestOrder,
+          });
+          if (!error) return "claimed";
+          if (error.code === "23505") return "duplicate";
+          console.warn("[rrbfy purchase] claim unavailable", error.code);
+          return "unavailable";
         },
-      ).catch(() => null);
+        () => fetch(
+          `https://graph.facebook.com/v21.0/${pixelId}/events`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${px.access_token!}` },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(8000),
+          },
+        ),
+        async (result) => {
+          const { error } = await admin.from("meta_purchase_dispatches")
+            .update({ ...result, finished_at: new Date().toISOString() })
+            .match(key).eq("status", "claimed");
+          if (error) console.warn("[rrbfy purchase] outcome write failed", error.code);
+        },
+      );
     }
   }
 }
@@ -182,24 +209,23 @@ export async function POST(
     dashboard_id?: string | null;
   };
 
+  // Exact matches avoid interpolating a caller-controlled token into PostgREST filter syntax.
   let config: WebhookConfigRow | null = null;
-  const fullConfigRes = await admin
+  const secretRes = await admin
     .from("webhooks_config")
     .select("id,user_id,status,hottok,dashboard_id")
     .eq("platform", platform)
-    .or(`secret_token.eq.${token},hottok.eq.${token}`)
+    .eq("secret_token", token)
     .maybeSingle();
-
-  if (fullConfigRes.error) {
-    const baseConfigRes = await admin
+  if (!secretRes.error) config = secretRes.data as WebhookConfigRow | null;
+  if (!config && !queryToken && !secretRes.error) {
+    const headerRes = await admin
       .from("webhooks_config")
-      .select("id,user_id,status,hottok")
+      .select("id,user_id,status,hottok,dashboard_id")
       .eq("platform", platform)
-      .or(`secret_token.eq.${token},hottok.eq.${token}`)
+      .eq("hottok", token)
       .maybeSingle();
-    config = (baseConfigRes.data as WebhookConfigRow | null) ?? null;
-  } else {
-    config = (fullConfigRes.data as WebhookConfigRow | null) ?? null;
+    if (!headerRes.error) config = headerRes.data as WebhookConfigRow | null;
   }
 
   if (!config || config.status !== "active") {
@@ -209,21 +235,15 @@ export async function POST(
     );
   }
 
-  const sentHottok = request.headers.get("x-hotmart-hottok");
-  const hottokMismatch =
-    platform === "hotmart" &&
-    Boolean(config.hottok) &&
-    Boolean(sentHottok) &&
-    sentHottok !== config.hottok;
-  if (hottokMismatch && !queryToken) {
+  // Hotmart sends X-HOTMART-HOTTOK on all webhook requests.
+  // The URL token is not a substitute for the configured verification header.
+  if (platform === "hotmart" && config.hottok &&
+      request.headers.get("x-hotmart-hottok") !== config.hottok) {
     return NextResponse.json(
-      { ok: false, error: "Hottok inválido." },
+      { ok: false, error: "Hottok inválido ou ausente." },
       { status: 401 },
     );
   }
-  const hottokWarning = hottokMismatch
-    ? "Aviso: o Hottok enviado pela Hotmart é diferente do cadastrado no webhook. Evento aceito pelo token da URL."
-    : null;
 
   let body: Record<string, unknown> = {};
   try {
@@ -355,7 +375,7 @@ export async function POST(
     platform,
     event_type: normalized.eventType,
     status: upsertErr ? "failed" : "processed",
-    error_message: upsertErr?.message ?? hottokWarning,
+    error_message: upsertErr?.message ?? null,
     payload: body,
   };
 
@@ -381,7 +401,16 @@ export async function POST(
 
   if (shouldDispatchMetaPurchase(platform, normalized) &&
       (!config.dashboard_id || resolvedDashboardId === config.dashboard_id)) {
-    await dispatchMetaCapi(admin, config.user_id, normalized, resolvedDashboardId);
+    await dispatchMetaCapi(admin, config.user_id, platform, {
+      ...normalized,
+      utmSource: orderRowBase.utm_source,
+      utmCampaign: orderRowBase.utm_campaign,
+      utmMedium: orderRowBase.utm_medium,
+      utmContent: orderRowBase.utm_content,
+      utmTerm: orderRowBase.utm_term,
+      sck: orderRowBase.sck,
+      xcod: orderRowBase.xcod,
+    }, resolvedDashboardId);
   }
 
   return NextResponse.json({ ok: true, orderId: normalized.externalOrderId });
