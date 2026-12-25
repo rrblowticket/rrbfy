@@ -4,6 +4,7 @@ import { extractTestShortId } from "@/lib/tracking/sck";
 import {
   isPlatformWebhookSmokeTestPayload,
   normalizePayload,
+  shouldDispatchMetaPurchase,
   SUPPORTED_PLATFORMS,
   type NormalizedOrder,
   type WebhookPlatform,
@@ -38,6 +39,7 @@ async function dispatchMetaCapi(
   order: NormalizedOrder,
   resolvedDashboardId: string | null,
 ) {
+  if (!resolvedDashboardId || order.status !== "approved") return;
   const fullPxRes = await admin
     .from("pixels_config")
     .select(
@@ -45,18 +47,14 @@ async function dispatchMetaCapi(
     )
     .eq("user_id", userId)
     .eq("platform", "meta")
-    .eq("status", "active");
+    .eq("status", "active")
+    .eq("dashboard_id", resolvedDashboardId);
 
-  let pixels = (fullPxRes.data ?? []) as CapiPixelRow[];
   if (fullPxRes.error) {
-    const basePxRes = await admin
-      .from("pixels_config")
-      .select("pixel_id,access_token,product_name,test_event_code")
-      .eq("user_id", userId)
-      .eq("platform", "meta")
-      .eq("status", "active");
-    pixels = (basePxRes.data ?? []) as CapiPixelRow[];
+    console.warn("[rrbfy purchase] pixel lookup failed", fullPxRes.error.code);
+    return;
   }
+  const pixels = (fullPxRes.data ?? []) as CapiPixelRow[];
 
   if (pixels.length === 0) return;
 
@@ -71,16 +69,7 @@ async function dispatchMetaCapi(
   );
   if (candidates.length === 0) return;
 
-  let scopedPixels = candidates;
-  if (resolvedDashboardId) {
-    const dashScoped = candidates.filter(
-      (p) => p.dashboard_id === resolvedDashboardId,
-    );
-    scopedPixels =
-      dashScoped.length > 0
-        ? dashScoped
-        : candidates.filter((p) => !p.dashboard_id);
-  }
+  const scopedPixels = candidates.filter((p) => p.dashboard_id === resolvedDashboardId);
 
   const matching = scopedPixels.filter(
     (p) =>
@@ -95,12 +84,8 @@ async function dispatchMetaCapi(
     : undefined;
 
   for (const px of matching) {
-    const sendMode = px.purchase_send_mode || "approved_only";
-    const allowedStatus =
-      order.status === "approved" ||
-      (sendMode === "all_sales" && order.status === "pending");
-    if (!allowedStatus) continue;
-    if (isFunnelTestOrder && !px.test_event_code) continue;
+    // Do not send production purchases to a test pixel, or funnel tests to production.
+    if (isFunnelTestOrder !== Boolean(px.test_event_code?.trim())) continue;
 
     const value =
       px.purchase_value_mode === "commission_only"
@@ -250,6 +235,7 @@ export async function POST(
   if (isPlatformWebhookSmokeTestPayload(platform, body)) {
     await admin.from("webhook_events").insert({
       user_id: config.user_id,
+      dashboard_id: config.dashboard_id ?? null,
       platform,
       event_type: String(body.event ?? body.order_status ?? "webhook_test"),
       status: "ignored",
@@ -265,6 +251,7 @@ export async function POST(
   if (!normalized) {
     await admin.from("webhook_events").insert({
       user_id: config.user_id,
+      dashboard_id: config.dashboard_id ?? null,
       platform,
       event_type: String(body.event ?? body.order_status ?? "ignored"),
       status: "ignored",
@@ -392,7 +379,8 @@ export async function POST(
     );
   }
 
-  if (normalized.status === "approved" || normalized.status === "pending") {
+  if (shouldDispatchMetaPurchase(platform, normalized) &&
+      (!config.dashboard_id || resolvedDashboardId === config.dashboard_id)) {
     await dispatchMetaCapi(admin, config.user_id, normalized, resolvedDashboardId);
   }
 

@@ -762,7 +762,7 @@ export async function syncHotmartSalesForUser(
     const normalized = normalizePayload("hotmart", {
       event: item.purchase?.status ?? "hotmart_api",
       data: item,
-    });
+    }, "history");
     if (!normalized) continue;
     if (commissionMap.has(tx)) {
       normalized.netAmount = commissionMap.get(tx)!;
