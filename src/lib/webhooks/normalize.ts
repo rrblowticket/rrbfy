@@ -251,9 +251,23 @@ export function isPlatformWebhookSmokeTestPayload(
   });
 }
 
+// Webhook event type is authoritative: a logistics, club or subscription payload
+// may also contain an APPROVED purchase, but is not a new financial event.
+const HOTMART_ORDER_EVENTS = new Set([
+  "PURCHASE_APPROVED", "PURCHASE_COMPLETE", "PURCHASE_BILLET_PRINTED",
+  "PURCHASE_DELAYED", "PURCHASE_CANCELED", "PURCHASE_EXPIRED",
+  "PURCHASE_REFUNDED", "PURCHASE_CHARGEBACK", "PURCHASE_PROTEST",
+]);
+
+export function shouldDispatchMetaPurchase(platform: WebhookPlatform, order: Pick<NormalizedOrder, "status" | "eventType">): boolean {
+  return order.status === "approved" &&
+    (platform !== "hotmart" || order.eventType.trim().toUpperCase() === "PURCHASE_APPROVED");
+}
+
 export function normalizePayload(
   platform: WebhookPlatform,
   body: Record<string, unknown>,
+  source: "webhook" | "history" = "webhook",
 ): NormalizedOrder | null {
   if (isPlatformWebhookSmokeTestPayload(platform, body)) {
     return null;
@@ -261,12 +275,7 @@ export function normalizePayload(
 
   if (platform === "hotmart") {
     const rawEvent = String(body.event ?? "").toUpperCase();
-    if (
-      rawEvent.includes("OUT_OF_SHOPPING_CART") ||
-      rawEvent.startsWith("CLUB_") ||
-      rawEvent.includes("SWITCH_PLAN") ||
-      rawEvent.startsWith("SUBSCRIPTION_CANCELLATION")
-    ) {
+    if (source === "webhook" && !HOTMART_ORDER_EVENTS.has(rawEvent)) {
       return null;
     }
 
@@ -285,7 +294,7 @@ export function normalizePayload(
 
     // Evaluate purchase.status first because body.event can be PURCHASE_DELAYED / PURCHASE_BILLET_PRINTED / etc.
     const status = mapStatus(purchase.status) ?? mapStatus(body.event);
-    if (!status) return null;
+    if (!status || !str(purchase.transaction) || !str(product.name)) return null;
 
     const origOffer = purchase.original_offer_price as
       | Record<string, unknown>
