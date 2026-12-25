@@ -8,13 +8,7 @@ import {
   type MetaBusinessOption,
 } from "@/lib/meta/portfolio-helpers";
 import {
-  loadOrderRoutingContext,
-  orderBelongsToDashboard,
-} from "@/lib/data/order-routing";
-import {
   isSyntheticWebhookSmokeTestOrder,
-  purgeSyntheticSmokeTestOrders,
-  repairHotmartOrdersForUser,
   rootCheckoutKey,
 } from "@/lib/webhooks/normalize";
 
@@ -382,17 +376,12 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
           .lte("date", filters.to)
           .in("ad_account_id", validAccountIds);
 
-  const buildOrdersQuery = (withDashboardCol: boolean) => {
-    const cols = withDashboardCol
-      ? "external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_term,sck,xcod,created_at,dashboard_id"
-      : "external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_term,sck,xcod,created_at";
-
-    let q = supabase
-      .from("sales_orders")
-      .select(cols)
+  const buildOrdersQuery = () => {
+    let q = supabase.from("sales_orders")
+      .select("external_order_id,platform,product_name,status,payment_method,gross_amount,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,sck,xcod,created_at,dashboard_id")
+      .eq("dashboard_id", activeDashboardId!)
       .gte("created_at", fromIso)
       .lte("created_at", toIso);
-
     if (filters.fonte !== "all") {
       q = q.eq("utm_source", filters.fonte);
     }
@@ -404,54 +393,16 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
     }
     return q;
   };
-
-  const [metaRes, initialOrdersRes] = await Promise.all([
+  const [metaRes, ordersRes] = await Promise.all([
     metaPromise,
-    buildOrdersQuery(true),
+    activeDashboardId ? buildOrdersQuery() : Promise.resolve({ data: [], error: null }),
   ]);
-
-  let ordersRes = initialOrdersRes;
-  let hasOrdersDashboardCol = true;
-  if (ordersRes.error && ordersRes.error.message.includes("dashboard_id")) {
-    hasOrdersDashboardCol = false;
-    ordersRes = await buildOrdersQuery(false);
-  }
-
   if (metaRes.error?.code === "42P01" || ordersRes.error?.code === "42P01") {
     return createEmptyResumo(accountOptions, businesses, selectedAccountId, selectedBusinessId);
   }
-
   const metaRows = (metaRes.data ?? []) as MetaMetricRow[];
-  let rawOrders = (ordersRes.data ?? []) as unknown as SalesOrderRow[];
-
-  if (rawOrders.some((o) => isSyntheticWebhookSmokeTestOrder(o))) {
-    await purgeSyntheticSmokeTestOrders(supabase).catch(() => 0);
-    rawOrders = rawOrders.filter((o) => !isSyntheticWebhookSmokeTestOrder(o));
-  }
-
-  // Auto-repair any historical Hotmart order whose net_amount accidentally stored the MARKETPLACE fee
-  const hasSuspectHotmartOrder = rawOrders.some(
-    (o) =>
-      o.platform === "hotmart" &&
-      Number(o.gross_amount ?? 0) > 0 &&
-      Number(o.net_amount ?? 0) > 0 &&
-      Number(o.net_amount ?? 0) <= Number(o.gross_amount ?? 0) * 0.45,
-  );
-  if (hasSuspectHotmartOrder) {
-    const repairedCount = await repairHotmartOrdersForUser(supabase);
-    if (repairedCount > 0) {
-      const refreshed = await buildOrdersQuery(hasOrdersDashboardCol);
-      if (refreshed.data) {
-        rawOrders = refreshed.data as unknown as SalesOrderRow[];
-      }
-    }
-  }
-
-  // Scope orders to the active dashboard cleanly (test ID -> Meta campaign -> pixel/learned product -> stored dashboard_id)
-  const routingCtx = await loadOrderRoutingContext(supabase, undefined, rawOrders);
-  const orders = rawOrders.filter((o) =>
-    orderBelongsToDashboard(o, activeDashboardId, isDefaultDashboard, routingCtx),
-  );
+  const orders = ((ordersRes.data ?? []) as unknown as SalesOrderRow[])
+    .filter((o) => o.dashboard_id === activeDashboardId && !isSyntheticWebhookSmokeTestOrder(o));
 
   const taxes = (taxesRes.data ?? []) as TaxExpenseRow[];
   const empty = createEmptyResumo(accountOptions, businesses, selectedAccountId, selectedBusinessId);

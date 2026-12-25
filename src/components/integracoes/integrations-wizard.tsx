@@ -667,7 +667,11 @@ function DashboardIntegrationsWizard() {
     setHotmartSyncing(true);
     setHotmartSyncResult(null);
     try {
-      const res = await fetch("/api/hotmart/sync", { method: "POST" });
+      const res = await fetch("/api/hotmart/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dashboardId: current?.id ?? null }),
+      });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         connected?: boolean;
@@ -692,7 +696,7 @@ function DashboardIntegrationsWizard() {
             : "";
         setHotmartSyncResult({
           ok: true,
-          text: `API Hotmart sincronizada: ${json.synced ?? 0} pedido(s) verificado(s)${extraTest}.`,
+          text: `Pedidos deste dashboard atualizados: ${json.synced ?? 0} pedido(s) verificado(s)${extraTest}.`,
         });
         markUpdated();
       }
@@ -1217,7 +1221,7 @@ function DashboardIntegrationsWizard() {
                     disabled={hotmartSyncing}
                   >
                     <RefreshCw className={hotmartSyncing ? "animate-spin" : ""} />
-                    Sincronizar Hotmart agora
+                    Atualizar pedidos vinculados
                   </Button>
                 )}
                 <Button
@@ -1295,7 +1299,7 @@ function DashboardIntegrationsWizard() {
                         disabled={hotmartSyncing}
                       >
                         <RefreshCw className={hotmartSyncing ? "animate-spin" : ""} />
-                        Sincronizar Hotmart agora
+                        Atualizar pedidos vinculados
                       </Button>
                     </div>
                   </div>

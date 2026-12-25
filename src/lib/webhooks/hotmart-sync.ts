@@ -1,11 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { extractTestShortId } from "@/lib/tracking/sck";
 import { normalizePayload, type NormalizedOrder } from "@/lib/webhooks/normalize";
-import {
-  loadOrderRoutingContext,
-  resolveOrderDashboardId,
-  type RoutableOrderLike,
-} from "@/lib/data/order-routing";
 
 const HOTMART_OAUTH_URL = "https://api-sec-vlc.hotmart.com/security/oauth/token";
 const HOTMART_HISTORY_URL =
@@ -580,6 +575,7 @@ export async function syncHotmartSalesForUser(
   supabase: SupabaseClient,
   userId: string,
   opts?: {
+    dashboardId?: string | null;
     since?: string;
     until?: string;
     daysBack?: number;
@@ -587,13 +583,16 @@ export async function syncHotmartSalesForUser(
     force?: boolean;
   },
 ): Promise<HotmartSyncResult> {
+  const dashboardId = opts?.dashboardId?.trim();
+  if (!dashboardId) return { connected: false, synced: 0, validatedTests: 0, error: "Selecione um dashboard." };
+  const cooldownKey = userId + ":" + dashboardId;
   if (!opts?.force && opts?.throttleMs && opts.throttleMs > 0) {
-    const last = syncCooldown.get(userId) ?? 0;
+    const last = syncCooldown.get(cooldownKey) ?? 0;
     if (Date.now() - last < opts.throttleMs) {
       return { connected: true, synced: 0, validatedTests: 0, error: null };
     }
   }
-  syncCooldown.set(userId, Date.now());
+  syncCooldown.set(cooldownKey, Date.now());
 
   type WhCredRow = {
     client_id: string | null;
@@ -603,25 +602,15 @@ export async function syncHotmartSalesForUser(
     status?: string | null;
   };
 
-  let whRows: WhCredRow[] = [];
   const fullWhRes = await supabase
     .from("webhooks_config")
     .select("client_id,client_secret,hottok,dashboard_id,status")
     .eq("user_id", userId)
     .eq("platform", "hotmart")
+    .eq("dashboard_id", dashboardId)
     .eq("status", "active");
-
-  if (fullWhRes.error?.message.includes("dashboard_id")) {
-    const fb = await supabase
-      .from("webhooks_config")
-      .select("client_id,client_secret,hottok,status")
-      .eq("user_id", userId)
-      .eq("platform", "hotmart")
-      .eq("status", "active");
-    whRows = (fb.data ?? []) as WhCredRow[];
-  } else {
-    whRows = (fullWhRes.data ?? []) as WhCredRow[];
-  }
+  if (fullWhRes.error) return { connected: false, synced: 0, validatedTests: 0, error: "Não foi possível localizar as credenciais do dashboard." };
+  const whRows = (fullWhRes.data ?? []) as WhCredRow[];
 
   const dashboardsPerCredKey = new Map<string, Set<string | null>>();
   for (const w of whRows) {
@@ -664,6 +653,14 @@ export async function syncHotmartSalesForUser(
   if (creds.length === 0) {
     return { connected: false, synced: 0, validatedTests: 0, error: null };
   }
+
+  // A credential can read an entire Hotmart account. Until products are explicitly
+  // configured for history import, refresh only orders already owned by this dashboard.
+  const { count: existingCount, error: countError } = await supabase
+    .from("sales_orders").select("id", { count: "exact", head: true })
+    .eq("user_id", userId).eq("platform", "hotmart").eq("dashboard_id", dashboardId);
+  if (countError) return { connected: true, synced: 0, validatedTests: 0, error: "Não foi possível verificar os pedidos do dashboard." };
+  if (!existingCount) return { connected: true, synced: 0, validatedTests: 0, error: null };
 
   const { startMs, endMs } = toMsBounds(opts);
   const collected: { item: HotmartSalesItem; credDashId: string | null; accessToken: string }[] = [];
@@ -789,54 +786,27 @@ export async function syncHotmartSalesForUser(
   const existingByTx = new Map<string, ExistingOrderRow>();
   const txList = entries.map((e) => e.tx);
   if (txList.length > 0) {
-    const fetchExisting = (withDash: boolean) =>
-      supabase
+    // Scope the lookup before any write, and never import another dashboard's orders.
+    for (let i = 0; i < txList.length; i += 50) {
+      const res = await supabase
         .from("sales_orders")
-        .select(
-          withDash
-            ? "id,external_order_id,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,xcod,sck,created_at,dashboard_id"
-            : "id,external_order_id,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,xcod,sck,created_at",
-        )
+        .select("id,external_order_id,net_amount,utm_source,utm_campaign,utm_medium,utm_content,utm_term,xcod,sck,created_at,dashboard_id")
         .eq("user_id", userId)
         .eq("platform", "hotmart")
-        .in("external_order_id", txList);
-
-    const res = await fetchExisting(true);
-    let rows: ExistingOrderRow[] = [];
-    if (res.error?.message.includes("dashboard_id")) {
-      const fb = await fetchExisting(false);
-      rows = (fb.data ?? []) as unknown as ExistingOrderRow[];
-    } else {
-      rows = (res.data ?? []) as unknown as ExistingOrderRow[];
-    }
-    for (const r of rows) {
-      existingByTx.set(String(r.external_order_id), r);
+        .eq("dashboard_id", dashboardId)
+        .in("external_order_id", txList.slice(i, i + 50));
+      if (res.error) return { connected: true, synced: 0, validatedTests: 0, error: "Não foi possível conferir a associação dos pedidos." };
+      for (const r of (res.data ?? []) as unknown as ExistingOrderRow[]) existingByTx.set(String(r.external_order_id), r);
     }
   }
 
-  // Build merged routable list so product-level attribution learns immediately from the current batch
-  const routableBatch: RoutableOrderLike[] = entries.map(({ tx, order, credDashId }) => {
-    const ex = existingByTx.get(tx);
-    return {
-      external_order_id: order.externalOrderId,
-      platform: "hotmart",
-      product_name: order.productName,
-      utm_campaign: order.utmCampaign ?? ex?.utm_campaign ?? null,
-      utm_term: order.utmTerm ?? ex?.utm_term ?? null,
-      sck: order.sck ?? ex?.sck ?? null,
-      xcod: order.xcod ?? ex?.xcod ?? null,
-      dashboard_id: ex?.dashboard_id ?? credDashId,
-    };
-  });
-
-  const routingCtx = await loadOrderRoutingContext(supabase, userId, routableBatch);
-
   let upsertedCount = 0;
   let validatedTests = 0;
-  let supportsDashboardCol = true;
+  const refreshed = new Set<string>();
 
-  for (const { tx, order, credDashId } of entries) {
+  for (const { tx, order } of entries) {
     const existing = existingByTx.get(tx);
+    if (!existing || existing.dashboard_id !== dashboardId) continue;
 
     // Keep accurate PRODUCER net_amount from webhook if API didn't expose commissions for pending order
     const exNet = Number(existing?.net_amount ?? 0);
@@ -849,19 +819,6 @@ export async function syncHotmartSalesForUser(
       exNet > order.grossAmount * 0.45
         ? exNet
         : order.netAmount;
-
-    const mergedOrder: RoutableOrderLike = {
-      external_order_id: order.externalOrderId,
-      platform: "hotmart",
-      product_name: order.productName,
-      utm_campaign: order.utmCampaign ?? existing?.utm_campaign ?? null,
-      utm_term: order.utmTerm ?? existing?.utm_term ?? null,
-      sck: order.sck ?? existing?.sck ?? null,
-      xcod: order.xcod ?? existing?.xcod ?? null,
-      dashboard_id: existing?.dashboard_id ?? credDashId,
-    };
-
-    const resolvedDashId = resolveOrderDashboardId(mergedOrder, routingCtx);
 
     const baseRow = {
       user_id: userId,
@@ -883,25 +840,18 @@ export async function syncHotmartSalesForUser(
         order.occurredAt ?? existing?.created_at ?? new Date().toISOString(),
     };
 
-    const fullPayload: Record<string, unknown> =
-      supportsDashboardCol && resolvedDashId
-        ? { ...baseRow, dashboard_id: resolvedDashId }
-        : { ...baseRow };
-
-    let { error: upErr } = await supabase
+    const { data: updated, error: upErr } = await supabase
       .from("sales_orders")
-      .upsert(fullPayload, { onConflict: "user_id,platform,external_order_id" });
+      .update(baseRow)
+      .eq("id", existing.id)
+      .eq("user_id", userId)
+      .eq("dashboard_id", dashboardId)
+      .select("id")
+      .maybeSingle();
 
-    if (upErr && supportsDashboardCol && upErr.message.includes("dashboard_id")) {
-      supportsDashboardCol = false;
-      const retry = await supabase
-        .from("sales_orders")
-        .upsert(baseRow, { onConflict: "user_id,platform,external_order_id" });
-      upErr = retry.error;
-    }
-
-    if (!upErr) {
+    if (!upErr && updated) {
       upsertedCount += 1;
+      refreshed.add(tx);
     }
   }
 
@@ -910,6 +860,7 @@ export async function syncHotmartSalesForUser(
     .from("tracking_tests")
     .select("id,details")
     .eq("user_id", userId)
+    .eq("details->>dashboard_id", dashboardId)
     .eq("status", "pending")
     .order("created_at", { ascending: false })
     .limit(20);
@@ -918,6 +869,7 @@ export async function syncHotmartSalesForUser(
     for (const test of pendingTests) {
       const testShortId = String(test.id).slice(0, 8).toLowerCase();
       const matched = entries.find(({ tx, order }) => {
+        if (!refreshed.has(tx)) return false;
         const ex = existingByTx.get(tx);
         const ordShortId = extractTestShortId(
           order.utmTerm ?? ex?.utm_term ?? null,
@@ -942,33 +894,6 @@ export async function syncHotmartSalesForUser(
         })
         .eq("id", test.id);
       if (!tErr) validatedTests += 1;
-    }
-  }
-
-  // Also repair dashboard_id on recent sales_orders if migration 006 is active and routing differs
-  if (supportsDashboardCol) {
-    const { data: recentDbOrders, error: recErr } = await supabase
-      .from("sales_orders")
-      .select(
-        "id,external_order_id,platform,product_name,utm_campaign,utm_term,sck,xcod,dashboard_id",
-      )
-      .eq("user_id", userId)
-      .order("created_at", { ascending: false })
-      .limit(100);
-
-    if (!recErr && recentDbOrders) {
-      for (const ord of recentDbOrders) {
-        const desired = resolveOrderDashboardId(
-          ord as unknown as RoutableOrderLike,
-          routingCtx,
-        );
-        if (desired && desired !== ord.dashboard_id) {
-          await supabase
-            .from("sales_orders")
-            .update({ dashboard_id: desired })
-            .eq("id", ord.id);
-        }
-      }
     }
   }
 
