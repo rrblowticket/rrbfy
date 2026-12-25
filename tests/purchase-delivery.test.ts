@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sendPurchaseOnce, type ClaimOutcome, type PurchaseDeliveryResult } from "../src/lib/webhooks/purchase-delivery.ts";
+import { sendPurchaseOnce, type ClaimOutcome, type PurchaseDeliveryResult } from "@/lib/webhooks/purchase-delivery";
 
 function harness() {
   let reserved = false, calls = 0;
