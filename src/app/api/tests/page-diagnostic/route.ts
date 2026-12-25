@@ -4,9 +4,6 @@ import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 import { fetchPublicPage, publicPageUrl } from "@/lib/tracking/public-page-fetch";
 import { diagnosticUrl, diagnosePage } from "@/lib/tracking/page-diagnostic";
 
-export const runtime = "nodejs";
-export const maxDuration = 25;
-
 const attempts = new Map<string,{count:number;until:number}>();
 function rateAllowed(userId:string) {
   const now=Date.now();
