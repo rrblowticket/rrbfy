@@ -57,7 +57,11 @@ export async function sendWebTest(input: SendInput, transport: typeof fetch = fe
  * No data from other pages and no production Purchase. */
 export function buildWebTestScript(mode: DeliveryMode, icEnabled: boolean, icRuleType: string, icTexts: string[], endpoint: string) {
   return `(function(){
-    if(location.href!==${JSON.stringify(TEST_URL)} || window.__rrbfyWebTestStarted)return;
+    if(location.href!==${JSON.stringify(TEST_URL)}){
+      if(location.origin===${JSON.stringify(TEST_ORIGIN)})console.info('[RRBFY test] use a URL de teste completa: '+${JSON.stringify(TEST_URL)});
+      return;
+    }
+    if(window.__rrbfyWebTestStarted)return;
     if(!window.crypto || typeof window.crypto.randomUUID!=='function')return;
     window.__rrbfyWebTestStarted=true;
     var mode=${JSON.stringify(mode)}, pid=${JSON.stringify(TEST_PIXEL_ID)}, endpoint=${JSON.stringify(endpoint)};
@@ -81,7 +85,7 @@ export function buildWebTestScript(mode: DeliveryMode, icEnabled: boolean, icRul
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({sourceUrl:location.href,eventName:name,eventId:id})
       }).then(function(r){return r.json()}).then(function(r){
-        console.info('[RRBFY test]',name,id,r.status,r.httpStatus,r.eventsReceived);
+        console.info('[RRBFY test]',name,id,r.status,r.httpStatus,r.eventsReceived,r.reason||'');
       }).catch(function(){console.warn('[RRBFY test] CAPI response unavailable',name,id);});
     }
     emit('PageView');
