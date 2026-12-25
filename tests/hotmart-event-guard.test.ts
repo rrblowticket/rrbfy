@@ -44,3 +44,17 @@ test("only approved Hotmart payment notification may send Purchase", () => {
   }
   assert.equal(shouldDispatchMetaPurchase("hotmart",{status:"pending",eventType:"PURCHASE_APPROVED"}),false);
 });
+
+test("Hotmart refund requests / disputes are separate from final outcomes", () => {
+  for (const [event,status,expected] of [
+    ["PURCHASE_PROTEST","DISPUTE","disputed"],
+    ["PURCHASE_PROTEST","APPROVED","disputed"],
+    ["PURCHASE_REFUNDED","DISPUTE","refunded"],
+    ["PURCHASE_CHARGEBACK","DISPUTE","chargeback"],
+  ]) {
+    const order = normalizePayload("hotmart",{event,data:{...data,purchase:{...data.purchase,status}}});
+    assert.equal(order?.status,expected,event);
+    assert.equal(shouldDispatchMetaPurchase("hotmart",order!),false,event);
+  }
+  assert.equal(normalizePayload("hotmart",{event:"DISPUTE",data:{...data,purchase:{...data.purchase,status:"DISPUTE"}}},"history")?.status,"disputed");
+});

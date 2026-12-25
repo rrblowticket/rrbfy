@@ -99,6 +99,7 @@ export type ResumoData = {
     roi: number;
     productCosts: number;
     refundedSales: { count: number; itemsCount: number; amount: number };
+    disputedSales: { count: number; amount: number };
     margin: number;
     additionalExpenses: number;
     salesTax: number;
@@ -233,6 +234,7 @@ function createEmptyResumo(
       roi: 0,
       productCosts: 0,
       refundedSales: { count: 0, itemsCount: 0, amount: 0 },
+      disputedSales: { count: 0, amount: 0 },
       margin: 0,
       additionalExpenses: 0,
       salesTax: 0,
@@ -281,7 +283,7 @@ type SalesOrderRow = {
   external_order_id: string;
   platform: string;
   product_name: string;
-  status: "approved" | "pending" | "refunded" | "chargeback" | "refused";
+  status: "approved" | "pending" | "refunded" | "disputed" | "chargeback" | "refused";
   payment_method: "pix" | "credit_card" | "debit_card" | "boleto" | "other";
   gross_amount: number;
   net_amount: number;
@@ -449,11 +451,13 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
   let pendingGrossAmount = 0;
   let pendingItemsCount = 0;
   let refundedAmount = 0;
+  let disputedAmount = 0;
   let refundedItemsCount = 0;
 
   const approvedCheckouts = new Set<string>();
   const pendingCheckouts = new Set<string>();
   const refundedCheckouts = new Set<string>();
+  const disputedCheckouts = new Set<string>();
   const chargebackCheckouts = new Set<string>();
   const allCheckouts = new Set<string>();
 
@@ -585,6 +589,9 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
       refundedCheckouts.add(checkoutKey);
       refundedItemsCount += 1;
       refundedAmount += net;
+    } else if (o.status === "disputed") {
+      disputedCheckouts.add(checkoutKey);
+      disputedAmount += net;
     } else if (o.status === "chargeback") {
       chargebackCheckouts.add(checkoutKey);
     }
@@ -710,6 +717,7 @@ export async function getResumoData(filters: ResumoFilters): Promise<ResumoData>
         itemsCount: refundedItemsCount,
         amount: refundedAmount,
       },
+      disputedSales: { count: disputedCheckouts.size, amount: disputedAmount },
       margin,
       additionalExpenses,
       salesTax,

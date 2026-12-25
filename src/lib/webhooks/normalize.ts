@@ -5,6 +5,7 @@ export type OrderStatus =
   | "approved"
   | "pending"
   | "refunded"
+  | "disputed"
   | "chargeback"
   | "refused";
 
@@ -292,8 +293,12 @@ export function normalizePayload(
     const rawDataTracking = (data.tracking ?? {}) as Record<string, unknown>;
     const tracking = { ...rawDataTracking, ...rawPurchaseTracking };
 
-    // Evaluate purchase.status first because body.event can be PURCHASE_DELAYED / PURCHASE_BILLET_PRINTED / etc.
-    const status = mapStatus(purchase.status) ?? mapStatus(body.event);
+    // Hotmart distinguishes an open dispute/refund request from a confirmed chargeback or refund.
+    const rawStatus = String(purchase.status ?? "").trim().toUpperCase();
+    const status = rawEvent === "PURCHASE_REFUNDED" ? "refunded"
+      : rawEvent === "PURCHASE_CHARGEBACK" ? "chargeback"
+      : rawEvent === "PURCHASE_PROTEST" || rawStatus === "DISPUTE" || rawStatus === "PROTESTED" || rawStatus === "PROTEST" ? "disputed"
+      : mapStatus(purchase.status) ?? mapStatus(body.event);
     if (!status || !str(purchase.transaction) || !str(product.name)) return null;
 
     const origOffer = purchase.original_offer_price as
