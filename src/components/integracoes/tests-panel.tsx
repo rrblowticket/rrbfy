@@ -32,6 +32,7 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [trackedUrl,setTrackedUrl]=useState("");
 
   const [tests, setTests] = useState<TrackingTest[]>([]);
   const [loadingTests, setLoadingTests] = useState(true);
@@ -98,12 +99,14 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
     };
   }, [dashboardId, hasPending]);
 
-  async function createTest(mode: "open" | "copy") {
+  async function createTest(mode: "open" | "copy" | "tracked") {
     setError(null);
+    setTrackedUrl("");
     if (!link.trim()) {
       setError("Cole o link da sua página de vendas para testar.");
       return;
     }
+    if (mode === "tracked" && (!dashboardId || platform !== "hotmart" || !window.confirm("Registrar a URL do checkout e o agente deste navegador para o teste Hotmart? Nenhum pagamento será realizado automaticamente."))) return;
     setCreating(true);
     try {
       const res = await fetch("/api/tests", {
@@ -127,7 +130,13 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
         return;
       }
 
-      if (mode === "copy") {
+      if (mode === "tracked") {
+        const captureRes=await fetch("/api/tests/checkout-context",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({testId:json.test.id,dashboardId,confirm:true})});
+        const capture=await captureRes.json() as {ok?:boolean;checkoutUrl?:string;error?:string};
+        if(!captureRes.ok || !capture.ok || !capture.checkoutUrl){setError(capture.error??"Não foi possível iniciar o teste rastreado.");await fetchTests();return;}
+        setTrackedUrl(capture.checkoutUrl);
+        window.open(capture.checkoutUrl,"_blank","noopener,noreferrer");
+      } else if (mode === "copy") {
         await navigator.clipboard.writeText(json.test.test_url);
         setCopiedUrl(true);
         setTimeout(() => setCopiedUrl(false), 1800);
@@ -136,6 +145,8 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
       }
 
       await fetchTests();
+    } catch {
+      setError("Falha ao preparar o teste. Verifique a lista antes de criar outro.");
     } finally {
       setCreating(false);
     }
@@ -213,6 +224,7 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
             />
           </div>
 
+          {trackedUrl && <p className="text-xs text-positive">Contexto registrado. <a className="underline" href={trackedUrl} target="_blank" rel="noopener noreferrer">Abrir checkout rastreado</a> se a nova aba não abriu.</p>}
           {error && (
             <p className="rounded-lg border border-negative/30 bg-negative/10 px-3 py-2 text-xs text-negative">
               {error}
@@ -236,6 +248,7 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
               )}
               Testar
             </Button>
+            {platform === "hotmart" && <Button variant="secondary" disabled={creating} onClick={() => createTest("tracked")}>Testar checkout Hotmart com contexto</Button>}
           </div>
         </div>
       </Card>
@@ -351,6 +364,7 @@ export function TestsPanel({ dashboardId }: { dashboardId: string | null }) {
                   {fmtDate(selectedTest.created_at)}
                 </strong>
               </p>
+              {Boolean(selectedTest.details?.checkout_context) && <p className="text-positive">Contexto do navegador registrado para teste.</p>}
               {selectedTest.status === "passed" ? (
                 <div className="flex items-start gap-2.5 rounded-lg border border-positive/30 bg-positive/10 p-3 text-positive">
                   <CheckCircle2 className="mt-0.5 size-4 shrink-0" />

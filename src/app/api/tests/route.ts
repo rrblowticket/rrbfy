@@ -34,7 +34,7 @@ export async function GET(request: Request) {
   if (pendingIds.length > 0) {
     const { data: testOrders } = await supabase
       .from("sales_orders")
-      .select("id,utm_term,utm_campaign,sck,xcod,platform,created_at")
+      .select("id,external_order_id,utm_term,utm_campaign,sck,xcod,platform,created_at")
       .eq("user_id", user.id)
       .eq("dashboard_id", dashboardId)
       .or(
@@ -57,16 +57,16 @@ export async function GET(request: Request) {
             .from("tracking_tests")
             .update({
               status: "passed",
-              details: { ...prevDetails, order_id: match.id },
+              details: { ...prevDetails, order_id: match.external_order_id },
             })
-            .eq("id", t.id);
+            .eq("id", t.id).eq("user_id",user.id).eq("status","pending");
           t.status = "passed";
         }
       }
     }
   }
 
-  return NextResponse.json({ ok: true, tests: list.slice(0, 20) });
+  return NextResponse.json({ ok: true, tests: list.slice(0,20).map(t=>{const details={...(t.details??{}) as Record<string,unknown>}; if(details.checkout_context) details.checkout_context={captured:true}; return {...t,details};}) });
 }
 
 export async function POST(request: Request) {

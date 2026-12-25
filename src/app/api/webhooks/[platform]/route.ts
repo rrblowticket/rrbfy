@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
 import { extractTestShortId } from "@/lib/tracking/sck";
 import { sendPurchaseOnce } from "@/lib/webhooks/purchase-delivery";
+import { verifiedCheckoutTestContext, type CheckoutTestContext } from "@/lib/tracking/checkout-test-context";
+import { TEST_PIXEL_ID } from "@/lib/meta/web-event-test";
 import {
   isPlatformWebhookSmokeTestPayload,
   normalizePayload,
@@ -86,6 +88,16 @@ async function dispatchMetaCapi(
     .eq("external_order_id", order.externalOrderId).eq("pixel_id", "__legacy__").maybeSingle();
   if (legacy.error || legacy.data) return; // Fail closed; historical deliveries were not verifiable.
 
+  let checkoutContext: CheckoutTestContext | null = null;
+  const testShortId = extractTestShortId(order.utmTerm, order.sck, order.xcod);
+  if (platform === "hotmart" && isFunnelTestOrder && testShortId) {
+    const { data: tests } = await admin.from("tracking_tests").select("id,test_url,details")
+      .eq("user_id",userId).eq("platform","hotmart").eq("details->>dashboard_id",resolvedDashboardId)
+      .eq("details->>order_id",order.externalOrderId).limit(5);
+    const matched = (tests ?? []).find(t=>String(t.id).slice(0,8).toLowerCase()===testShortId);
+    if (matched) checkoutContext = verifiedCheckoutTestContext((matched.details as Record<string,unknown>)?.checkout_context, matched.test_url, matched.id, testShortId);
+  }
+
   const emailHash = order.customerEmail
     ? await sha256Hex(order.customerEmail)
     : undefined;
@@ -101,6 +113,7 @@ async function dispatchMetaCapi(
           ? order.grossAmount
           : order.netAmount;
 
+    const useCheckoutContext = px.pixel_id.trim() === TEST_PIXEL_ID && isFunnelTestOrder ? checkoutContext : null;
     const body: Record<string, unknown> = {
       data: [
         {
@@ -108,7 +121,8 @@ async function dispatchMetaCapi(
           event_time: Math.floor(Date.now() / 1000),
           event_id: `rrbfy_${order.externalOrderId}`,
           action_source: "website",
-          user_data: emailHash ? { em: [emailHash] } : {},
+          ...(useCheckoutContext ? {event_source_url:useCheckoutContext.source_url} : {}),
+          user_data: { ...(emailHash ? {em:[emailHash]} : {}), ...(useCheckoutContext ? {client_user_agent:useCheckoutContext.user_agent} : {}) },
           custom_data: {
             currency: "BRL",
             value,
@@ -389,15 +403,15 @@ export async function POST(
     await admin.from("webhook_events").insert(eventBase);
   }
 
-  // If this order came from a funnel tracking test, mark the test as passed.
-  await markTrackingTest(admin, config.user_id, normalized);
-
   if (upsertErr) {
     return NextResponse.json(
       { ok: false, error: upsertErr.message },
       { status: 500 },
     );
   }
+
+  // Bind the exact tracking test only after a successful order write. Preserve the marker on later notices.
+  if (resolvedDashboardId) await markTrackingTest(admin, config.user_id, {...normalized,utmTerm:orderRowBase.utm_term,utmCampaign:orderRowBase.utm_campaign,sck:orderRowBase.sck,xcod:orderRowBase.xcod}, resolvedDashboardId);
 
   if (shouldDispatchMetaPurchase(platform, normalized) &&
       (!config.dashboard_id || resolvedDashboardId === config.dashboard_id)) {
@@ -420,6 +434,7 @@ async function markTrackingTest(
   admin: ReturnType<typeof createAdminClient>,
   userId: string,
   order: NormalizedOrder,
+  dashboardId: string,
 ) {
   const shortId = extractTestShortId(order.utmTerm, order.sck, order.xcod);
   const isTestOrder =
@@ -427,20 +442,19 @@ async function markTrackingTest(
     (order.utmCampaign ?? "").startsWith("CampanhaTesteUtms") ||
     (order.sck ?? "").includes("CampanhaTesteUtms") ||
     (order.xcod ?? "").includes("CampanhaTesteUtms");
-  if (!isTestOrder) return;
+  if (!isTestOrder || !shortId) return;
 
   const { data: pendingTests } = await admin
     .from("tracking_tests")
     .select("id,details")
     .eq("user_id", userId)
     .eq("status", "pending")
+    .eq("details->>dashboard_id", dashboardId)
     .order("created_at", { ascending: false })
     .limit(20);
 
   const list = pendingTests ?? [];
-  const target = shortId
-    ? list.find((t) => String(t.id).toLowerCase().startsWith(shortId))
-    : list[0];
+  const target = list.find((t) => String(t.id).toLowerCase().startsWith(shortId));
   if (!target) return;
 
   const prevDetails = (target.details ?? {}) as Record<string, unknown>;
@@ -456,5 +470,5 @@ async function markTrackingTest(
         amount: order.netAmount,
       },
     })
-    .eq("id", target.id);
+    .eq("id", target.id).eq("user_id",userId).eq("status","pending");
 }
