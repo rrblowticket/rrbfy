@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 export const CAPI_TEST_EVENT = "RRBFYDiagnostic";
+export const CAPI_TEST_PURCHASE = "Purchase";
 export type CapiTestStatus = "accepted" | "rejected" | "unavailable" | "invalid_configuration";
 export type CapiTestResult = {
   status: CapiTestStatus;
@@ -22,9 +23,10 @@ type TestInput = {
   testEventCode: string;
   sourceUrl: string;
   userAgent: string;
+  simulatedPurchase?: boolean;
 };
 
-// Deliberately independent from sales/webhooks. No actual buyer data or Purchase.
+// Deliberately independent from sales/webhooks. No actual buyer data or real purchase.
 export async function sendCapiTest(input: TestInput, transport: typeof fetch = fetch): Promise<CapiTestResult> {
   const pixelId = input.pixelId.trim();
   const token = input.accessToken.trim();
@@ -37,18 +39,19 @@ export async function sendCapiTest(input: TestInput, transport: typeof fetch = f
   if (source.protocol !== "https:" || source.username || source.password || source.search || source.hash || source.pathname !== "/integracoes") {
     return { status: "invalid_configuration" };
   }
-  const eventId = "rrbfy_test_" + randomUUID();
+  const eventId = (input.simulatedPurchase ? "rrbfy_sim_purchase_" : "rrbfy_test_") + randomUUID();
   // Synthetic identity, unique to this diagnostic. Never derive from a real user/customer.
   const syntheticId = createHash("sha256").update(eventId).digest("hex");
   const syntheticEmail = createHash("sha256").update(eventId + "@example.invalid").digest("hex");
   const body = {
     test_event_code: code,
     data: [{
-      event_name: CAPI_TEST_EVENT,
+      event_name: input.simulatedPurchase ? CAPI_TEST_PURCHASE : CAPI_TEST_EVENT,
       event_time: Math.floor(Date.now() / 1000),
       event_id: eventId,
       action_source: "website",
       event_source_url: source.href,
+      ...(input.simulatedPurchase ? {custom_data:{ currency:"BRL", value:0, content_name:"RRBFY — Purchase simulado (teste)", order_id:eventId }} : {}),
       user_data: {
         external_id: [syntheticId],
         em: [syntheticEmail],
