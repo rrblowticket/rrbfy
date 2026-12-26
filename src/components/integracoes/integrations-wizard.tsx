@@ -30,6 +30,7 @@ import { Button } from "@/components/ui/button";
 import { PixelPanel, type PixelConfigItem } from "./pixel-panel";
 import { TestsPanel } from "./tests-panel";
 import { PageDiagnosticPanel } from "./page-diagnostic-panel";
+import { CapiEventsTestPanel } from "./capi-events-test-panel";
 import { cn } from "@/lib/utils";
 import type { AdUtmAuditItem } from "@/lib/tracking/meta-ad-utm-audit";
 
@@ -789,7 +790,13 @@ function DashboardIntegrationsWizard() {
         />
       )}
 
-      {hubTab === "testes" && <div className="space-y-4"><PageDiagnosticPanel key={current?.id ?? "none"} dashboardId={current?.id ?? null} pixels={pixels} /><TestsPanel dashboardId={current?.id ?? null} /></div>}
+      {hubTab === "testes" && (
+        <div className="space-y-4">
+          <PageDiagnosticPanel key={`diag-${current?.id ?? "none"}`} dashboardId={current?.id ?? null} pixels={pixels} />
+          <CapiEventsTestPanel key={`capi-${current?.id ?? "none"}`} dashboardId={current?.id ?? null} pixels={pixels} />
+          <TestsPanel dashboardId={current?.id ?? null} />
+        </div>
+      )}
 
       {hubTab === "wizard" && (
       <>
