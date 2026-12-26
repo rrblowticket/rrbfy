@@ -9,9 +9,15 @@ import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 import { loadDashboardMetaHierarchy } from "@/lib/meta/accounts-hierarchy";
 import { checkPixelConnection } from "@/lib/meta/pixel-connection";
 import {
+  loadPixelSecrets,
+  loadPixelSecretsForConfigIds,
+  savePixelSecrets,
+} from "@/lib/tracking/pixel-secrets";
+import {
   computePixelConnectionStatus,
   validatePixelPayload,
 } from "@/lib/tracking/pixel-validation";
+import { resolvePixelDestinations } from "@/lib/tracking/universal-pixel";
 
 function maskSecret(val: string | null | undefined): string | null {
   if (!val) return null;
@@ -49,7 +55,7 @@ export async function GET(request: Request) {
   let pxQuery = supabase
     .from("pixels_config")
     .select(
-      "id,name,pixel_id,platform,product_name,status,access_token,test_event_code,delivery_method,domain_verified,dashboard_id,nickname,lead_enabled,atc_enabled,ic_enabled,ic_rule_type,ic_button_text,purchase_send_mode,purchase_value_mode,allowed_domains,ad_account_id,connection_status,is_dedicated_test,lead_rule_type,lead_rule_value,atc_rule_type,atc_rule_value,last_validated_at,last_activity_at",
+      "id,name,pixel_id,platform,product_name,status,test_event_code,delivery_method,domain_verified,dashboard_id,nickname,lead_enabled,atc_enabled,ic_enabled,ic_rule_type,ic_button_text,purchase_send_mode,purchase_value_mode,allowed_domains,validated_pixel_ids,ad_account_id,connection_status,is_dedicated_test,lead_rule_type,lead_rule_value,atc_rule_type,atc_rule_value,last_validated_at,last_activity_at",
     )
     .eq("user_id", user.id)
     .order("created_at", { ascending: false });
@@ -82,7 +88,7 @@ export async function GET(request: Request) {
     let legacyPxQuery = supabase
       .from("pixels_config")
       .select(
-        "id,name,pixel_id,platform,product_name,status,access_token,test_event_code,delivery_method,domain_verified,dashboard_id,nickname,lead_enabled,atc_enabled,ic_enabled,ic_rule_type,ic_button_text,purchase_send_mode,purchase_value_mode",
+        "id,name,pixel_id,platform,product_name,status,test_event_code,delivery_method,domain_verified,dashboard_id,nickname,lead_enabled,atc_enabled,ic_enabled,ic_rule_type,ic_button_text,purchase_send_mode,purchase_value_mode",
       )
       .eq("user_id", user.id)
       .order("created_at", { ascending: false });
@@ -154,12 +160,27 @@ export async function GET(request: Request) {
   }));
 
   const pixelsData = (pixelsRes.data ?? []) as Record<string, unknown>[];
+  const secretsMap = await loadPixelSecretsForConfigIds(
+    pixelsData.map((p) => String(p.id)),
+    user.id,
+  );
 
   const pixels = pixelsData.map((p) => {
+    const pid = String(p.id);
+    const secretRec = secretsMap.get(pid);
     const allowedDomains = Array.isArray(p.allowed_domains)
       ? (p.allowed_domains as string[]).filter((d) => typeof d === "string" && d.trim())
       : [];
-    const hasToken = Boolean(p.access_token);
+    const validatedPixelIds = Array.isArray(p.validated_pixel_ids)
+      ? (p.validated_pixel_ids as string[]).filter((d) => typeof d === "string" && d.trim())
+      : [];
+    const hasSharedToken = Boolean(secretRec?.sharedAccessToken);
+    const perPixelMeta = (secretRec?.pixelCredentials ?? []).map((entry) => ({
+      pixel_id: entry.pixel_id,
+      has_token: true,
+      token_masked: maskSecret(entry.access_token),
+    }));
+    const hasToken = hasSharedToken || perPixelMeta.length > 0;
     const deliveryMethod = (p.delivery_method as string | undefined) ?? "both";
     const status = String(p.status);
     const rawConnStatus = String(p.connection_status ?? "");
@@ -172,14 +193,16 @@ export async function GET(request: Request) {
           : "registered");
 
     return {
-      id: String(p.id),
+      id: pid,
       name: String(p.name),
       pixel_id: String(p.pixel_id),
       platform: String(p.platform),
       product_name: (p.product_name as string | null) ?? null,
       status,
       has_access_token: hasToken,
-      access_token_masked: maskSecret(p.access_token as string | null | undefined),
+      access_token_masked: maskSecret(secretRec?.sharedAccessToken),
+      pixel_credentials_meta: perPixelMeta,
+      validated_pixel_ids: validatedPixelIds,
       test_event_code: (p.test_event_code as string | null) ?? null,
       delivery_method: deliveryMethod,
       domain_verified: Boolean(p.domain_verified),
@@ -490,11 +513,21 @@ export async function POST(request: Request) {
       }
     }
 
+    const createDestinations = resolvePixelDestinations({
+      pixel_id: v.pixelIdString,
+      access_token: v.accessToken,
+      pixel_credentials: v.pixelCredentials,
+      validated_pixel_ids: v.pixelIds,
+    });
+    const validatedPixelIds: string[] = [];
     let tokenCheck: "ok" | "auth_rejected" | "inconclusive" | "unavailable" | "not_checked" = "not_checked";
-    if (v.deliveryMethod !== "browser" && v.accessToken) {
+    if (v.deliveryMethod !== "browser" && createDestinations.some((d) => Boolean(d.accessToken))) {
       const checks = await Promise.all(
-        v.pixelIds.map((pid) => checkPixelConnection(pid, v.accessToken)),
+        createDestinations.map((d) => checkPixelConnection(d.pixelId, d.accessToken)),
       );
+      checks.forEach((c) => {
+        if (c.status === "readable") validatedPixelIds.push(c.pixelId);
+      });
       if (checks.some((c) => c.status === "auth_rejected")) tokenCheck = "auth_rejected";
       else if (checks.every((c) => c.status === "readable")) tokenCheck = "ok";
       else if (checks.some((c) => c.status === "access_unconfirmed")) tokenCheck = "inconclusive";
@@ -504,7 +537,7 @@ export async function POST(request: Request) {
     const connectionStatus = computePixelConnectionStatus({
       status: v.status,
       deliveryMethod: v.deliveryMethod,
-      hasToken: Boolean(v.accessToken),
+      hasToken: createDestinations.some((d) => Boolean(d.accessToken)),
       allowedDomains: v.allowedDomains,
       atcEnabled: v.atcEnabled,
       atcRuleType: v.atcRuleType,
@@ -537,6 +570,7 @@ export async function POST(request: Request) {
     const fullPayload = {
       ...basePayload,
       allowed_domains: v.allowedDomains,
+      validated_pixel_ids: validatedPixelIds,
       ad_account_id: v.adAccountId,
       connection_status: connectionStatus,
       is_dedicated_test: Boolean(v.isDedicatedTest),
@@ -553,7 +587,7 @@ export async function POST(request: Request) {
       .select("id,name,pixel_id,platform,product_name,status")
       .single();
 
-    // Only allow fallback for pre-013 columns, NEVER dropping dashboard_id, delivery_method or rules.
+    // Only allow fallback for pre-013/014 columns, NEVER dropping dashboard_id, delivery_method or rules.
     if (error && (error.code === "42703" || error.code === "PGRST204")) {
       schemaMigrationPending = true;
       const pre013 = await supabase
@@ -566,10 +600,21 @@ export async function POST(request: Request) {
     }
 
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+
+    if (data?.id) {
+      await savePixelSecrets({
+        pixelConfigId: String(data.id),
+        userId: user.id,
+        sharedAccessToken: v.accessToken,
+        pixelCredentials: v.pixelCredentials,
+      });
+    }
+
     return NextResponse.json({
       ok: true,
       pixel: data,
       connection_status: connectionStatus,
+      validated_pixel_ids: validatedPixelIds,
       token_check: tokenCheck,
       schemaMigrationPending,
     });
@@ -589,7 +634,7 @@ export async function POST(request: Request) {
 
     const { data: existingRow, error: exErr } = await supabase
       .from("pixels_config")
-      .select("id,dashboard_id,access_token,status")
+      .select("id,dashboard_id,status")
       .eq("id", id)
       .eq("user_id", user.id)
       .maybeSingle();
@@ -620,17 +665,43 @@ export async function POST(request: Request) {
       }
     }
 
-    const effectiveToken = v.hasAccessTokenInput
+    const existingSecrets = await loadPixelSecrets(id, user.id);
+    const effectiveSharedToken = v.hasAccessTokenInput
       ? v.accessToken
-      : typeof existingRow.access_token === "string" && existingRow.access_token.trim()
-        ? existingRow.access_token.trim()
-        : null;
+      : existingSecrets.sharedAccessToken;
 
+    // Merge new per-pixel credentials with existing ones for pixels still in this config
+    const allowedSet = new Set(v.pixelIds);
+    const mergedCredsMap = new Map<string, string>();
+    for (const old of existingSecrets.pixelCredentials) {
+      if (allowedSet.has(old.pixel_id)) mergedCredsMap.set(old.pixel_id, old.access_token);
+    }
+    for (const next of v.pixelCredentials) {
+      if (allowedSet.has(next.pixel_id)) mergedCredsMap.set(next.pixel_id, next.access_token);
+    }
+    const mergedCreds = Array.from(mergedCredsMap.entries()).map(
+      ([pixel_id, access_token]) => ({ pixel_id, access_token }),
+    );
+
+    const updateDestinations = resolvePixelDestinations({
+      pixel_id: v.pixelIdString,
+      access_token: effectiveSharedToken,
+      pixel_credentials: mergedCreds,
+      validated_pixel_ids: v.pixelIds,
+    });
+    const validatedPixelIds: string[] = [];
     let tokenCheck: "ok" | "auth_rejected" | "inconclusive" | "unavailable" | "not_checked" = "not_checked";
-    if (v.status === "active" && v.deliveryMethod !== "browser" && effectiveToken) {
+    if (
+      v.status === "active" &&
+      v.deliveryMethod !== "browser" &&
+      updateDestinations.some((d) => Boolean(d.accessToken))
+    ) {
       const checks = await Promise.all(
-        v.pixelIds.map((pid) => checkPixelConnection(pid, effectiveToken)),
+        updateDestinations.map((d) => checkPixelConnection(d.pixelId, d.accessToken)),
       );
+      checks.forEach((c) => {
+        if (c.status === "readable") validatedPixelIds.push(c.pixelId);
+      });
       if (checks.some((c) => c.status === "auth_rejected")) tokenCheck = "auth_rejected";
       else if (checks.every((c) => c.status === "readable")) tokenCheck = "ok";
       else if (checks.some((c) => c.status === "access_unconfirmed")) tokenCheck = "inconclusive";
@@ -640,7 +711,7 @@ export async function POST(request: Request) {
     const connectionStatus = computePixelConnectionStatus({
       status: v.status,
       deliveryMethod: v.deliveryMethod,
-      hasToken: Boolean(effectiveToken),
+      hasToken: updateDestinations.some((d) => Boolean(d.accessToken)),
       allowedDomains: v.allowedDomains,
       atcEnabled: v.atcEnabled,
       atcRuleType: v.atcRuleType,
@@ -674,6 +745,7 @@ export async function POST(request: Request) {
     const fullPatch: Record<string, unknown> = {
       ...basePatch,
       allowed_domains: v.allowedDomains,
+      validated_pixel_ids: validatedPixelIds,
       ad_account_id: v.adAccountId,
       connection_status: connectionStatus,
       lead_rule_type: v.leadRuleType,
@@ -705,13 +777,51 @@ export async function POST(request: Request) {
     }
 
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+
+    await savePixelSecrets({
+      pixelConfigId: id,
+      userId: user.id,
+      sharedAccessToken: effectiveSharedToken,
+      pixelCredentials: mergedCreds,
+    });
+
     return NextResponse.json({
       ok: true,
       pixel: data,
       connection_status: connectionStatus,
+      validated_pixel_ids: validatedPixelIds,
       token_check: tokenCheck,
       schemaMigrationPending,
     });
+  }
+
+  if (action === "set_dedicated_test") {
+    const id = String(body.id ?? "").trim();
+    const dashboardId = String(body.dashboard_id ?? "").trim();
+    const isDedicatedTest = body.is_dedicated_test;
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dashboardId) ||
+      typeof isDedicatedTest !== "boolean" ||
+      body.confirm !== true
+    ) {
+      return NextResponse.json(
+        { ok: false, error: "Informe id, dashboard_id, is_dedicated_test e confirme a alteração." },
+        { status: 400 },
+      );
+    }
+
+    const { data, error } = await supabase
+      .from("pixels_config")
+      .update({ is_dedicated_test: isDedicatedTest })
+      .eq("id", id)
+      .eq("dashboard_id", dashboardId)
+      .eq("user_id", user.id)
+      .select("id,is_dedicated_test")
+      .single();
+
+    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: true, pixel: data });
   }
 
   return NextResponse.json({ ok: false, error: "Ação inválida." }, { status: 400 });

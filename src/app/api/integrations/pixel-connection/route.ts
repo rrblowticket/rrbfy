@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { checkPixelConnection } from "@/lib/meta/pixel-connection";
+import { loadPixelSecrets } from "@/lib/tracking/pixel-secrets";
+import { resolvePixelDestinations } from "@/lib/tracking/universal-pixel";
 
 function reply(body: Record<string, unknown>, status = 200) {
   return NextResponse.json(body, {
@@ -36,7 +38,7 @@ export async function POST(request: Request) {
   // RLS and explicit ownership filter. Never accept a token or Meta ID from the client.
   const { data: pixel, error } = await supabase
     .from("pixels_config")
-    .select("id,pixel_id,access_token,status")
+    .select("id,pixel_id,status")
     .eq("id", id)
     .eq("user_id", user.id)
     .eq("platform", "meta")
@@ -50,7 +52,17 @@ export async function POST(request: Request) {
   if (!ids.length || ids.length > 10) {
     return reply({ ok: false, error: "Configure de 1 a 10 IDs para executar o diagnóstico." }, 400);
   }
-  const token = typeof pixel.access_token === "string" ? pixel.access_token : null;
-  const results = await Promise.all(ids.map((pixelId) => checkPixelConnection(pixelId, token)));
+
+  const secret = await loadPixelSecrets(id, user.id);
+  const destinations = resolvePixelDestinations({
+    pixel_id: ids.join(","),
+    access_token: secret.sharedAccessToken,
+    pixel_credentials: secret.pixelCredentials,
+    validated_pixel_ids: ids,
+  });
+
+  const results = await Promise.all(
+    destinations.map((d) => checkPixelConnection(d.pixelId, d.accessToken)),
+  );
   return reply({ ok: true, results, checkedAt: new Date().toISOString(), eventsSent: false });
 }

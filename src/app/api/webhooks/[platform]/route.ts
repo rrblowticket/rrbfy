@@ -13,6 +13,7 @@ import {
   type PurchasePixelCandidate,
   type VerifiedPurchaseContext,
 } from "@/lib/webhooks/purchase-capi";
+import { loadPixelSecretsForConfigIds } from "@/lib/tracking/pixel-secrets";
 import { resolvePixelDestinations } from "@/lib/tracking/universal-pixel";
 import { META_GRAPH_VERSION } from "@/lib/tracking/meta-capi-client";
 import {
@@ -41,39 +42,55 @@ async function loadCandidatePixels(
   userId: string,
   resolvedDashboardId: string,
 ): Promise<PurchasePixelCandidate[] | null> {
+  let rows: PurchasePixelCandidate[] | null = null;
   const full = await admin
     .from("pixels_config")
     .select(
-      "id,pixel_id,access_token,pixel_credentials,product_name,test_event_code,dashboard_id,delivery_method,purchase_send_mode,purchase_value_mode,is_dedicated_test,status",
+      "id,pixel_id,product_name,test_event_code,dashboard_id,delivery_method,purchase_send_mode,purchase_value_mode,validated_pixel_ids,is_dedicated_test,status",
     )
     .eq("user_id", userId)
     .eq("platform", "meta")
     .eq("status", "active")
     .eq("dashboard_id", resolvedDashboardId);
 
-  if (!full.error) return (full.data ?? []) as PurchasePixelCandidate[];
-
-  // Graceful fallback for pre-013 schemas; keeps dashboard_id, status and delivery_method.
-  if (full.error.code === "42703" || full.error.code === "PGRST204") {
+  if (!full.error) {
+    rows = (full.data ?? []) as PurchasePixelCandidate[];
+  } else if (full.error.code === "42703" || full.error.code === "PGRST204") {
     const legacy = await admin
       .from("pixels_config")
       .select(
-        "id,pixel_id,access_token,product_name,test_event_code,dashboard_id,delivery_method,purchase_send_mode,purchase_value_mode,status",
+        "id,pixel_id,product_name,test_event_code,dashboard_id,delivery_method,purchase_send_mode,purchase_value_mode,status",
       )
       .eq("user_id", userId)
       .eq("platform", "meta")
       .eq("status", "active")
       .eq("dashboard_id", resolvedDashboardId);
     if (!legacy.error) {
-      return ((legacy.data ?? []) as PurchasePixelCandidate[]).map((row) => ({
+      rows = ((legacy.data ?? []) as PurchasePixelCandidate[]).map((row) => ({
         ...row,
+        validated_pixel_ids: [],
         is_dedicated_test: false,
       }));
     }
   }
 
-  console.warn("[rrbfy purchase] pixel lookup failed", full.error.code);
-  return null;
+  if (!rows) {
+    console.warn("[rrbfy purchase] pixel lookup failed", full.error?.code);
+    return null;
+  }
+
+  const secretsMap = await loadPixelSecretsForConfigIds(
+    rows.map((r) => r.id),
+    userId,
+  );
+  return rows.map((row) => {
+    const sec = secretsMap.get(row.id);
+    return {
+      ...row,
+      access_token: sec?.sharedAccessToken ?? null,
+      pixel_credentials: sec?.pixelCredentials ?? [],
+    };
+  });
 }
 
 async function logPurchaseEventSafe(
@@ -84,7 +101,14 @@ async function logPurchaseEventSafe(
     pixel_config_id: string;
     pixel_id: string;
     event_id: string;
-    delivery_status: "accepted" | "rejected" | "unavailable" | "duplicate" | "ambiguous_blocked";
+    delivery_status:
+      | "accepted"
+      | "rejected"
+      | "unavailable"
+      | "inconclusive"
+      | "duplicate"
+      | "ambiguous_blocked"
+      | "expired_window";
     is_test: boolean;
     http_status?: number | null;
     events_received?: number | null;
@@ -245,6 +269,23 @@ async function dispatchMetaCapi(
     });
 
     const destinations = resolvePixelDestinations(px);
+
+    if (!body) {
+      for (const dest of destinations) {
+        await logPurchaseEventSafe(admin, {
+          user_id: userId,
+          dashboard_id: resolvedDashboardId,
+          pixel_config_id: px.id,
+          pixel_id: dest.pixelId,
+          event_id: `rrbfy_${order.externalOrderId}`,
+          delivery_status: "expired_window",
+          is_test: isTestOrder,
+          diagnostic_note:
+            "Compra fora da janela oficial de 7 dias da Meta CAPI; data original não foi alterada.",
+        });
+      }
+      continue;
+    }
 
     for (const dest of destinations) {
       if (!dest.accessToken) continue;

@@ -48,6 +48,12 @@ export type PixelConfigItem = {
   purchase_send_mode?: string;
   purchase_value_mode?: string;
   allowed_domains?: string[];
+  validated_pixel_ids?: string[];
+  pixel_credentials_meta?: Array<{
+    pixel_id: string;
+    has_token: boolean;
+    token_masked: string | null;
+  }>;
   ad_account_id?: string | null;
   connection_status?: OperationalPixelStatus;
   is_dedicated_test?: boolean;
@@ -242,11 +248,20 @@ export function PixelPanel({
   dashboardId,
   origin,
   onReload,
+  metaAccounts = [],
 }: {
   pixels: PixelConfigItem[];
   dashboardId: string | null;
   origin: string;
   onReload: () => Promise<void>;
+  metaAccounts?: Array<{
+    id: string;
+    account_id: string;
+    name: string;
+    business_name?: string | null;
+    profile_name?: string | null;
+    selected?: boolean;
+  }>;
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingPixelId, setEditingPixelId] = useState<string | null>(null);
@@ -261,6 +276,7 @@ export function PixelPanel({
   const [pixelInput, setPixelInput] = useState("");
   const [tokenInput, setTokenInput] = useState("");
   const [nicknameInput, setNicknameInput] = useState("");
+  const [adAccountId, setAdAccountId] = useState("");
   const [allowedDomainsInput, setAllowedDomainsInput] = useState("");
   const [pixelStatus, setPixelStatus] = useState<"active" | "inactive">("active");
   const [clearLegacyTestCode, setClearLegacyTestCode] = useState(false);
@@ -447,7 +463,14 @@ export function PixelPanel({
         name: name.trim(),
         pixel_id: list.map((p) => p.pixelId).join(","),
         access_token:
-          tokenInput.trim() || list.find((p) => p.token)?.token || "",
+          tokenInput.trim() || (list.length === 1 ? list[0]?.token || "" : ""),
+        pixel_credentials: list
+          .filter((p) => p.token.trim())
+          .map((p) => ({
+            pixel_id: p.pixelId,
+            access_token: p.token.trim(),
+          })),
+        ad_account_id: adAccountId || null,
         nickname: list[0]?.nickname || nicknameInput.trim() || "",
         product_name: productName.trim() || null,
         allowed_domains: allowedDomainsInput,
@@ -739,6 +762,24 @@ export function PixelPanel({
                 </div>
                 <div>
                   <label className="label">
+                    Conta de anúncios Meta vinculada (este dashboard)
+                  </label>
+                  <select
+                    className="input"
+                    value={adAccountId}
+                    onChange={(e) => setAdAccountId(e.target.value)}
+                  >
+                    <option value="">Nenhuma conta vinculada</option>
+                    {metaAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.account_id})
+                        {acc.business_name ? ` — ${acc.business_name}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="label">
                     Domínios autorizados (um por linha ou separados por vírgula)
                   </label>
                   <textarea
@@ -763,12 +804,22 @@ export function PixelPanel({
                 </div>
               </div>
 
-              <div className="rounded-lg border border-line bg-app/50 p-3 text-[11px] text-muted">
-                Para testar eventos CAPI com código <code className="text-fg">TEST</code>{" "}
-                sem alterar o pixel de produção, utilize{" "}
-                <strong className="text-fg">Integrações &gt; Testes &gt; Testar eventos Meta — CAPI</strong>.
+              <div className="rounded-lg border border-line bg-app/50 p-3 text-[11px] text-muted space-y-2">
+                <p>
+                  Para testar eventos CAPI com código <code className="text-fg">TEST</code>{" "}
+                  sem alterar o pixel de produção, utilize{" "}
+                  <strong className="text-fg">Integrações &gt; Testes &gt; Testar eventos Meta — CAPI</strong>.
+                </p>
+                {editingCurrent?.pixel_credentials_meta && editingCurrent.pixel_credentials_meta.length > 0 && (
+                  <p className="text-positive">
+                    Credenciais individuais configuradas para:{" "}
+                    {editingCurrent.pixel_credentials_meta
+                      .map((c) => `${c.pixel_id} (${c.token_masked ?? "salvo"})`)
+                      .join(", ")}
+                  </p>
+                )}
                 {editingCurrent?.test_event_code && (
-                  <label className="mt-2 flex cursor-pointer items-center gap-2 text-chart-amber">
+                  <label className="flex cursor-pointer items-center gap-2 text-chart-amber">
                     <input
                       type="checkbox"
                       checked={clearLegacyTestCode}
@@ -777,6 +828,40 @@ export function PixelPanel({
                     />
                     Limpar código TEST legado ({editingCurrent.test_event_code})
                   </label>
+                )}
+                {editingCurrent && dashboardId && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+                    <span>
+                      Ambiente:{" "}
+                      <strong className="text-fg">
+                        {editingCurrent.is_dedicated_test ? "Pixel dedicado de TESTE" : "Produção"}
+                      </strong>
+                    </span>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={async () => {
+                        const nextVal = !editingCurrent.is_dedicated_test;
+                        const res = await fetch("/api/integrations", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            action: "set_dedicated_test",
+                            id: editingCurrent.id,
+                            dashboard_id: dashboardId,
+                            is_dedicated_test: nextVal,
+                            confirm: true,
+                          }),
+                        });
+                        if (res.ok) await onReload();
+                      }}
+                    >
+                      {editingCurrent.is_dedicated_test
+                        ? "Marcar como Produção"
+                        : "Marcar como Teste Dedicado"}
+                    </Button>
+                  </div>
                 )}
               </div>
 

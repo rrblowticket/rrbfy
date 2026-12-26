@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { parseAllowedDomains } from "@/lib/tracking/domains";
+import { loadPixelSecrets } from "@/lib/tracking/pixel-secrets";
 import { computePixelConnectionStatus } from "@/lib/tracking/pixel-validation";
 
 const UUID_RE =
@@ -23,6 +24,7 @@ type EventLogRow = {
   channel: "browser" | "server";
   delivery_status: string;
   is_test: boolean;
+  test_session_id?: string | null;
   source_domain: string | null;
   http_status: number | null;
   events_received: number | null;
@@ -34,9 +36,10 @@ type EventLogRow = {
 };
 
 /**
- * GET /api/integrations/pixel-events?pixelConfigId=<uuid>&dashboardId=<uuid>[&onlyTest=1]
+ * GET /api/integrations/pixel-events?pixelConfigId=<uuid>&dashboardId=<uuid>[&onlyTest=1][&sessionId=<uuid>]
  * Returns sanitized per-pixel diagnostics, verification funnel stages, and recent
- * browser/server event logs including deduplication verification status.
+ * browser/server event logs including deduplication verification status scoped by
+ * `(pixel_config_id, pixel_id, event_name, event_id)`.
  * Never returns tokens, emails, IPs or full raw payloads.
  */
 export async function GET(request: Request) {
@@ -53,9 +56,13 @@ export async function GET(request: Request) {
   const pixelConfigId = url.searchParams.get("pixelConfigId")?.trim() ?? "";
   const dashboardId = url.searchParams.get("dashboardId")?.trim() ?? "";
   const onlyTest = url.searchParams.get("onlyTest") === "1";
+  const sessionId = url.searchParams.get("sessionId")?.trim() ?? "";
 
   if (!UUID_RE.test(pixelConfigId) || !UUID_RE.test(dashboardId)) {
     return reply({ ok: false, error: "Informe dashboardId e pixelConfigId válidos." }, 400);
+  }
+  if (sessionId && !UUID_RE.test(sessionId)) {
+    return reply({ ok: false, error: "ID de sessão inválido." }, 400);
   }
 
   // Strict user + dashboard ownership verification
@@ -70,7 +77,7 @@ export async function GET(request: Request) {
   const fullPx = await supabase
     .from("pixels_config")
     .select(
-      "id,name,pixel_id,status,delivery_method,access_token,allowed_domains,connection_status,last_validated_at,last_activity_at,atc_enabled,atc_rule_type,atc_rule_value,lead_enabled,ic_enabled,test_event_code,is_dedicated_test",
+      "id,name,pixel_id,status,delivery_method,allowed_domains,validated_pixel_ids,connection_status,last_validated_at,last_activity_at,atc_enabled,atc_rule_type,atc_rule_value,lead_enabled,ic_enabled,test_event_code,is_dedicated_test",
     )
     .eq("id", pixelConfigId)
     .eq("dashboard_id", dashboardId)
@@ -85,7 +92,7 @@ export async function GET(request: Request) {
     const legacyPx = await supabase
       .from("pixels_config")
       .select(
-        "id,name,pixel_id,status,delivery_method,access_token,atc_enabled,lead_enabled,ic_enabled,test_event_code",
+        "id,name,pixel_id,status,delivery_method,atc_enabled,lead_enabled,ic_enabled,test_event_code",
       )
       .eq("id", pixelConfigId)
       .eq("dashboard_id", dashboardId)
@@ -106,15 +113,35 @@ export async function GET(request: Request) {
   let logQuery = supabase
     .from("pixel_event_logs")
     .select(
-      "id,pixel_config_id,pixel_id,event_name,event_id,channel,delivery_status,is_test,source_domain,http_status,events_received,meta_error_code,meta_error_subcode,fbtrace_id,diagnostic_note,created_at",
+      "id,pixel_config_id,pixel_id,event_name,event_id,channel,delivery_status,is_test,test_session_id,source_domain,http_status,events_received,meta_error_code,meta_error_subcode,fbtrace_id,diagnostic_note,created_at",
     )
     .eq("user_id", user.id)
     .eq("pixel_config_id", pixelConfigId)
     .order("created_at", { ascending: false })
     .limit(60);
   if (onlyTest) logQuery = logQuery.eq("is_test", true);
+  if (sessionId) logQuery = logQuery.eq("test_session_id", sessionId);
 
-  const logsRes = await logQuery;
+  let logsRes = await logQuery;
+  if (
+    logsRes.error &&
+    (logsRes.error.code === "42703" || logsRes.error.code === "PGRST204")
+  ) {
+    // Pre-014 fallback without test_session_id column
+    migrationPending = true;
+    let legacyLogQuery = supabase
+      .from("pixel_event_logs")
+      .select(
+        "id,pixel_config_id,pixel_id,event_name,event_id,channel,delivery_status,is_test,source_domain,http_status,events_received,meta_error_code,meta_error_subcode,fbtrace_id,diagnostic_note,created_at",
+      )
+      .eq("user_id", user.id)
+      .eq("pixel_config_id", pixelConfigId)
+      .order("created_at", { ascending: false })
+      .limit(60);
+    if (onlyTest) legacyLogQuery = legacyLogQuery.eq("is_test", true);
+    logsRes = (await legacyLogQuery) as typeof logsRes;
+  }
+
   if (logsRes.error) {
     if (logsRes.error.code === "42P01" || logsRes.error.code === "PGRST205") {
       logsAvailable = false;
@@ -126,17 +153,19 @@ export async function GET(request: Request) {
     events = (logsRes.data ?? []) as EventLogRow[];
   }
 
-  // Pair browser + server records sharing (event_name, event_id) to prove deduplication readiness
+  // Pair browser + server records strictly by (pixel_config_id, pixel_id, event_name, event_id)
   const channelsByPair = new Map<string, Set<string>>();
   for (const ev of events) {
-    const k = `${ev.event_name}::${ev.event_id}`;
+    const k = `${ev.pixel_config_id}::${ev.pixel_id}::${ev.event_name}::${ev.event_id}`;
     const set = channelsByPair.get(k) ?? new Set<string>();
     set.add(ev.channel);
     channelsByPair.set(k, set);
   }
 
   const enrichedEvents = events.map((ev) => {
-    const channels = channelsByPair.get(`${ev.event_name}::${ev.event_id}`);
+    const channels = channelsByPair.get(
+      `${ev.pixel_config_id}::${ev.pixel_id}::${ev.event_name}::${ev.event_id}`,
+    );
     return {
       ...ev,
       deduplicationPaired: Boolean(
@@ -167,10 +196,11 @@ export async function GET(request: Request) {
     (e) => e.deduplicationPaired && e.delivery_status === "accepted",
   );
 
-  const { domains: allowedDomains } = parseAllowedDomains(pixelRow.allowed_domains);
+  const secretRecord = await loadPixelSecrets(pixelConfigId, user.id);
   const hasToken = Boolean(
-    typeof pixelRow.access_token === "string" && pixelRow.access_token.trim(),
+    secretRecord.sharedAccessToken || secretRecord.pixelCredentials.length > 0,
   );
+  const { domains: allowedDomains } = parseAllowedDomains(pixelRow.allowed_domains);
   const persistedStatus = String(pixelRow.connection_status ?? "");
   const computedStatus = computePixelConnectionStatus({
     status: String(pixelRow.status ?? "active"),
@@ -194,6 +224,7 @@ export async function GET(request: Request) {
     ok: true,
     migrationPending,
     logsAvailable,
+    sessionId: sessionId || null,
     pixel: {
       id: String(pixelRow.id),
       name: String(pixelRow.name),

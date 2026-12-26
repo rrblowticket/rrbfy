@@ -79,13 +79,27 @@ function statusBadgeTone(status: string): "positive" | "negative" | "warning" | 
 function statusLabel(status: string): string {
   if (status === "accepted") return "Aceito pela Meta";
   if (status === "rejected") return "Rejeitado pela Meta";
+  if (status === "sent") return "Enviado (aguardando confirmação)";
+  if (status === "inconclusive") return "Resultado inconclusivo";
+  if (status === "expired_window") return "Fora da janela de 7 dias";
   if (status === "unavailable") return "Indisponível / não confirmado";
   if (status === "invalid_configuration") return "Configuração inválida";
-  if (status === "captured") return "Capturado no navegador";
+  if (status === "captured") return "Executado no navegador";
   if (status === "received") return "Recebido no RRBFY";
   if (status === "duplicate") return "Duplicidade bloqueada";
   if (status === "rate_limited") return "Limite atingido";
   return status;
+}
+
+function parsePixelIdList(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => /^\d{5,32}$/.test(s)),
+    ),
+  );
 }
 
 export function CapiEventsTestPanel({
@@ -101,10 +115,12 @@ export function CapiEventsTestPanel({
   );
 
   const [selectedId, setSelectedId] = useState<string>(dashboardPixels[0]?.id ?? "");
+  const [selectedMetaPixelId, setSelectedMetaPixelId] = useState<string>("");
   const [testCode, setTestCode] = useState("");
   const [testKind, setTestKind] = useState<"diagnostic" | "page_session">("diagnostic");
   const [pageUrl, setPageUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [endingSession, setEndingSession] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diagResult, setDiagResult] = useState<CapiDiagnosticResult | null>(null);
   const [sessionResult, setSessionResult] = useState<PageSessionResult | null>(null);
@@ -116,6 +132,11 @@ export function CapiEventsTestPanel({
       ? selectedId
       : dashboardPixels[0]?.id ?? "";
   const selectedPixel = dashboardPixels.find((p) => p.id === activePixelId) ?? null;
+  const metaPixelOptions = selectedPixel ? parsePixelIdList(selectedPixel.pixel_id) : [];
+  const activeMetaPixelId =
+    selectedMetaPixelId && metaPixelOptions.includes(selectedMetaPixelId)
+      ? selectedMetaPixelId
+      : metaPixelOptions[0] ?? "";
 
   async function runTest() {
     if (!dashboardId || !selectedPixel) {
@@ -156,6 +177,7 @@ export function CapiEventsTestPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           id: selectedPixel.id,
+          targetPixelId: activeMetaPixelId || undefined,
           dashboardId,
           kind: testKind,
           testEventCode: cleanCode,
@@ -181,12 +203,30 @@ export function CapiEventsTestPanel({
     }
   }
 
+  async function endActiveSession() {
+    if (!sessionResult || !dashboardId) return;
+    setEndingSession(true);
+    setError(null);
+    try {
+      await fetch(
+        `/api/integrations/pixel-capi-test?sessionId=${encodeURIComponent(sessionResult.sessionId)}&dashboardId=${encodeURIComponent(dashboardId)}`,
+        { method: "DELETE" },
+      );
+      setSessionResult(null);
+      setSessionEvents([]);
+    } catch {
+      setError("Não foi possível encerrar a sessão agora.");
+    } finally {
+      setEndingSession(false);
+    }
+  }
+
   async function refreshSessionEvents() {
-    if (!dashboardId || !selectedPixel) return;
+    if (!dashboardId || !selectedPixel || !sessionResult) return;
     setLoadingEvents(true);
     try {
       const res = await fetch(
-        `/api/integrations/pixel-events?dashboardId=${encodeURIComponent(dashboardId)}&pixelConfigId=${encodeURIComponent(selectedPixel.id)}&onlyTest=1`,
+        `/api/integrations/pixel-events?dashboardId=${encodeURIComponent(dashboardId)}&pixelConfigId=${encodeURIComponent(selectedPixel.id)}&onlyTest=1&sessionId=${encodeURIComponent(sessionResult.sessionId)}`,
         { cache: "no-store" },
       );
       const json = (await res.json().catch(() => ({}))) as {
@@ -235,6 +275,7 @@ export function CapiEventsTestPanel({
                 value={activePixelId}
                 onChange={(e) => {
                   setSelectedId(e.target.value);
+                  setSelectedMetaPixelId("");
                   setDiagResult(null);
                   setSessionResult(null);
                   setSessionEvents([]);
@@ -255,6 +296,32 @@ export function CapiEventsTestPanel({
                 ))}
               </select>
             </div>
+
+            {metaPixelOptions.length > 1 && (
+              <div>
+                <label htmlFor="capi-test-target-pixel" className="label">
+                  1b. Pixel Meta específico (múltiplos destinos)
+                </label>
+                <select
+                  id="capi-test-target-pixel"
+                  className="input font-mono"
+                  value={activeMetaPixelId}
+                  onChange={(e) => {
+                    setSelectedMetaPixelId(e.target.value);
+                    setDiagResult(null);
+                    setSessionResult(null);
+                    setSessionEvents([]);
+                    setError(null);
+                  }}
+                >
+                  {metaPixelOptions.map((pid) => (
+                    <option key={pid} value={pid}>
+                      {pid}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div>
               <label htmlFor="capi-test-code" className="label">
@@ -502,6 +569,16 @@ export function CapiEventsTestPanel({
                   <RefreshCw />
                 )}
                 Atualizar eventos capturados
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={endActiveSession}
+                disabled={endingSession}
+              >
+                {endingSession ? <Loader2 className="animate-spin" /> : <XCircle />}
+                Encerrar sessão
               </Button>
             </div>
 

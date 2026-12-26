@@ -9,9 +9,10 @@ import {
   getTrackingSigningSecret,
   signInstallToken,
   verifyInstallToken,
-  verifyPageTestSessionToken,
 } from "@/lib/tracking/install-signature";
-import { checkWebEventRateLimit } from "@/lib/tracking/rate-limit";
+import { loadPixelSecrets } from "@/lib/tracking/pixel-secrets";
+import { checkDistributedWebEventRateLimit } from "@/lib/tracking/rate-limit";
+import { resolveServerTestSession } from "@/lib/tracking/test-sessions";
 import {
   buildUniversalPixelScript,
   dispatchUniversalWebEvent,
@@ -32,6 +33,7 @@ type PixelDbRow = UniversalPixelConfig & {
   user_id?: string | null;
   dashboard_id?: string | null;
   connection_status?: string | null;
+  validated_pixel_ids?: string[] | null;
 };
 
 function corsHeaders(allowedOrigin: string | null): Record<string, string> {
@@ -76,10 +78,13 @@ async function loadPixelConfig(
   configId: string,
 ): Promise<{ data: PixelDbRow | null; reason: string; schemaLegacy: boolean }> {
   const admin = createAdminClient();
+  let row: PixelDbRow | null = null;
+  let schemaLegacy = false;
+
   const full = await admin
     .from("pixels_config")
     .select(
-      "id,user_id,dashboard_id,pixel_id,access_token,pixel_credentials,status,delivery_method,allowed_domains,ic_enabled,ic_rule_type,ic_button_text,lead_enabled,lead_rule_type,lead_rule_value,atc_enabled,atc_rule_type,atc_rule_value,is_dedicated_test,test_event_code,connection_status",
+      "id,user_id,dashboard_id,pixel_id,status,delivery_method,allowed_domains,validated_pixel_ids,ic_enabled,ic_rule_type,ic_button_text,lead_enabled,lead_rule_type,lead_rule_value,atc_enabled,atc_rule_type,atc_rule_value,is_dedicated_test,test_event_code,connection_status",
     )
     .eq("id", configId)
     .eq("platform", "meta")
@@ -87,40 +92,57 @@ async function loadPixelConfig(
 
   if (!full.error) {
     if (!full.data) return { data: null, reason: "config_not_found", schemaLegacy: false };
-    return { data: full.data as PixelDbRow, reason: "ok", schemaLegacy: false };
-  }
-
-  // Fallback ONLY for pre-013 column mismatch, preserving rules & dashboard ownership.
-  if (full.error.code === "42703" || full.error.code === "PGRST204") {
-    const legacy = await admin
+    row = full.data as PixelDbRow;
+  } else if (full.error.code === "42703" || full.error.code === "PGRST204") {
+    schemaLegacy = true;
+    const mid = await admin
       .from("pixels_config")
       .select(
-        "id,user_id,dashboard_id,pixel_id,access_token,status,delivery_method,ic_enabled,ic_rule_type,ic_button_text,lead_enabled,atc_enabled,test_event_code",
+        "id,user_id,dashboard_id,pixel_id,status,delivery_method,allowed_domains,ic_enabled,ic_rule_type,ic_button_text,lead_enabled,lead_rule_type,lead_rule_value,atc_enabled,atc_rule_type,atc_rule_value,is_dedicated_test,test_event_code,connection_status",
       )
       .eq("id", configId)
       .eq("platform", "meta")
       .maybeSingle();
-    if (!legacy.error) {
-      if (!legacy.data) return { data: null, reason: "config_not_found", schemaLegacy: true };
-      return {
-        data: {
+
+    if (!mid.error) {
+      if (!mid.data) return { data: null, reason: "config_not_found", schemaLegacy: true };
+      row = { ...(mid.data as PixelDbRow), validated_pixel_ids: [] };
+    } else if (mid.error.code === "42703" || mid.error.code === "PGRST204") {
+      const legacy = await admin
+        .from("pixels_config")
+        .select(
+          "id,user_id,dashboard_id,pixel_id,status,delivery_method,ic_enabled,ic_rule_type,ic_button_text,lead_enabled,atc_enabled,test_event_code",
+        )
+        .eq("id", configId)
+        .eq("platform", "meta")
+        .maybeSingle();
+      if (!legacy.error) {
+        if (!legacy.data) return { data: null, reason: "config_not_found", schemaLegacy: true };
+        row = {
           ...(legacy.data as PixelDbRow),
           allowed_domains: [],
-          pixel_credentials: [],
+          validated_pixel_ids: [],
           is_dedicated_test: false,
           lead_rule_type: "form_submit",
           lead_rule_value: null,
           atc_rule_type: "css_selector",
           atc_rule_value: null,
-        },
-        reason: "ok",
-        schemaLegacy: true,
-      };
+        };
+      }
     }
   }
 
-  console.warn("[rrbfy pixel] config_query_failed", full.error.code);
-  return { data: null, reason: "database_query_failed", schemaLegacy: false };
+  if (!row) {
+    console.warn("[rrbfy pixel] config_query_failed", full.error?.code);
+    return { data: null, reason: "database_query_failed", schemaLegacy };
+  }
+
+  // Load CAPI secrets exclusively from server-only pixel_secrets (with pre-014 fallback).
+  const secret = await loadPixelSecrets(row.id, row.user_id ?? undefined);
+  row.access_token = secret.sharedAccessToken;
+  row.pixel_credentials = secret.pixelCredentials;
+
+  return { data: row, reason: "ok", schemaLegacy };
 }
 
 function getClientIp(request: Request): string {
@@ -135,14 +157,14 @@ function getClientIp(request: Request): string {
 
 function mapDispatchToLogStatus(
   status: string,
-): "accepted" | "rejected" | "rate_limited" | "unavailable" | "duplicate" {
+): "accepted" | "rejected" | "rate_limited" | "unavailable" | "inconclusive" | "duplicate" {
   if (status === "accepted") return "accepted";
   if (status === "duplicate") return "duplicate";
   if (status === "rate_limited") return "rate_limited";
   if (status === "auth_rejected" || status === "validation_error" || status === "missing_credential") {
     return "rejected";
   }
-  return "unavailable";
+  return "inconclusive";
 }
 
 async function logPixelEventSafe(
@@ -157,6 +179,7 @@ async function logPixelEventSafe(
     channel: "browser" | "server";
     delivery_status: string;
     is_test: boolean;
+    test_session_id?: string | null;
     source_domain: string | null;
     http_status?: number;
     events_received?: number;
@@ -166,30 +189,40 @@ async function logPixelEventSafe(
     diagnostic_note?: string;
   },
 ) {
+  const baseRow = {
+    user_id: row.user_id,
+    dashboard_id: row.dashboard_id,
+    pixel_config_id: row.pixel_config_id,
+    pixel_id: row.pixel_id,
+    event_name: row.event_name,
+    event_id: row.event_id,
+    channel: row.channel,
+    delivery_status: row.delivery_status,
+    is_test: row.is_test,
+    source_domain: row.source_domain,
+    http_status: row.http_status ?? null,
+    events_received: row.events_received ?? null,
+    meta_error_code: row.meta_error_code ?? null,
+    meta_error_subcode: row.meta_error_subcode ?? null,
+    fbtrace_id: row.fbtrace_id ?? null,
+    diagnostic_note: row.diagnostic_note ?? null,
+  };
   try {
-    await admin.from("pixel_event_logs").upsert(
+    const { error } = await admin.from("pixel_event_logs").upsert(
       {
-        user_id: row.user_id,
-        dashboard_id: row.dashboard_id,
-        pixel_config_id: row.pixel_config_id,
-        pixel_id: row.pixel_id,
-        event_name: row.event_name,
-        event_id: row.event_id,
-        channel: row.channel,
-        delivery_status: row.delivery_status,
-        is_test: row.is_test,
-        source_domain: row.source_domain,
-        http_status: row.http_status ?? null,
-        events_received: row.events_received ?? null,
-        meta_error_code: row.meta_error_code ?? null,
-        meta_error_subcode: row.meta_error_subcode ?? null,
-        fbtrace_id: row.fbtrace_id ?? null,
-        diagnostic_note: row.diagnostic_note ?? null,
+        ...baseRow,
+        test_session_id: row.test_session_id ?? null,
       },
       { onConflict: "pixel_config_id,pixel_id,event_name,event_id,channel", ignoreDuplicates: true },
     );
+    if (error && (error.code === "42703" || error.code === "PGRST204")) {
+      await admin.from("pixel_event_logs").upsert(baseRow, {
+        onConflict: "pixel_config_id,pixel_id,event_name,event_id,channel",
+        ignoreDuplicates: true,
+      });
+    }
   } catch {
-    // Graceful when migration 013 has not yet been applied in remote DB.
+    // Graceful when migration 013/014 has not yet been applied in remote DB.
   }
 }
 
@@ -210,8 +243,29 @@ async function persistAttributionContextSafe(
 ) {
   try {
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-    await admin.from("tracking_attribution_contexts").upsert(
-      {
+    // Insert scoped by (pixel_config_id, context_token). Never overwrite ownership of another config/user/dashboard.
+    const { error } = await admin
+      .from("tracking_attribution_contexts")
+      .upsert(
+        {
+          context_token: input.contextToken,
+          user_id: input.userId,
+          dashboard_id: input.dashboardId,
+          pixel_config_id: input.pixelConfigId,
+          source_url: input.sourceUrl,
+          source_domain: input.sourceDomain,
+          fbp: input.fbp,
+          fbc: input.fbc,
+          client_ip_address: input.clientIp || null,
+          client_user_agent: input.userAgent.slice(0, 512) || null,
+          updated_at: new Date().toISOString(),
+          expires_at: expiresAt,
+        },
+        { onConflict: "pixel_config_id,context_token" },
+      );
+    if (error && error.code === "42P10") {
+      // Pre-014 unique index fallback: insert-only so existing row owner can never be overwritten.
+      await admin.from("tracking_attribution_contexts").insert({
         context_token: input.contextToken,
         user_id: input.userId,
         dashboard_id: input.dashboardId,
@@ -224,11 +278,10 @@ async function persistAttributionContextSafe(
         client_user_agent: input.userAgent.slice(0, 512) || null,
         updated_at: new Date().toISOString(),
         expires_at: expiresAt,
-      },
-      { onConflict: "context_token" },
-    );
+      });
+    }
   } catch {
-    // Graceful when migration 013 has not yet been applied in remote DB.
+    // Graceful when migration 013/014 has not yet been applied in remote DB.
   }
 }
 
@@ -320,25 +373,54 @@ export async function POST(request: Request) {
     return jsonReply({ ok: false, status: "unavailable" }, 503, null);
   }
 
-  // Verify either an authorized temporary page-test session OR an authorized production domain + HMAC installToken.
-  const testClaims = event.testSession
-    ? verifyPageTestSessionToken(
-        event.testSession,
-        { configId: px.id, origin: origin || sourceOrigin },
-        signingSecret,
-      )
-    : null;
+  // Verify either an authorized temporary server-side test session OR an authorized production domain + installToken.
+  let testSession: {
+    id: string;
+    pixelId: string;
+    targetOrigin: string;
+    testEventCode: string;
+  } | null = null;
+  let testSessionStatus: string | null = null;
 
-  if (event.testSession && !testClaims) {
-    return jsonReply({ ok: false, status: "invalid_test_session" }, 403, null);
+  if (event.testSession) {
+    const resolved = await resolveServerTestSession({
+      opaqueKey: event.testSession,
+      expectedConfigId: px.id,
+      expectedOrigin: origin || sourceOrigin,
+      expectedUserId: px.user_id ?? null,
+      expectedDashboardId: px.dashboard_id ?? null,
+    });
+    if (resolved.status === "valid") {
+      testSession = {
+        id: resolved.session.id,
+        pixelId: resolved.session.pixelId,
+        targetOrigin: resolved.session.targetOrigin,
+        testEventCode: resolved.session.testEventCode,
+      };
+    } else {
+      testSessionStatus = resolved.status;
+      return jsonReply(
+        {
+          ok: false,
+          error: "invalid_test_session",
+          status: "invalid_test_session",
+          sessionStatus: testSessionStatus,
+        },
+        403,
+        null,
+      );
+    }
   }
 
   const { domains: allowedDomains } = parseAllowedDomains(px.allowed_domains);
   let authorizedOrigin: string | null = null;
 
-  if (testClaims) {
-    authorizedOrigin = testClaims.targetOrigin;
+  if (testSession) {
+    authorizedOrigin = testSession.targetOrigin;
   } else {
+    if (!signingSecret) {
+      return jsonReply({ ok: false, status: "unavailable" }, 503, null);
+    }
     const candidateOrigin = origin || sourceOrigin;
     if (
       allowedDomains.length === 0 ||
@@ -360,7 +442,7 @@ export async function POST(request: Request) {
   }
 
   const clientIp = getClientIp(request);
-  const rate = checkWebEventRateLimit(clientIp, px.id, event.eventName);
+  const rate = await checkDistributedWebEventRateLimit(clientIp, px.id, event.eventName);
   if (!rate.allowed) {
     return NextResponse.json(
       { ok: false, status: "rate_limited", retryAfterSec: rate.retryAfterSec },
@@ -380,49 +462,73 @@ export async function POST(request: Request) {
 
   // ScriptLoaded heartbeat (only used during active test session to separate script-loaded vs events-accepted)
   if (event.eventName === "ScriptLoaded") {
-    if (!testClaims || !px.user_id) {
+    if (!testSession || !px.user_id) {
       return jsonReply({ ok: true, status: "ignored" }, 200, authorizedOrigin);
     }
     await logPixelEventSafe(admin, {
       user_id: px.user_id,
       dashboard_id: px.dashboard_id ?? null,
       pixel_config_id: px.id,
-      pixel_id: testClaims.pixelId || pixelIds[0] || "unknown",
+      pixel_id: testSession.pixelId || pixelIds[0] || "unknown",
       event_name: "ScriptLoaded",
       event_id: event.eventId,
       channel: "browser",
       delivery_status: "captured",
       is_test: true,
+      test_session_id: testSession.id,
       source_domain: sourceDomain,
       diagnostic_note: "Script universal carregado na página de teste.",
     });
-    return jsonReply({ ok: true, status: "recorded" }, 200, authorizedOrigin);
+    return jsonReply(
+      { ok: true, status: "recorded", sessionPixelId: testSession.pixelId },
+      200,
+      authorizedOrigin,
+    );
   }
 
-  // BrowserTelemetry (browser-only mode during an authorized test session — NEVER forwarded to Meta CAPI)
+  // Independent BrowserTelemetry reported ONLY when fbq('trackSingle', ...) actually executed
+  // during an authorized test session — NEVER forwarded to Meta CAPI.
   if (event.eventName === "BrowserTelemetry" && event.reportedEventName) {
-    if (!testClaims || !px.user_id) {
+    if (!testSession || !px.user_id) {
       return jsonReply({ ok: false, status: "forbidden" }, 403, authorizedOrigin);
     }
+    const targetPid =
+      event.pixelId && pixelIds.includes(event.pixelId)
+        ? event.pixelId
+        : testSession.pixelId || pixelIds[0] || "unknown";
     await logPixelEventSafe(admin, {
       user_id: px.user_id,
       dashboard_id: px.dashboard_id ?? null,
       pixel_config_id: px.id,
-      pixel_id: testClaims.pixelId || pixelIds[0] || "unknown",
+      pixel_id: targetPid,
       event_name: event.reportedEventName,
       event_id: event.eventId,
       channel: "browser",
       delivery_status: "captured",
       is_test: true,
+      test_session_id: testSession.id,
       source_domain: sourceDomain,
-      diagnostic_note: "Evento disparado somente no navegador (sem envio CAPI).",
+      diagnostic_note: "Evidência independente de execução no navegador (fbq trackSingle).",
     });
-    return jsonReply({ ok: true, status: "captured", eventId: event.eventId }, 200, authorizedOrigin);
+    return jsonReply(
+      {
+        ok: true,
+        status: "captured",
+        eventId: event.eventId,
+        sessionPixelId: testSession.pixelId,
+      },
+      200,
+      authorizedOrigin,
+    );
   }
 
   const webEventName = event.eventName as AllowedWebEvent;
   if (!isValidDeliveryMode(px.delivery_method) || px.delivery_method === "browser") {
-    return jsonReply({ ok: false, status: "server_delivery_disabled" }, 409, authorizedOrigin);
+    return jsonReply(
+      { ok: false, status: "server_delivery_disabled" },
+      409,
+      authorizedOrigin,
+    );
   }
   if (!isWebEventRuleEnabled(px, webEventName)) {
     return jsonReply({ ok: false, status: "event_rule_disabled" }, 409, authorizedOrigin);
@@ -431,7 +537,7 @@ export async function POST(request: Request) {
   // Save legitimate first-party attribution context for future Purchase enrichment (only in non-test traffic)
   const userAgent = request.headers.get("user-agent") ?? "";
   if (
-    !testClaims &&
+    !testSession &&
     event.contextToken &&
     px.user_id &&
     px.dashboard_id
@@ -451,19 +557,23 @@ export async function POST(request: Request) {
   }
 
   const allDestinations = resolvePixelDestinations(px);
-  const destinations = testClaims
-    ? allDestinations.filter((d) => d.pixelId === testClaims.pixelId)
+  const destinations = testSession
+    ? allDestinations.filter((d) => d.pixelId === testSession.pixelId)
     : allDestinations;
 
   if (!destinations.length) {
-    return jsonReply({ ok: false, status: "no_destination_configured" }, 409, authorizedOrigin);
+    return jsonReply(
+      { ok: false, status: "no_destination_configured" },
+      409,
+      authorizedOrigin,
+    );
   }
 
   // Production traffic NEVER uses a leftover test_event_code!
-  // test_event_code is only attached during an explicit HMAC-verified test session
+  // test_event_code is only attached during an explicit server-side test session
   // or on a pixel explicitly marked `is_dedicated_test === true`.
-  const effectiveTestCode = testClaims
-    ? testClaims.testEventCode
+  const effectiveTestCode = testSession
+    ? testSession.testEventCode
     : px.is_dedicated_test && px.test_event_code?.trim()
       ? px.test_event_code.trim()
       : null;
@@ -483,26 +593,37 @@ export async function POST(request: Request) {
     destinations,
     hasAlreadyClaimed: px.user_id
       ? async (pixelId: string) => {
+          const claimBase = {
+            user_id: px.user_id,
+            dashboard_id: px.dashboard_id ?? null,
+            pixel_config_id: px.id,
+            pixel_id: pixelId,
+            event_name: webEventName,
+            event_id: event.eventId,
+            channel: "server",
+            delivery_status: "received",
+            is_test: isTestDispatch,
+            source_domain: sourceDomain,
+          };
           try {
-            const { error } = await admin.from("pixel_event_logs").insert({
-              user_id: px.user_id,
-              dashboard_id: px.dashboard_id ?? null,
-              pixel_config_id: px.id,
-              pixel_id: pixelId,
-              event_name: webEventName,
-              event_id: event.eventId,
-              channel: "server",
-              delivery_status: "received",
-              is_test: isTestDispatch,
-              source_domain: sourceDomain,
+            let { error } = await admin.from("pixel_event_logs").insert({
+              ...claimBase,
+              test_session_id: testSession?.id ?? null,
             });
+            if (error && (error.code === "42703" || error.code === "PGRST204")) {
+              const retry = await admin.from("pixel_event_logs").insert(claimBase);
+              error = retry.error;
+            }
             if (!error) return "claimed";
             if (error.code === "23505") return "duplicate";
-            // If migration 013 isn't applied yet, let dispatchUniversalWebEvent fall back safely.
+            // Allow explicit pre-013 compatibility only when table doesn't exist yet.
             if (error.code === "42P01" || error.code === "PGRST205") return "claimed";
-            return "claimed";
+            // Fail-safe on unexpected persistence errors: do NOT dispatch without durable idempotency!
+            console.warn("[rrbfy pixel] idempotency_claim_unavailable", error.code);
+            return "unavailable";
           } catch {
-            return "claimed";
+            console.warn("[rrbfy pixel] idempotency_claim_exception");
+            return "unavailable";
           }
         }
       : undefined,
@@ -510,6 +631,8 @@ export async function POST(request: Request) {
 
   if (px.user_id) {
     for (const r of results) {
+      // Never overwrite an existing record on duplicate attempts or downgrade an accepted record!
+      if (r.status === "duplicate") continue;
       const logStatus = mapDispatchToLogStatus(r.status);
       try {
         await admin
@@ -523,7 +646,7 @@ export async function POST(request: Request) {
             fbtrace_id: r.fbtraceId ?? null,
             diagnostic_note:
               r.status === "missing_credential"
-                ? "Credencial CAPI ausente para este Pixel ID."
+                ? "Credencial CAPI ausente ou não validada para este Pixel ID."
                 : isTestDispatch
                   ? "Enviado em sessão de teste autorizada."
                   : null,
@@ -532,24 +655,10 @@ export async function POST(request: Request) {
           .eq("pixel_id", r.pixelId)
           .eq("event_name", webEventName)
           .eq("event_id", event.eventId)
-          .eq("channel", "server");
+          .eq("channel", "server")
+          .neq("delivery_status", "accepted");
       } catch {
         // Ignore when migration 013 table does not exist yet.
-      }
-      if (px.delivery_method === "both" && r.status !== "duplicate") {
-        await logPixelEventSafe(admin, {
-          user_id: px.user_id,
-          dashboard_id: px.dashboard_id ?? null,
-          pixel_config_id: px.id,
-          pixel_id: r.pixelId,
-          event_name: webEventName,
-          event_id: event.eventId,
-          channel: "browser",
-          delivery_status: "captured",
-          is_test: isTestDispatch,
-          source_domain: sourceDomain,
-          diagnostic_note: "Par navegador+servidor reportado com mesmo Event ID.",
-        });
       }
     }
 
@@ -581,6 +690,7 @@ export async function POST(request: Request) {
       httpStatus: primary?.httpStatus,
       eventsReceived: primary?.eventsReceived,
       metaCode: primary?.metaErrorCode,
+      ...(testSession ? { sessionPixelId: testSession.pixelId } : {}),
       results: results.map((r) => ({
         pixelId: r.pixelId,
         status: r.status,
@@ -654,6 +764,7 @@ export async function GET(request: Request) {
     endpoint: `${url.origin}/api/pixel.js?id=${encodeURIComponent(px.id)}`,
     installToken,
     capiEnabled,
+    allowedDomains,
     icEnabled: px.ic_enabled !== false,
     icRuleType: String(px.ic_rule_type ?? "contains_text"),
     icTexts,

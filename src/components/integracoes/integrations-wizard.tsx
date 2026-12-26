@@ -787,6 +787,7 @@ function DashboardIntegrationsWizard() {
           dashboardId={current?.id ?? null}
           origin={origin}
           onReload={loadAll}
+          metaAccounts={metaAccounts}
         />
       )}
 
@@ -1744,6 +1745,7 @@ function DashboardIntegrationsWizard() {
             dashboardId={current?.id ?? null}
             origin={origin}
             onReload={loadAll}
+            metaAccounts={metaAccounts}
           />
           <div className="card flex items-center justify-between p-4">
             <Button variant="secondary" onClick={() => goToStep(7)}>

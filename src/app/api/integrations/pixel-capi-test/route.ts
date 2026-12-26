@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
@@ -10,12 +9,16 @@ import {
 } from "@/lib/meta/capi-test";
 import { TEST_CONFIG_ID, TEST_PIXEL_ID } from "@/lib/meta/web-event-test";
 import { isOriginAuthorizedForDomains, parseAllowedDomains } from "@/lib/tracking/domains";
+import { loadPixelSecrets } from "@/lib/tracking/pixel-secrets";
+import { checkDistributedCapiTestRateLimit } from "@/lib/tracking/rate-limit";
 import {
-  getTrackingSigningSecret,
-  signPageTestSessionToken,
-} from "@/lib/tracking/install-signature";
-import { checkCapiTestRateLimit } from "@/lib/tracking/rate-limit";
-import { parsePixelIds } from "@/lib/tracking/universal-pixel";
+  createServerTestSession,
+  endServerTestSession,
+} from "@/lib/tracking/test-sessions";
+import {
+  parsePixelIds,
+  resolvePixelDestinations,
+} from "@/lib/tracking/universal-pixel";
 
 function reply(body: Record<string, unknown>, status = 200) {
   return NextResponse.json(body, {
@@ -44,7 +47,7 @@ export async function POST(request: Request) {
   } = await supabase.auth.getUser();
   if (!user) return reply({ ok: false, error: "Não autenticado." }, 401);
 
-  const rate = checkCapiTestRateLimit(user.id);
+  const rate = await checkDistributedCapiTestRateLimit(user.id);
   if (!rate.allowed) {
     return reply(
       {
@@ -93,12 +96,12 @@ export async function POST(request: Request) {
     return reply({ ok: false, error: "Dashboard não encontrado." }, 404);
   }
 
-  // Load pixel strictly scoped to authenticated user + active dashboard.
-  // Never accept tokens or destination pixel IDs from the client.
+  // Load pixel metadata strictly scoped to authenticated user + active dashboard.
+  // Never select/expose raw tokens in the user-scoped query.
   const fullQuery = await supabase
     .from("pixels_config")
     .select(
-      "id,name,pixel_id,access_token,test_event_code,status,delivery_method,allowed_domains,is_dedicated_test",
+      "id,name,pixel_id,test_event_code,status,delivery_method,allowed_domains,validated_pixel_ids,is_dedicated_test",
     )
     .eq("id", id)
     .eq("user_id", user.id).eq("dashboard_id", dashboardId)
@@ -112,7 +115,7 @@ export async function POST(request: Request) {
   ) {
     const legacy = await supabase
       .from("pixels_config")
-      .select("id,name,pixel_id,access_token,test_event_code,status,delivery_method")
+      .select("id,name,pixel_id,test_event_code,status,delivery_method")
       .eq("id", id)
       .eq("user_id", user.id)
       .eq("dashboard_id", dashboardId)
@@ -138,9 +141,38 @@ export async function POST(request: Request) {
   const ephemeralCode =
     typeof body.testEventCode === "string" ? body.testEventCode.trim() : "";
   const code = ephemeralCode || String(pixel.test_event_code ?? "").trim();
-  const token = String(pixel.access_token ?? "").trim();
+
   const pixelIds = parsePixelIds(String(pixel.pixel_id ?? ""));
-  const pixelId = pixelIds[0] ?? String(pixel.pixel_id ?? "").trim();
+  const requestedTargetPid =
+    typeof body.targetPixelId === "string" ? body.targetPixelId.trim() : "";
+  const pixelId = requestedTargetPid
+    ? pixelIds.includes(requestedTargetPid)
+      ? requestedTargetPid
+      : ""
+    : pixelIds[0] ?? String(pixel.pixel_id ?? "").trim();
+
+  if (!pixelId || !/^\d{5,32}$/.test(pixelId)) {
+    return reply(
+      {
+        ok: false,
+        error: "O ID de Pixel selecionado não pertence a esta configuração.",
+      },
+      400,
+    );
+  }
+
+  // Resolve CAPI secret strictly on server from pixel_secrets (never accepts client tokens).
+  const secretRecord = await loadPixelSecrets(id, user.id);
+  const destinations = resolvePixelDestinations({
+    pixel_id: String(pixel.pixel_id ?? ""),
+    access_token: secretRecord.sharedAccessToken,
+    pixel_credentials: secretRecord.pixelCredentials,
+    validated_pixel_ids: Array.isArray(pixel.validated_pixel_ids)
+      ? (pixel.validated_pixel_ids as string[])
+      : [],
+  });
+  const targetDest = destinations.find((d) => d.pixelId === pixelId);
+  const token = targetDest?.accessToken?.trim() ?? "";
 
   if (!validCapiTestCode(code)) {
     return reply(
@@ -152,12 +184,12 @@ export async function POST(request: Request) {
       400,
     );
   }
-  if (!token || !/^\d{5,32}$/.test(pixelId)) {
+  if (!token) {
     return reply(
       {
         ok: false,
         error:
-          "Configure um ID de Pixel Meta válido e o Token CAPI antes de executar o teste.",
+          "Este Pixel não possui credencial CAPI validada. Configure o token individual ou valide o token compartilhado antes de testar.",
       },
       400,
     );
@@ -173,7 +205,7 @@ export async function POST(request: Request) {
     );
   }
 
-  // Flow 2: Temporary page tracking test session (PageView + InitiateCheckout real test)
+  // Flow 2: Temporary opaque server-side page tracking test session (PageView + InitiateCheckout real test)
   if (pageSession) {
     const rawPageUrl =
       typeof body.pageUrl === "string" ? body.pageUrl.trim() : "";
@@ -208,42 +240,31 @@ export async function POST(request: Request) {
       );
     }
 
-    const secret = getTrackingSigningSecret();
-    if (!secret) {
-      return reply(
-        { ok: false, error: "Segredo de assinatura indisponível no servidor." },
-        503,
-      );
-    }
+    const created = await createServerTestSession({
+      userId: user.id,
+      dashboardId,
+      pixelConfigId: id,
+      pixelId,
+      targetOrigin: targetUrl.origin,
+      testEventCode: code,
+      ttlSec: 900,
+    });
 
-    const sessionId = randomUUID();
-    const ttlSec = 900; // 15 minutes
-    const expiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
-    const sessionToken = signPageTestSessionToken(
-      {
-        sessionId,
-        configId: id,
-        dashboardId,
-        userId: user.id,
-        pixelId,
-        testEventCode: code,
-        targetOrigin: targetUrl.origin,
-        ttlSec,
-      },
-      secret,
-    );
-
-    targetUrl.searchParams.set("rrbfy_test_session", sessionToken);
+    // Public URL carries ONLY an opaque temporary key + config scope;
+    // NEVER user_id, dashboard_id or test_event_code!
+    targetUrl.searchParams.set("rrbfy_ts", created.opaqueKey);
+    targetUrl.searchParams.set("rrbfy_ts_for", id);
 
     return reply({
       ok: true,
       kind: "page_session",
-      sessionId,
+      sessionId: created.sessionId,
       pixelId,
       pixelName: String(pixel.name ?? pixelId),
       targetOrigin: targetUrl.origin,
       testPageUrl: targetUrl.toString(),
-      expiresAt,
+      expiresAt: created.expiresAt,
+      durable: created.durable,
       testCodeAppliedTemporarily: true,
       savedToPixelConfig: false,
     });
@@ -284,7 +305,7 @@ export async function POST(request: Request) {
               ? "accepted"
               : result.status === "rejected"
                 ? "rejected"
-                : "unavailable",
+                : "inconclusive",
           is_test: true,
           source_domain: new URL(origin).hostname,
           http_status: result.httpStatus ?? null,
@@ -317,4 +338,34 @@ export async function POST(request: Request) {
     savedToPixelConfig: false,
     checkedAt: new Date().toISOString(),
   });
+}
+
+/**
+ * DELETE /api/integrations/pixel-capi-test?sessionId=<uuid>&dashboardId=<uuid>
+ * Explicitly terminates an active temporary page test session.
+ */
+export async function DELETE(request: Request) {
+  if (!isSupabaseConfigured) {
+    return reply({ ok: false, error: "Supabase não configurado." }, 503);
+  }
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return reply({ ok: false, error: "Não autenticado." }, 401);
+
+  const url = new URL(request.url);
+  const sessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+  const dashboardId = url.searchParams.get("dashboardId")?.trim() ?? "";
+  if (!uuid.test(sessionId) || (dashboardId && !uuid.test(dashboardId))) {
+    return reply({ ok: false, error: "Identificador de sessão inválido." }, 400);
+  }
+
+  const res = await endServerTestSession({
+    sessionId,
+    userId: user.id,
+    dashboardId: dashboardId || null,
+  });
+
+  return reply({ ok: true, ended: res.ended });
 }
