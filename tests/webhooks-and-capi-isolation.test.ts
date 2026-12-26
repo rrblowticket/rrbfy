@@ -239,9 +239,24 @@ test("3. PIX pendente, reembolso, disputa e chargeback NUNCA disparam Purchase e
   }) as { data: Array<{ custom_data: { value: number } }> };
   assert.equal(commPayload.data[0].custom_data.value, 22.1);
 
-  // Old transaction timestamps > 7 days fall back to nowSec per Meta CAPI spec
+  // Old transaction timestamps > 7 days MUST NOT be forged to nowSec (Correction 7)
   const nowSec = Math.floor(Date.parse("2026-12-26T12:00:00Z") / 1000);
-  assert.equal(resolvePurchaseEventTime("2026-12-01T12:00:00Z", nowSec), nowSec);
+  assert.equal(resolvePurchaseEventTime("2026-12-01T12:00:00Z", nowSec), null);
+  assert.equal(
+    buildPurchaseCapiPayload({
+      order: {
+        externalOrderId: "HP_OLD",
+        productName: "P",
+        grossAmount: 27.9,
+        netAmount: 22.1,
+        occurredAt: "2026-12-01T12:00:00Z",
+      },
+      pixel: makePixel(),
+      isTestOrder: false,
+      nowSec,
+    }),
+    null,
+  );
   assert.equal(
     resolvePurchaseEventTime("2026-12-25T12:00:00Z", nowSec),
     Math.floor(Date.parse("2026-12-25T12:00:00Z") / 1000),

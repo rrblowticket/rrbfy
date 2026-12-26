@@ -180,3 +180,66 @@ Inspeção somente leitura realizada no HTML publicado da página (sem alterar l
 2. **Deploy em produção não realizado:** branch `feat/universal-tracking-engine` enviada ao GitHub sem merge em `main` e sem deploy automático na Vercel.
 3. **Homologação ao vivo com Meta e Hotmart pendente:** não temos acesso a credenciais de produção nem autorização para efetuar pagamentos/reembolsos reais nesta execução; os testes de recebimento real no Gerenciador de Eventos da Meta (fluxo `page_session` + `Purchase` + desduplicação) e estorno real na Hotmart devem ser executados em ambiente de homologação autorizado após a publicação do preview e aplicação da migration `013`.
 4. **Observação sobre `cavandoopoco.vercel.app`:** a alteração mínima opcional no JavaScript do botão de downsell `.exit-buy` foi apenas documentada acima (não foi tocada externamente).
+
+---
+
+## 9. Segunda Rodada de Correções (Pós-Auditoria Independente)
+
+Após auditoria independente do commit `752616a` na branch `feat/universal-tracking-engine`, foram aplicadas **8 correções estruturais de hardening** na mesma branch (sem merge em `main`, sem deploy em produção e sem migrations remotas).
+
+### 9.1 Resumo das 8 correções implementadas
+
+| # | Correção | Arquivos principais | O que foi corrigido |
+|---|---|---|---|
+| **1** | **Isolamento e expiração das sessões de teste** | `supabase/migrations/014_tracking_hardening.sql`, `src/lib/tracking/test-sessions.ts`, `src/lib/tracking/universal-pixel.ts`, `src/app/api/pixel.js/route.ts`, `src/app/api/integrations/pixel-capi-test/route.ts`, `src/components/integracoes/capi-events-test-panel.tsx` | Sessões agora são armazenadas no servidor em `pixel_test_sessions` (chave opaca `rrbfy_ts_...` com hash SHA-256). A URL pública **nunca** transporta `user_id`, `dashboard_id` ou código `TEST`. O script remove `rrbfy_ts` / `rrbfy_ts_for` via `history.replaceState` **antes** de `fbq('init')` e do primeiro `PageView`. Sessões expiradas ou encerradas são limpas do `sessionStorage` e caem no fluxo legítimo sem bloquear eventos posteriores. Adicionado `DELETE /api/integrations/pixel-capi-test` e botão **Encerrar sessão**. Durante uma sessão targeting um Pixel ID específico, `trackSingle` é restrito exclusivamente a esse destino. |
+| **2** | **Isolamento da atribuição** | `supabase/migrations/014_tracking_hardening.sql`, `src/lib/tracking/universal-pixel.ts`, `src/lib/tracking/utm-script-source.ts`, `src/app/api/pixel.js/route.ts` | Chave de contexto escopada por configuração (`rrbfy_ctx_<configId>`), rotação automática quando uma nova campanha (`utm_*` / `fbclid`) entra na URL, índice único alterado para `(pixel_config_id, context_token)` + trigger `trg_tracking_ctx_immutable_owner` que impede troca de `user_id`, `dashboard_id` ou `pixel_config_id`. No modo legado (pré-014), usa `insert`-only. |
+| **3** | **Preservação de FBC e XCOD** | `src/lib/tracking/utm-script-source.ts`, `src/lib/tracking/universal-pixel.ts` | Em nova visita com `fbclid` diferente do cookie `_fbc` existente, o clique atual **sempre prevalece** (cookie e payload CAPI são atualizados com o novo `fbclid`). Valores explícitos válidos de `xcod` e `sck` (ex.: `FBhQwK21wXxRCampaign\|111hQwK21wXxRSet\|222hQwK21wXxRAd\|333hQwK21wXxRFeed`) são preservados **integralmente verbatim**; fallback pipe só é gerado quando não há valor explícito válido. |
+| **4** | **Compatibilidade do pixel TESTE legado** | `supabase/migrations/014_tracking_hardening.sql`, `src/app/api/integrations/route.ts`, `src/components/integracoes/pixel-panel.tsx` | A migration `014` **não** classifica pixels automaticamente pela presença de `test_event_code`. Foi incluído SQL comentado para revisão manual de UUIDs legados aprovados e uma ação autenticada owner-only (`set_dedicated_test`, exigindo `confirm: true`) com botão direto na UI (`Integrações > Pixel > Editar`) para alternar entre **Produção** e **Pixel dedicado de TESTE**. |
+| **5** | **Credenciais individuais e vínculo com conta de anúncios** | `supabase/migrations/014_tracking_hardening.sql`, `src/lib/tracking/pixel-secrets.ts`, `src/lib/tracking/universal-pixel.ts`, `src/lib/tracking/pixel-validation.ts`, `src/app/api/integrations/route.ts`, `src/app/api/integrations/pixel-connection/route.ts`, `src/components/integracoes/pixel-panel.tsx`, `src/components/integracoes/capi-events-test-panel.tsx` | Criada tabela server-only `pixel_secrets` (RLS habilitado sem políticas para `authenticated`/`anon`) e revogado `SELECT` nas colunas `access_token` e `pixel_credentials` de `pixels_config` pela Data API. `resolvePixelDestinations` proíbe fallback cego do token compartilhado em configs multi-pixel sem validação explícita em `validated_pixel_ids`. Adicionado seletor de **Conta de anúncios Meta vinculada** (`ad_account_id`), envio de `pixel_credentials` por destino e seletor de **Pixel Meta específico** no painel de testes CAPI. |
+| **6** | **Monitor e confiabilidade dos resultados** | `supabase/migrations/014_tracking_hardening.sql`, `src/app/api/pixel.js/route.ts`, `src/app/api/integrations/pixel-events/route.ts`, `src/components/integracoes/capi-events-test-panel.tsx` | Removida a criação sintética de linha `browser` no servidor no modo `both`: evidência de navegador só é registrada via `BrowserTelemetry` independente enviado após `fbq('trackSingle', ...)` executar. Pareamento de desduplicação passou a exigir `(pixel_config_id, pixel_id, event_name, event_id)`. Adicionada coluna `test_session_id` e filtro obrigatório por `sessionId` no painel de sessão. Erros inesperados de persistência na criação da chave de idempotência agora retornam `unavailable` (fail-safe). Trigger `trg_prevent_pixel_event_log_accepted_downgrade` e `.neq("delivery_status", "accepted")` garantem que tentativas duplicadas ou falhas posteriores nunca sobrescrevam um resultado já `accepted`. |
+| **7** | **Segurança, retenção e privacidade** | `src/lib/tracking/install-signature.ts`, `src/lib/tracking/rate-limit.ts`, `src/lib/tracking/universal-pixel.ts`, `src/lib/webhooks/purchase-capi.ts`, `src/app/api/webhooks/[platform]/route.ts`, `src/app/api/cron/tracking-cleanup/route.ts`, `supabase/migrations/014_tracking_hardening.sql` | Removido fallback de `SUPABASE_SERVICE_ROLE_KEY` em `getTrackingSigningSecret()` (exige `RRBFY_TRACKING_SECRET` dedicado ≥ 16 chars). Implementado rate limiting distribuído serverless (`rate_limit_buckets` + RPC `rrbfy_rate_limit_hit`) com fallback local limitado. Adicionada validação de domínios autorizados também no carregamento/execução do canal navegador (com aviso explícito `legacy_no_domain_allowlist` quando lista vazia). Adicionado controle de consentimento (`requireConsent` / `window.RRBFY.setConsent(true|false)`). Compras com mais de 7 dias **não** têm a data substituída pela data atual: retornam `null` e são registradas como `expired_window` sem envio à Meta. Criada função `purge_expired_tracking_contexts()` (com agendamento opcional via `pg_cron`) e endpoint protegido `GET /api/cron/tracking-cleanup` (`CRON_SECRET`). |
+| **8** | **Downsell do `cavandoopoco.vercel.app` (ajuste mínimo)** | Documentado abaixo (página real não modificada) | Recomendação revisada para **não** substituir a lógica do botão de downsell; apenas envolver a URL já construída legitimamente pela página com `window.RRBFY?.decorateUrl`, usando a própria URL como fallback. |
+
+### 9.2 Ajuste mínimo recomendado para o downsell do `cavandoopoco.vercel.app`
+
+A página real **não foi alterada**. Quando autorizado, o único ajuste necessário no trecho final do redirecionamento JavaScript do botão de downsell (preservando integralmente `off=4suwwxr5`, `checkoutMode=10`, `sck`, `oppref` e todos os parâmetros existentes) é:
+
+```js
+// Preserva toda a construção legítima de `u` já existente na página.
+// Apenas aplica `window.RRBFY.decorateUrl` na saída final, com fallback para `u.toString()`.
+var finalUrl = u.toString();
+if (window.RRBFY && typeof window.RRBFY.decorateUrl === 'function') {
+  finalUrl = window.RRBFY.decorateUrl(finalUrl);
+}
+window.location.assign(finalUrl);
+```
+
+### 9.3 Evidência de propagação no checkout Hotmart (nota técnica honesta)
+
+O webhook da Hotmart retorna parâmetros de rastreamento nativos em `purchase.origin.sck`, `purchase.origin.xcod` e `purchase.origin.src`, **não** garantindo o retorno de parâmetros arbitrários como `rrbfy_ctx`. Por isso:
+- Quando a página não define `src` local, o script coloca o token opaco `rctx_...` em `src` (preservando `xcod`/`sck` explícitos).
+- Quando a página já possui um `src` local (ex.: `lp_claudio2_hero`), o RRBFY **preserva esse `src` verbatim** sem mutação.
+
+### 9.4 Plano de homologação isolada (Preview Deploy)
+
+1. **Banco de homologação (staging/branch do Supabase):**
+   - **Não** aplicar migrations no Supabase de produção antes da aprovação final.
+   - Aplicar em ordem no ambiente de homologação: `013_universal_tracking_engine.sql` → `014_tracking_hardening.sql`.
+   - Configurar variáveis de ambiente no **Preview Deploy** da Vercel:
+     - `RRBFY_TRACKING_SECRET` (segredo aleatório dedicado ≥ 32 chars — **nunca** usar `SUPABASE_SERVICE_ROLE_KEY`).
+     - `CRON_SECRET` (para o endpoint `/api/cron/tracking-cleanup`).
+2. **Página de homologação:**
+   - Garantir que a página de homologação carregue os scripts **do Preview Deploy**, e **não** os scripts antigos de produção (`rrbfyutm.vercel.app`):
+     ```html
+     <script src="https://<URL_DO_PREVIEW>.vercel.app/api/utm-script.js" async></script>
+     <script src="https://<URL_DO_PREVIEW>.vercel.app/api/pixel.js?id=<CONFIG_UUID_HOMOLOG>" async></script>
+     ```
+3. **Roteiro de validação real na homologação:**
+   - Criar sessão de teste em **Integrações > Testes > Testar eventos Meta — CAPI** e confirmar que o link usa apenas `?rrbfy_ts=rrbfy_ts_...&rrbfy_ts_for=<CONFIG_UUID>`.
+   - Abrir a página, confirmar no DevTools que `rrbfy_ts` é removido da URL antes de `fbq('init')`.
+   - Verificar `PageView` e `InitiateCheckout` no Gerenciador de Eventos da Meta e no monitor filtrado exclusivamente pela sessão atual.
+   - Testar clique em **Encerrar sessão** e confirmar que navegações seguintes não enviam a sessão encerrada.
+   - Confirmar que nenhum token CAPI é retornado pela Data API do Supabase para usuários `authenticated`/`anon`.
+4. **Pendências honestas:**
+   - Validação ao vivo com Graph API da Meta, Hotmart sandbox/real e Supabase com migration `014` aplicada depende da execução do Preview Deploy e do ambiente de staging.
+   - Nenhum merge em `main` e nenhum deploy em produção foi executado.
