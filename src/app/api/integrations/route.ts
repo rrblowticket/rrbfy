@@ -60,7 +60,7 @@ export async function GET(request: Request) {
     pxQuery = pxQuery.eq("dashboard_id", dashboardId);
   }
 
-  let [accountsRes, webhooksRes, pixelsRes, dashboardsRes] =
+  const [accountsRes, webhooksRes, initialPixelsRes, dashboardsRes] =
     await Promise.all([
       accQuery,
       whQuery,
@@ -72,6 +72,7 @@ export async function GET(request: Request) {
         .order("created_at", { ascending: true }),
     ]);
 
+  let pixelsRes = initialPixelsRes;
   let schemaMigrationPending = false;
   if (
     pixelsRes.error &&
@@ -495,8 +496,8 @@ export async function POST(request: Request) {
         v.pixelIds.map((pid) => checkPixelConnection(pid, v.accessToken)),
       );
       if (checks.some((c) => c.status === "auth_rejected")) tokenCheck = "auth_rejected";
-      else if (checks.every((c) => c.status === "connected")) tokenCheck = "ok";
-      else if (checks.some((c) => c.status === "inconclusive")) tokenCheck = "inconclusive";
+      else if (checks.every((c) => c.status === "readable")) tokenCheck = "ok";
+      else if (checks.some((c) => c.status === "access_unconfirmed")) tokenCheck = "inconclusive";
       else tokenCheck = "unavailable";
     }
 
@@ -631,8 +632,8 @@ export async function POST(request: Request) {
         v.pixelIds.map((pid) => checkPixelConnection(pid, effectiveToken)),
       );
       if (checks.some((c) => c.status === "auth_rejected")) tokenCheck = "auth_rejected";
-      else if (checks.every((c) => c.status === "connected")) tokenCheck = "ok";
-      else if (checks.some((c) => c.status === "inconclusive")) tokenCheck = "inconclusive";
+      else if (checks.every((c) => c.status === "readable")) tokenCheck = "ok";
+      else if (checks.some((c) => c.status === "access_unconfirmed")) tokenCheck = "inconclusive";
       else tokenCheck = "unavailable";
     }
 

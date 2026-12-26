@@ -1,24 +1,11 @@
 import { parseAllowedDomains } from "@/lib/tracking/domains";
 import { isValidDeliveryMode, type DeliveryMode } from "@/lib/tracking/universal-pixel";
+import {
+  CONNECTION_STATUS_LABELS,
+  type PixelConnectionStatus,
+} from "@/lib/tracking/pixel-status";
 
-export type PixelConnectionStatus =
-  | "registered"
-  | "pending"
-  | "invalid_token"
-  | "incomplete"
-  | "script_installed"
-  | "validated"
-  | "inactive";
-
-export const CONNECTION_STATUS_LABELS: Record<PixelConnectionStatus, string> = {
-  registered: "Cadastrado",
-  pending: "Conexão pendente",
-  invalid_token: "Token inválido",
-  incomplete: "Configuração incompleta",
-  script_installed: "Script instalado",
-  validated: "Rastreamento validado",
-  inactive: "Inativo",
-};
+export { CONNECTION_STATUS_LABELS, type PixelConnectionStatus };
 
 const PIXEL_ID_RE = /^\d{5,32}$/;
 const UUID_RE =

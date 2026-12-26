@@ -101,8 +101,7 @@ export async function POST(request: Request) {
       "id,name,pixel_id,access_token,test_event_code,status,delivery_method,allowed_domains,is_dedicated_test",
     )
     .eq("id", id)
-    .eq("user_id", user.id)
-    .eq("dashboard_id", dashboardId)
+    .eq("user_id", user.id).eq("dashboard_id", dashboardId)
     .eq("platform", "meta")
     .maybeSingle();
 

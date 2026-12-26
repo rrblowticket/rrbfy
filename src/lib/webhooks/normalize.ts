@@ -1,5 +1,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { parseTrackingString, pickBestTrackingString, stripAttributionContextToken } from "@/lib/tracking/sck";
+import {
+  extractAttributionContextToken,
+  parseTrackingString,
+  pickBestTrackingString,
+  stripAttributionContextToken,
+} from "@/lib/tracking/sck";
 
 export type OrderStatus =
   | "approved"
@@ -31,6 +36,7 @@ export type NormalizedOrder = {
   utmTerm: string | null;
   xcod: string | null;
   sck: string | null;
+  contextToken?: string | null;
   customerEmail: string | null;
   occurredAt: string | null;
 };
@@ -384,6 +390,13 @@ export function normalizePayload(
         str(tracking.utm_term),
       xcod,
       sck,
+      contextToken: extractAttributionContextToken(
+        xcod,
+        sck,
+        src,
+        str(origin.rrbfy_ctx),
+        str(tracking.rrbfy_ctx),
+      ),
       customerEmail: str(buyer.email),
       occurredAt: parseEpochOrIso(
         purchase.order_date ?? body.creation_date ?? purchase.approved_date,
@@ -418,6 +431,11 @@ export function normalizePayload(
       utmTerm: str(tracking.utm_term),
       xcod: str(tracking.src),
       sck: str(tracking.sck),
+      contextToken: extractAttributionContextToken(
+        str(tracking.sck),
+        str(tracking.src),
+        str(tracking.rrbfy_ctx),
+      ),
       customerEmail: str(customer.email),
       occurredAt: parseEpochOrIso(body.created_at ?? body.approved_date ?? body.date_created),
     };
@@ -452,6 +470,11 @@ export function normalizePayload(
       utmTerm: str(data.utm_term),
       xcod: str(data.src),
       sck,
+      contextToken: extractAttributionContextToken(
+        sck,
+        str(data.src),
+        str(data.rrbfy_ctx),
+      ),
       customerEmail: str(customer.email),
       occurredAt: parseEpochOrIso(data.createdAt ?? data.created_at ?? body.created_at),
     };
@@ -484,6 +507,11 @@ export function normalizePayload(
       utmTerm: str(utm.utm_term),
       xcod: str(utm.src),
       sck: str(utm.sck),
+      contextToken: extractAttributionContextToken(
+        str(utm.sck),
+        str(utm.src),
+        str(utm.rrbfy_ctx),
+      ),
       customerEmail: str(customer.email),
       occurredAt: parseEpochOrIso(body.created_at ?? body.finished_at ?? body.approved_date),
     };
@@ -510,6 +538,11 @@ export function normalizePayload(
     utmTerm: str(meta.utm_term),
     xcod: str(meta.xcod),
     sck: str(meta.sck),
+    contextToken: extractAttributionContextToken(
+      str(meta.sck),
+      str(meta.src),
+      str(meta.rrbfy_ctx),
+    ),
     customerEmail: str(payer.email),
     occurredAt: parseEpochOrIso(body.date_created ?? body.date_approved ?? body.created_at),
   };

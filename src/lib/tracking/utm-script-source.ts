@@ -226,16 +226,16 @@ export const UTM_SCRIPT = `(function(){
           if(saved.xcod&&!curXcod) u.searchParams.set('xcod',saved.xcod);
         }
 
-        // Preserve original src / local placeholder and append opaque server-side attribution token
+        // Preserve original src / local placeholder verbatim (never mutate an existing src value!)
         if(saved.src&&!curSrc) curSrc=saved.src;
-        if(ctxToken){
-          if(!curSrc){
-            curSrc=ctxToken;
-          }else if(curSrc.indexOf('rctx_')===-1){
-            curSrc=curSrc+'~'+ctxToken;
-          }
+        if(curSrc){
+          u.searchParams.set('src',curSrc);
+        }else if(ctxToken){
+          u.searchParams.set('src',ctxToken);
         }
-        if(curSrc) u.searchParams.set('src',curSrc);
+        if(ctxToken && !u.searchParams.has('rrbfy_ctx')){
+          u.searchParams.set('rrbfy_ctx',ctxToken);
+        }
 
         return u.toString();
       }catch(_e){

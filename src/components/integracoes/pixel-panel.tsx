@@ -5,7 +5,7 @@ import type { PixelConnectionResult, PixelConnectionStatus } from "@/lib/meta/pi
 import {
   CONNECTION_STATUS_LABELS,
   type PixelConnectionStatus as OperationalPixelStatus,
-} from "@/lib/tracking/pixel-validation";
+} from "@/lib/tracking/pixel-status";
 import {
   Activity,
   Check,

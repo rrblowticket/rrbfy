@@ -133,7 +133,7 @@ async function dispatchMetaCapi(
   let verifiedContextPixelConfigId: string | null = null;
 
   if (!isTestOrder) {
-    const ctxToken = extractAttributionContextToken(order.sck, order.xcod, order.utmSource);
+    const ctxToken = extractAttributionContextToken(order.contextToken, order.sck, order.xcod, order.utmSource);
     if (ctxToken) {
       try {
         const { data: ctxRow } = await admin
@@ -166,7 +166,7 @@ async function dispatchMetaCapi(
         .eq("user_id", userId)
         .eq("platform", "hotmart")
         .eq("details->>dashboard_id", resolvedDashboardId)
-        .eq("details->>order_id", order.externalOrderId)
+        .eq("details->>order_id",order.externalOrderId)
         .limit(5);
       const matched = (tests ?? []).find((t) =>
         String(t.id).slice(0, 8).toLowerCase() === testShortId,
