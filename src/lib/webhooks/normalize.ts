@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { parseTrackingString, pickBestTrackingString } from "@/lib/tracking/sck";
+import { parseTrackingString, pickBestTrackingString, stripAttributionContextToken } from "@/lib/tracking/sck";
 
 export type OrderStatus =
   | "approved"
@@ -349,7 +349,8 @@ export function normalizePayload(
     const xcod = str(origin.xcod) ?? str(tracking.external_code);
     const sck = str(origin.sck) ?? str(tracking.source_sck);
     const src = str(origin.src) ?? str(tracking.source);
-    const trackingStr = pickBestTrackingString(xcod, sck, src);
+    const cleanSrcForUtm = stripAttributionContextToken(src);
+    const trackingStr = pickBestTrackingString(xcod, sck, cleanSrcForUtm);
     const parsed = parseTrackingString(trackingStr);
 
     return {
@@ -364,7 +365,7 @@ export function normalizePayload(
         parsed.utmSource ??
         str(origin.utm_source) ??
         str(tracking.utm_source) ??
-        src,
+        cleanSrcForUtm,
       utmCampaign:
         parsed.utmCampaign ??
         str(origin.utm_campaign) ??

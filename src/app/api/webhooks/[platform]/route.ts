@@ -1,9 +1,20 @@
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
-import { extractTestShortId } from "@/lib/tracking/sck";
+import {
+  extractAttributionContextToken,
+  extractTestShortId,
+} from "@/lib/tracking/sck";
 import { sendPurchaseOnce } from "@/lib/webhooks/purchase-delivery";
-import { verifiedCheckoutTestContext, type CheckoutTestContext } from "@/lib/tracking/checkout-test-context";
-import { TEST_PIXEL_ID } from "@/lib/meta/web-event-test";
+import { verifiedCheckoutTestContext } from "@/lib/tracking/checkout-test-context";
+import {
+  buildPurchaseCapiPayload,
+  isFunnelTestOrder as detectFunnelTestOrder,
+  selectAuthorizedPixelsForOrder,
+  type PurchasePixelCandidate,
+  type VerifiedPurchaseContext,
+} from "@/lib/webhooks/purchase-capi";
+import { resolvePixelDestinations } from "@/lib/tracking/universal-pixel";
+import { META_GRAPH_VERSION } from "@/lib/tracking/meta-capi-client";
 import {
   isPlatformWebhookSmokeTestPayload,
   normalizePayload,
@@ -25,16 +36,83 @@ async function sha256Hex(value: string): Promise<string> {
     .join("");
 }
 
-type CapiPixelRow = {
-  pixel_id: string;
-  access_token: string | null;
-  product_name: string | null;
-  test_event_code: string | null;
-  dashboard_id?: string | null;
-  delivery_method?: string | null;
-  purchase_send_mode?: string | null;
-  purchase_value_mode?: string | null;
-};
+async function loadCandidatePixels(
+  admin: ReturnType<typeof createAdminClient>,
+  userId: string,
+  resolvedDashboardId: string,
+): Promise<PurchasePixelCandidate[] | null> {
+  const full = await admin
+    .from("pixels_config")
+    .select(
+      "id,pixel_id,access_token,pixel_credentials,product_name,test_event_code,dashboard_id,delivery_method,purchase_send_mode,purchase_value_mode,is_dedicated_test,status",
+    )
+    .eq("user_id", userId)
+    .eq("platform", "meta")
+    .eq("status", "active")
+    .eq("dashboard_id", resolvedDashboardId);
+
+  if (!full.error) return (full.data ?? []) as PurchasePixelCandidate[];
+
+  // Graceful fallback for pre-013 schemas; keeps dashboard_id, status and delivery_method.
+  if (full.error.code === "42703" || full.error.code === "PGRST204") {
+    const legacy = await admin
+      .from("pixels_config")
+      .select(
+        "id,pixel_id,access_token,product_name,test_event_code,dashboard_id,delivery_method,purchase_send_mode,purchase_value_mode,status",
+      )
+      .eq("user_id", userId)
+      .eq("platform", "meta")
+      .eq("status", "active")
+      .eq("dashboard_id", resolvedDashboardId);
+    if (!legacy.error) {
+      return ((legacy.data ?? []) as PurchasePixelCandidate[]).map((row) => ({
+        ...row,
+        is_dedicated_test: false,
+      }));
+    }
+  }
+
+  console.warn("[rrbfy purchase] pixel lookup failed", full.error.code);
+  return null;
+}
+
+async function logPurchaseEventSafe(
+  admin: ReturnType<typeof createAdminClient>,
+  row: {
+    user_id: string;
+    dashboard_id: string;
+    pixel_config_id: string;
+    pixel_id: string;
+    event_id: string;
+    delivery_status: "accepted" | "rejected" | "unavailable" | "duplicate" | "ambiguous_blocked";
+    is_test: boolean;
+    http_status?: number | null;
+    events_received?: number | null;
+    diagnostic_note?: string;
+  },
+) {
+  try {
+    await admin.from("pixel_event_logs").upsert(
+      {
+        user_id: row.user_id,
+        dashboard_id: row.dashboard_id,
+        pixel_config_id: row.pixel_config_id,
+        pixel_id: row.pixel_id,
+        event_name: "Purchase",
+        event_id: row.event_id,
+        channel: "server",
+        delivery_status: row.delivery_status,
+        is_test: row.is_test,
+        http_status: row.http_status ?? null,
+        events_received: row.events_received ?? null,
+        diagnostic_note: row.diagnostic_note ?? null,
+      },
+      { onConflict: "pixel_config_id,pixel_id,event_name,event_id,channel", ignoreDuplicates: true },
+    );
+  } catch {
+    // Graceful when migration 013 is not yet applied.
+  }
+}
 
 async function dispatchMetaCapi(
   admin: ReturnType<typeof createAdminClient>,
@@ -44,132 +122,207 @@ async function dispatchMetaCapi(
   resolvedDashboardId: string | null,
 ) {
   if (!resolvedDashboardId || order.status !== "approved") return;
-  const fullPxRes = await admin
-    .from("pixels_config")
-    .select(
-      "pixel_id,access_token,product_name,test_event_code,dashboard_id,delivery_method,purchase_send_mode,purchase_value_mode",
-    )
-    .eq("user_id", userId)
-    .eq("platform", "meta")
-    .eq("status", "active")
-    .eq("dashboard_id", resolvedDashboardId);
 
-  if (fullPxRes.error) {
-    console.warn("[rrbfy purchase] pixel lookup failed", fullPxRes.error.code);
+  const pixels = await loadCandidatePixels(admin, userId, resolvedDashboardId);
+  if (!pixels || pixels.length === 0) return;
+
+  const isTestOrder = detectFunnelTestOrder(order);
+
+  // Look up server-verified attribution context (`rctx_...`) for real orders
+  let verifiedContext: VerifiedPurchaseContext | null = null;
+  let verifiedContextPixelConfigId: string | null = null;
+
+  if (!isTestOrder) {
+    const ctxToken = extractAttributionContextToken(order.sck, order.xcod, order.utmSource);
+    if (ctxToken) {
+      try {
+        const { data: ctxRow } = await admin
+          .from("tracking_attribution_contexts")
+          .select("pixel_config_id,source_url,fbp,fbc,client_ip_address,client_user_agent,expires_at")
+          .eq("user_id", userId)
+          .eq("dashboard_id", resolvedDashboardId)
+          .eq("context_token", ctxToken)
+          .maybeSingle();
+        if (ctxRow && (!ctxRow.expires_at || Date.parse(String(ctxRow.expires_at)) > Date.now())) {
+          verifiedContextPixelConfigId = String(ctxRow.pixel_config_id ?? "") || null;
+          verifiedContext = {
+            source_url: String(ctxRow.source_url ?? ""),
+            user_agent: (ctxRow.client_user_agent as string | null) ?? null,
+            client_ip_address: (ctxRow.client_ip_address as string | null) ?? null,
+            fbp: (ctxRow.fbp as string | null) ?? null,
+            fbc: (ctxRow.fbc as string | null) ?? null,
+          };
+        }
+      } catch {
+        // Graceful when migration 013 is not yet applied.
+      }
+    }
+  } else {
+    const testShortId = extractTestShortId(order.utmTerm, order.sck, order.xcod);
+    if (platform === "hotmart" && testShortId) {
+      const { data: tests } = await admin
+        .from("tracking_tests")
+        .select("id,test_url,details")
+        .eq("user_id", userId)
+        .eq("platform", "hotmart")
+        .eq("details->>dashboard_id", resolvedDashboardId)
+        .eq("details->>order_id", order.externalOrderId)
+        .limit(5);
+      const matched = (tests ?? []).find((t) =>
+        String(t.id).slice(0, 8).toLowerCase() === testShortId,
+      );
+      if (matched) {
+        const checked = verifiedCheckoutTestContext(
+          (matched.details as Record<string, unknown>)?.checkout_context,
+          matched.test_url,
+          matched.id,
+          testShortId,
+        );
+        if (checked) {
+          verifiedContext = {
+            source_url: checked.source_url,
+            user_agent: checked.user_agent,
+          };
+        }
+      }
+    }
+  }
+
+  const selection = selectAuthorizedPixelsForOrder({
+    pixels,
+    orderProductName: order.productName,
+    resolvedDashboardId,
+    isTestOrder,
+    verifiedContextPixelConfigId,
+  });
+
+  if (selection.kind === "none") return;
+
+  if (selection.kind === "ambiguous") {
+    console.warn("[rrbfy purchase] ambiguous_pixel_mapping", {
+      dashboardId: resolvedDashboardId,
+      orderId: order.externalOrderId,
+      candidateCount: selection.candidates.length,
+    });
+    for (const c of selection.candidates) {
+      const firstId = c.pixel_id.split(",")[0]?.trim() || "unknown";
+      await logPurchaseEventSafe(admin, {
+        user_id: userId,
+        dashboard_id: resolvedDashboardId,
+        pixel_config_id: c.id,
+        pixel_id: firstId,
+        event_id: `rrbfy_${order.externalOrderId}`,
+        delivery_status: "ambiguous_blocked",
+        is_test: isTestOrder,
+        diagnostic_note:
+          "Envio bloqueado: múltiplos pixels ativos sem produto específico neste dashboard. Configure o nome do produto em cada pixel.",
+      });
+    }
     return;
   }
-  const pixels = (fullPxRes.data ?? []) as CapiPixelRow[];
 
-  if (pixels.length === 0) return;
-
-  const isFunnelTestOrder =
-    Boolean(extractTestShortId(order.utmTerm, order.sck, order.xcod)) ||
-    (order.utmCampaign ?? "").startsWith("CampanhaTesteUtms") ||
-    (order.sck ?? "").includes("CampanhaTesteUtms") ||
-    (order.xcod ?? "").includes("CampanhaTesteUtms");
-
-  const candidates = pixels.filter(
-    (p) => Boolean(p.access_token) && p.delivery_method !== "browser",
-  );
-  if (candidates.length === 0) return;
-
-  const scopedPixels = candidates.filter((p) => p.dashboard_id === resolvedDashboardId);
-
-  const matching = scopedPixels.filter(
-    (p) =>
-      !p.product_name ||
-      p.product_name.trim().toLowerCase() === order.productName.trim().toLowerCase(),
-  );
-
-  if (matching.length === 0) return;
-
-  const legacy = await admin.from("meta_purchase_dispatches").select("pixel_id")
-    .eq("user_id", userId).eq("platform", platform)
-    .eq("external_order_id", order.externalOrderId).eq("pixel_id", "__legacy__").maybeSingle();
+  const legacy = await admin
+    .from("meta_purchase_dispatches")
+    .select("pixel_id")
+    .eq("user_id", userId)
+    .eq("platform", platform)
+    .eq("external_order_id", order.externalOrderId)
+    .eq("pixel_id", "__legacy__")
+    .maybeSingle();
   if (legacy.error || legacy.data) return; // Fail closed; historical deliveries were not verifiable.
-
-  let checkoutContext: CheckoutTestContext | null = null;
-  const testShortId = extractTestShortId(order.utmTerm, order.sck, order.xcod);
-  if (platform === "hotmart" && isFunnelTestOrder && testShortId) {
-    const { data: tests } = await admin.from("tracking_tests").select("id,test_url,details")
-      .eq("user_id",userId).eq("platform","hotmart").eq("details->>dashboard_id",resolvedDashboardId)
-      .eq("details->>order_id",order.externalOrderId).limit(5);
-    const matched = (tests ?? []).find(t=>String(t.id).slice(0,8).toLowerCase()===testShortId);
-    if (matched) checkoutContext = verifiedCheckoutTestContext((matched.details as Record<string,unknown>)?.checkout_context, matched.test_url, matched.id, testShortId);
-  }
 
   const emailHash = order.customerEmail
     ? await sha256Hex(order.customerEmail)
     : undefined;
 
-  for (const px of matching) {
-    // Do not send production purchases to a test pixel, or funnel tests to production.
-    if (isFunnelTestOrder !== Boolean(px.test_event_code?.trim())) continue;
+  for (const px of selection.pixels) {
+    const body = buildPurchaseCapiPayload({
+      order,
+      pixel: px,
+      isTestOrder,
+      emailHash,
+      verifiedContext,
+    });
 
-    const value =
-      px.purchase_value_mode === "commission_only"
-        ? order.netAmount
-        : order.grossAmount > 0
-          ? order.grossAmount
-          : order.netAmount;
+    const destinations = resolvePixelDestinations(px);
 
-    const useCheckoutContext = px.pixel_id.trim() === TEST_PIXEL_ID && isFunnelTestOrder ? checkoutContext : null;
-    const body: Record<string, unknown> = {
-      data: [
-        {
-          event_name: "Purchase",
-          event_time: Math.floor(Date.now() / 1000),
-          event_id: `rrbfy_${order.externalOrderId}`,
-          action_source: "website",
-          ...(useCheckoutContext ? {event_source_url:useCheckoutContext.source_url} : {}),
-          user_data: { ...(emailHash ? {em:[emailHash]} : {}), ...(useCheckoutContext ? {client_user_agent:useCheckoutContext.user_agent} : {}) },
-          custom_data: {
-            currency: "BRL",
-            value,
-            content_name: order.productName,
-            order_id: order.externalOrderId,
-          },
-        },
-      ],
-    };
-    if (px.test_event_code) {
-      body.test_event_code = px.test_event_code;
-    }
-
-    const pixelIds = px.pixel_id
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    for (const pixelId of pixelIds) {
-      if (!/^\d+$/.test(pixelId)) continue;
-      const key = { user_id: userId, platform, external_order_id: order.externalOrderId, pixel_id: pixelId };
-      await sendPurchaseOnce(
+    for (const dest of destinations) {
+      if (!dest.accessToken) continue;
+      const key = {
+        user_id: userId,
+        platform,
+        external_order_id: order.externalOrderId,
+        pixel_id: dest.pixelId,
+      };
+      const outcome = await sendPurchaseOnce(
         async () => {
           const { error } = await admin.from("meta_purchase_dispatches").insert({
-            ...key, dashboard_id: resolvedDashboardId, status: "claimed", test_mode: isFunnelTestOrder,
+            ...key,
+            dashboard_id: resolvedDashboardId,
+            status: "claimed",
+            test_mode: isTestOrder,
           });
           if (!error) return "claimed";
           if (error.code === "23505") return "duplicate";
           console.warn("[rrbfy purchase] claim unavailable", error.code);
           return "unavailable";
         },
-        () => fetch(
-          `https://graph.facebook.com/v21.0/${pixelId}/events`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${px.access_token!}` },
-            body: JSON.stringify(body),
-            signal: AbortSignal.timeout(8000),
-          },
-        ),
+        () =>
+          fetch(
+            `https://graph.facebook.com/${META_GRAPH_VERSION}/${dest.pixelId}/events`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${dest.accessToken!}`,
+              },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(8000),
+            },
+          ),
         async (result) => {
-          const { error } = await admin.from("meta_purchase_dispatches")
+          const { error } = await admin
+            .from("meta_purchase_dispatches")
             .update({ ...result, finished_at: new Date().toISOString() })
-            .match(key).eq("status", "claimed");
-          if (error) console.warn("[rrbfy purchase] outcome write failed", error.code);
+            .match(key)
+            .eq("status", "claimed");
+          if (error) {
+            console.warn("[rrbfy purchase] outcome write failed", error.code);
+          }
+          await logPurchaseEventSafe(admin, {
+            user_id: userId,
+            dashboard_id: resolvedDashboardId,
+            pixel_config_id: px.id,
+            pixel_id: dest.pixelId,
+            event_id: `rrbfy_${order.externalOrderId}`,
+            delivery_status:
+              result.status === "sent"
+                ? "accepted"
+                : result.status === "rejected"
+                  ? "rejected"
+                  : "unavailable",
+            is_test: isTestOrder,
+            http_status: result.http_status,
+            events_received: result.events_received,
+            diagnostic_note:
+              selection.reason === "context_match"
+                ? "Contexto de navegação verificado no servidor anexado."
+                : undefined,
+          });
         },
       );
+      if (outcome === "duplicate") {
+        await logPurchaseEventSafe(admin, {
+          user_id: userId,
+          dashboard_id: resolvedDashboardId,
+          pixel_config_id: px.id,
+          pixel_id: dest.pixelId,
+          event_id: `rrbfy_${order.externalOrderId}`,
+          delivery_status: "duplicate",
+          is_test: isTestOrder,
+          diagnostic_note: "Purchase já processado anteriormente (idempotência).",
+        });
+      }
     }
   }
 }

@@ -185,6 +185,8 @@ export function pickBestTrackingString(
   return bestCandidate;
 }
 
+const CTX_TOKEN_RE = /rctx_[a-f0-9]{16,32}/i;
+
 /** Returns the 8-char test id from any value containing `rrbfy_test_<id>`. */
 export function extractTestShortId(...values: Array<string | null | undefined>): string | null {
   for (const value of values) {
@@ -193,4 +195,26 @@ export function extractTestShortId(...values: Array<string | null | undefined>):
     if (match) return match[1].toLowerCase();
   }
   return null;
+}
+
+/** Extracts the opaque server-side attribution context token (`rctx_<hex>`) if present. */
+export function extractAttributionContextToken(
+  ...values: Array<string | null | undefined>
+): string | null {
+  for (const value of values) {
+    if (!value) continue;
+    const match = CTX_TOKEN_RE.exec(value);
+    if (match) return match[0].toLowerCase();
+  }
+  return null;
+}
+
+/** Removes any embedded `rctx_<hex>` token from a `src` string before using it as a fallback UTM. */
+export function stripAttributionContextToken(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/~?rctx_[a-f0-9]{16,32}/gi, "")
+    .replace(/^~+|~+$/g, "")
+    .trim();
+  return cleaned || null;
 }
