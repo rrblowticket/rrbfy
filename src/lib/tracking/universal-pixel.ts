@@ -803,15 +803,24 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       var json=JSON.stringify(payload);
       if(typeof fetch==='function'){
         try{
+          // The isolated same-origin Preview requires its existing Vercel auth cookie.
+          // Never attach cookies to cross-origin collectors or ordinary production events.
+          var sameOriginTest=false;
+          try{
+            sameOriginTest=Boolean(testSession && new URL(CFG.endpoint).origin===window.location.origin);
+          }catch(_e){}
           fetch(CFG.endpoint,{
             method:'POST',
             mode:'cors',
-            credentials:'omit',
+            credentials:sameOriginTest?'same-origin':'omit',
+            // Send only the origin, never the temporary session query string.
+            referrerPolicy:'origin',
             keepalive:true,
             headers:{'Content-Type':'application/json'},
             body:json
           }).then(function(r){
             if(!r) return;
+            if(CFG._debug && typeof r.status==='number' && r.status>=400) warn('capi_http_'+r.status);
             return (typeof r.json==='function'?r.json():Promise.resolve(null)).then(function(data){
               if(data&&(data.error==='invalid_test_session'||data.sessionStatus==='expired'||data.sessionStatus==='ended'||data.sessionStatus==='mismatch'||data.sessionStatus==='not_found')){
                 warn('test_session_cleared');
