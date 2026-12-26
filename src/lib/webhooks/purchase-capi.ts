@@ -9,6 +9,7 @@ export type PurchasePixelCandidate = {
   pixel_id: string;
   access_token: string | null;
   pixel_credentials?: unknown;
+  validated_pixel_ids?: string[] | null;
   product_name: string | null;
   test_event_code: string | null;
   dashboard_id?: string | null;
@@ -164,16 +165,32 @@ export function selectAuthorizedPixelsForOrder(input: {
   return { kind: "none", reason: "no_eligible_pixel" };
 }
 
+export function isPurchaseWithinMetaWindow(
+  occurredAt: string | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!occurredAt) return true;
+  const parsedMs = Date.parse(occurredAt);
+  if (!Number.isFinite(parsedMs)) return true;
+  const ts = Math.floor(parsedMs / 1000);
+  return nowSec - ts <= META_MAX_EVENT_AGE_SEC;
+}
+
+/**
+ * Resolves the genuine purchase event timestamp for Meta CAPI.
+ * NEVER fabricates the current date for an old purchase (> 7 days) just to push it to Meta.
+ * Returns `null` when the purchase is outside Meta's 7-day attribution window.
+ */
 export function resolvePurchaseEventTime(
   occurredAt: string | null | undefined,
   nowSec = Math.floor(Date.now() / 1000),
-): number {
+): number | null {
   if (!occurredAt) return nowSec;
   const parsedMs = Date.parse(occurredAt);
   if (!Number.isFinite(parsedMs)) return nowSec;
   const ts = Math.floor(parsedMs / 1000);
   if (ts > nowSec + 60) return nowSec;
-  if (nowSec - ts > META_MAX_EVENT_AGE_SEC) return nowSec;
+  if (nowSec - ts > META_MAX_EVENT_AGE_SEC) return null;
   return ts;
 }
 
@@ -190,7 +207,12 @@ export function buildPurchaseCapiPayload(input: {
   emailHash?: string;
   verifiedContext?: VerifiedPurchaseContext | null;
   nowSec?: number;
-}): Record<string, unknown> {
+}): Record<string, unknown> | null {
+  const eventTime = resolvePurchaseEventTime(input.order.occurredAt, input.nowSec);
+  if (eventTime === null) {
+    return null;
+  }
+
   const value =
     input.pixel.purchase_value_mode === "commission_only"
       ? input.order.netAmount
@@ -222,7 +244,7 @@ export function buildPurchaseCapiPayload(input: {
 
   const eventData: Record<string, unknown> = {
     event_name: "Purchase",
-    event_time: resolvePurchaseEventTime(input.order.occurredAt, input.nowSec),
+    event_time: eventTime,
     event_id: `rrbfy_${input.order.externalOrderId}`,
     action_source: "website",
     ...(eventSourceUrl ? { event_source_url: eventSourceUrl } : {}),

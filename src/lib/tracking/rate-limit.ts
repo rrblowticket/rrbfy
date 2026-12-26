@@ -76,3 +76,81 @@ export function checkCapiTestRateLimit(
 ): { allowed: boolean; retryAfterSec: number } {
   return capiTestRateLimiter.check(`diag:${userId}`, 15, 60_000, now);
 }
+
+export type DistributedRateLimitOptions = {
+  key: string;
+  limit: number;
+  windowSec: number;
+  rpc?: (
+    key: string,
+    limit: number,
+    windowSec: number,
+  ) => Promise<{ allowed: boolean; retryAfterSec: number } | null>;
+};
+
+export async function checkDistributedRateLimit(
+  opts: DistributedRateLimitOptions,
+  fallbackLimiter: SlidingWindowRateLimiter,
+  now = Date.now(),
+): Promise<{ allowed: boolean; retryAfterSec: number; distributed: boolean }> {
+  if (opts.rpc) {
+    try {
+      const res = await opts.rpc(opts.key, opts.limit, opts.windowSec);
+      if (res) return { ...res, distributed: true };
+    } catch {
+      // Fall back to bounded in-memory limiter if distributed backend is unreachable.
+    }
+  }
+  const local = fallbackLimiter.check(opts.key, opts.limit, opts.windowSec * 1000, now);
+  return { ...local, distributed: false };
+}
+
+async function supabaseRateLimitRpc(
+  key: string,
+  limit: number,
+  windowSec: number,
+): Promise<{ allowed: boolean; retryAfterSec: number } | null> {
+  const { createAdminClient, isAdminConfigured } = await import("@/lib/supabase/admin");
+  if (!isAdminConfigured) return null;
+  const admin = createAdminClient();
+  const { data, error } = await admin.rpc("rrbfy_rate_limit_hit", {
+    p_key: key,
+    p_limit: limit,
+    p_window_sec: windowSec,
+  });
+  if (error || !Array.isArray(data) || data.length === 0) return null;
+  const row = data[0] as { allowed?: boolean; retry_after_sec?: number };
+  return {
+    allowed: Boolean(row.allowed),
+    retryAfterSec: Number(row.retry_after_sec ?? 0),
+  };
+}
+
+export async function checkDistributedWebEventRateLimit(
+  ip: string,
+  configId: string,
+  eventName: string,
+  rpc: DistributedRateLimitOptions["rpc"] = supabaseRateLimitRpc,
+): Promise<{ allowed: boolean; retryAfterSec: number; distributed: boolean }> {
+  const safeIp = ip || "unknown";
+  const minute = await checkDistributedRateLimit(
+    { key: `min:${configId}:${safeIp}`, limit: 40, windowSec: 60, rpc },
+    webEventRateLimiter,
+  );
+  if (!minute.allowed) return minute;
+
+  return checkDistributedRateLimit(
+    { key: `burst:${configId}:${safeIp}:${eventName}`, limit: 8, windowSec: 10, rpc },
+    webEventRateLimiter,
+  );
+}
+
+export async function checkDistributedCapiTestRateLimit(
+  userId: string,
+  rpc: DistributedRateLimitOptions["rpc"] = supabaseRateLimitRpc,
+): Promise<{ allowed: boolean; retryAfterSec: number; distributed: boolean }> {
+  return checkDistributedRateLimit(
+    { key: `diag:${userId}`, limit: 15, windowSec: 60, rpc },
+    capiTestRateLimiter,
+  );
+}

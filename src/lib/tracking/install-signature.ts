@@ -44,14 +44,11 @@ function safeEqualStr(a: string, b: string): boolean {
 }
 
 /**
- * Resolves the server-only HMAC signing secret.
- * Never falls back to a public hardcoded string in production.
+ * Resolves the server-only dedicated HMAC signing secret.
+ * Never falls back to a public hardcoded string or SUPABASE_SERVICE_ROLE_KEY.
  */
 export function getTrackingSigningSecret(): string | null {
-  const raw =
-    process.env.RRBFY_TRACKING_SECRET?.trim() ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    "";
+  const raw = process.env.RRBFY_TRACKING_SECRET?.trim() || "";
   return raw.length >= 16 ? raw : null;
 }
 

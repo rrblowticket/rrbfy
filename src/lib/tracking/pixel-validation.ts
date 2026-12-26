@@ -66,6 +66,7 @@ export type ValidatedPixelInput = {
   purchaseValueMode: (typeof SUPPORTED_PURCHASE_VALUE_MODES)[number];
   hasAccessTokenInput: boolean;
   accessToken: string | null;
+  pixelCredentials: Array<{ pixel_id: string; access_token: string }>;
   clearTestEventCode: boolean;
   isDedicatedTest?: boolean;
 };
@@ -165,6 +166,29 @@ export function validatePixelPayload(
   const rawToken = typeof body.access_token === "string" ? body.access_token.trim() : "";
   const clearTestEventCode = Boolean(body.clear_test_event_code);
 
+  const pixelCredentials: Array<{ pixel_id: string; access_token: string }> = [];
+  if (Array.isArray(body.pixel_credentials)) {
+    const allowedSet = new Set(pixelIds);
+    const seenPid = new Set<string>();
+    for (const item of body.pixel_credentials) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as { pixel_id?: unknown; access_token?: unknown };
+      const pid = typeof rec.pixel_id === "string" ? rec.pixel_id.trim() : "";
+      const tok = typeof rec.access_token === "string" ? rec.access_token.trim() : "";
+      if (!pid || !tok) continue;
+      if (!PIXEL_ID_RE.test(pid) || !allowedSet.has(pid)) {
+        return {
+          ok: false,
+          error: `Credencial individual informada para Pixel ID inválido ou fora desta configuração ("${pid.slice(0, 32)}").`,
+        };
+      }
+      if (!seenPid.has(pid)) {
+        seenPid.add(pid);
+        pixelCredentials.push({ pixel_id: pid, access_token: tok });
+      }
+    }
+  }
+
   const leadEnabled = Boolean(body.lead_enabled);
   const leadRuleValue = String(body.lead_rule_value ?? "").trim() || null;
   const atcEnabled = Boolean(body.atc_enabled);
@@ -196,6 +220,7 @@ export function validatePixelPayload(
       purchaseValueMode: purchaseValueMode as ValidatedPixelInput["purchaseValueMode"],
       hasAccessTokenInput: Boolean(rawToken),
       accessToken: rawToken || null,
+      pixelCredentials,
       clearTestEventCode,
       ...(typeof body.is_dedicated_test === "boolean"
         ? { isDedicatedTest: body.is_dedicated_test }

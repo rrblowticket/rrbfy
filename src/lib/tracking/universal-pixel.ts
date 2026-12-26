@@ -49,6 +49,7 @@ export type UniversalPixelConfig = {
 export type ParsedWebEventPayload = {
   eventName: WebPayloadEvent;
   reportedEventName?: AllowedWebEvent;
+  pixelId?: string;
   eventId: string;
   sourceUrl: string;
   sanitizedSourceUrl: URL;
@@ -124,17 +125,29 @@ export function parsePixelIds(raw: string | null | undefined): string[] {
  * Resolves explicit destinations and credentials for a pixel config.
  * Supports per-pixel credentials in `pixel_credentials` so multiple pixels
  * never silently assume an unrelated token works for every dataset.
+ *
+ * Hardening (Correction 5):
+ * For multi-pixel configs (`ids.length > 1`), the shared `access_token` is ONLY
+ * applied to destinations that were explicitly validated (`validated_pixel_ids`).
+ * Unvalidated extra destinations return `credentialSource: "missing"`.
  */
 export function resolvePixelDestinations(config: {
   pixel_id: string;
   access_token?: string | null;
   pixel_credentials?: unknown;
+  validated_pixel_ids?: string[] | null;
 }): ResolvedPixelDestination[] {
   const ids = parsePixelIds(config.pixel_id);
   const sharedToken =
     typeof config.access_token === "string" && config.access_token.trim()
       ? config.access_token.trim()
       : null;
+
+  const validatedSet = new Set(
+    Array.isArray(config.validated_pixel_ids)
+      ? config.validated_pixel_ids.map((v) => String(v).trim()).filter((v) => PIXEL_ID_RE.test(v))
+      : [],
+  );
 
   const perPixel = new Map<string, string>();
   if (Array.isArray(config.pixel_credentials)) {
@@ -159,7 +172,7 @@ export function resolvePixelDestinations(config: {
         credentialSource: "per_pixel",
       };
     }
-    if (sharedToken && (ids.length === 1 || perPixel.size === 0)) {
+    if (sharedToken && (ids.length === 1 || validatedSet.has(pixelId))) {
       return {
         pixelId,
         accessToken: sharedToken,
@@ -227,6 +240,9 @@ export function parseWebEventPayload(raw: unknown): ParsedWebEventPayload | null
     }
   }
 
+  const rawPixelId = typeof body.pixelId === "string" ? body.pixelId.trim() : "";
+  const pixelId = PIXEL_ID_RE.test(rawPixelId) ? rawPixelId : undefined;
+
   const installToken =
     typeof body.installToken === "string" && body.installToken.trim().length <= 800
       ? body.installToken.trim()
@@ -239,6 +255,7 @@ export function parseWebEventPayload(raw: unknown): ParsedWebEventPayload | null
   return {
     eventName: eventName as WebPayloadEvent,
     ...(reportedEventName ? { reportedEventName } : {}),
+    ...(pixelId ? { pixelId } : {}),
     eventId,
     sourceUrl,
     sanitizedSourceUrl,
@@ -405,6 +422,8 @@ export type BuildUniversalPixelScriptInput = {
   endpoint: string;
   installToken: string | null;
   capiEnabled: boolean;
+  allowedDomains?: string[];
+  requireConsent?: boolean;
   icEnabled: boolean;
   icRuleType: string;
   icTexts: string[];
@@ -421,7 +440,8 @@ export type BuildUniversalPixelScriptInput = {
  * Supports all 3 delivery modes (`browser`, `server`, `both`), `trackSingle` per pixel,
  * shared `event_id` deduplication, real-action Lead/AddToCart rules, duplicate-tag guard,
  * SPA route tracking (ignoring same-URL history.pushState back-guards), dynamic DOM
- * event delegation, fast-redirect keepalive delivery, and zero secret exposure.
+ * event delegation, fast-redirect keepalive delivery, domain validation, consent control,
+ * opaque test session isolation/expiry, and zero secret exposure.
  */
 export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput): string {
   const mode = input.mode;
@@ -438,6 +458,8 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     useBrowser,
     useServer,
     capiEnabled: input.capiEnabled,
+    allowedDomains: Array.isArray(input.allowedDomains) ? input.allowedDomains : [],
+    requireConsent: Boolean(input.requireConsent),
     endpoint: input.endpoint,
     installToken: input.installToken ?? "",
     icEnabled: input.icEnabled && input.icRuleType !== "s2s",
@@ -465,25 +487,98 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       warn('duplicate_script_ignored');
       return;
     }
+
+    // Domain allowlist check for browser execution (Correction 7)
+    var curHost=String((window.location&&window.location.hostname)||'').toLowerCase();
+    function isDomainAuthorized(host,list){
+      if(!host) return false;
+      for(var i=0;i<list.length;i++){
+        var d=String(list[i]||'').toLowerCase().trim();
+        if(!d) continue;
+        if(host===d||host.slice(-(d.length+1))==='.'+d) return true;
+      }
+      return false;
+    }
+    if(CFG.allowedDomains&&CFG.allowedDomains.length>0){
+      if(!isDomainAuthorized(curHost,CFG.allowedDomains)){
+        warn('unauthorized_domain');
+        return;
+      }
+    }else{
+      warn('legacy_no_domain_allowlist');
+    }
+
     window.__rrbfyConfigs[CFG.configId]=true;
 
     var CHECKOUT_RE=new RegExp('(?:${checkoutHostsPattern}|hotmart\\\\.com\\\\/product)','i');
     var TEST_SESSION_KEY='rrbfy_test_session_'+CFG.configId;
-    var CTX_KEY='rrbfy_ctx_token';
+    var TEST_SESSION_TTL_MS=15*60*1000;
+    var CTX_KEY='rrbfy_ctx_'+CFG.configId;
+    var CTX_CAMP_KEY='rrbfy_ctx_camp_'+CFG.configId;
     var urlParams=null;
     try{ urlParams=new URLSearchParams(window.location.search||''); }catch(_e){ urlParams=null; }
 
+    function clearTestSession(){
+      testSession='';
+      testSessionPixelId='';
+      CFG._debug=false;
+      try{ if(typeof sessionStorage!=='undefined') sessionStorage.removeItem(TEST_SESSION_KEY); }catch(_e){}
+    }
+
+    function stripTestParamsFromUrl(){
+      try{
+        if(!window.location||!window.history||typeof window.history.replaceState!=='function') return;
+        var u=new URL(window.location.href);
+        var changed=false;
+        ['rrbfy_ts','rrbfy_ts_for','rrbfy_test_session'].forEach(function(k){
+          if(u.searchParams.has(k)){ u.searchParams.delete(k); changed=true; }
+        });
+        if(changed){
+          window.history.replaceState(null,'',u.pathname+(u.search?u.search:'')+(u.hash||''));
+        }
+      }catch(_e){ warn('strip_test_params_failed'); }
+    }
+
     var testSession='';
+    var testSessionPixelId='';
     try{
-      var qsTest=urlParams?urlParams.get('rrbfy_test_session'):null;
-      if(qsTest){
-        testSession=qsTest;
-        if(typeof sessionStorage!=='undefined') sessionStorage.setItem(TEST_SESSION_KEY,qsTest);
+      var qsTs=urlParams?(urlParams.get('rrbfy_ts')||''):'';
+      var qsTsFor=urlParams?(urlParams.get('rrbfy_ts_for')||''):'';
+      var qsTargetsThis=!qsTsFor||qsTsFor===CFG.configId;
+      if(qsTs && qsTargetsThis){
+        testSession=qsTs.trim();
+        var exp=Date.now()+TEST_SESSION_TTL_MS;
+        if(typeof sessionStorage!=='undefined'){
+          sessionStorage.setItem(TEST_SESSION_KEY,JSON.stringify({key:testSession,exp:exp,configId:CFG.configId,pixelId:''}));
+        }
       }else if(typeof sessionStorage!=='undefined'){
-        testSession=sessionStorage.getItem(TEST_SESSION_KEY)||'';
+        var rawSess=sessionStorage.getItem(TEST_SESSION_KEY);
+        if(rawSess){
+          var parsedSess=null;
+          try{ parsedSess=JSON.parse(rawSess); }catch(_e){ parsedSess=null; }
+          if(parsedSess&&typeof parsedSess.key==='string'&&parsedSess.configId===CFG.configId&&Number(parsedSess.exp)>Date.now()){
+            testSession=parsedSess.key;
+            testSessionPixelId=typeof parsedSess.pixelId==='string'?parsedSess.pixelId:'';
+          }else{
+            sessionStorage.removeItem(TEST_SESSION_KEY);
+          }
+        }
       }
     }catch(_e){ warn('test_session_storage_unavailable'); }
+
+    // Strip opaque test query parameters BEFORE initializing external trackers (Correction 1)
+    if(urlParams&&(urlParams.has('rrbfy_ts')||urlParams.has('rrbfy_ts_for')||urlParams.has('rrbfy_test_session'))){
+      stripTestParamsFromUrl();
+    }
     CFG._debug=Boolean(testSession);
+
+    // Consent handling (Correction 7)
+    var consentGranted=true;
+    if(CFG.requireConsent||window.__rrbfyConsentRequired){
+      consentGranted=window.__rrbfyConsent===true;
+    }else if(window.__rrbfyConsent===false){
+      consentGranted=false;
+    }
 
     function makeUuid(){
       try{
@@ -508,31 +603,58 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     }
 
     function getFbp(){
+      if(!consentGranted) return '';
       var v=readCookie('_fbp');
       return /^fb\\.\\d+\\.\\d+\\.[a-z0-9_.-]{4,128}$/i.test(v)?v:'';
     }
 
     function getFbc(){
-      var v=readCookie('_fbc');
-      if(/^fb\\.\\d+\\.\\d+\\.[a-z0-9_.-]{4,512}$/i.test(v)) return v;
+      if(!consentGranted) return '';
+      var cookieVal=readCookie('_fbc');
+      var validCookie=/^fb\\.\\d+\\.\\d+\\.[a-z0-9_.-]{4,512}$/i.test(cookieVal)?cookieVal:'';
       try{
         var fbclid=urlParams?urlParams.get('fbclid'):'';
         if(fbclid&&/^[a-z0-9_.-]{4,400}$/i.test(fbclid)){
+          // Current URL click ALWAYS takes precedence over a stale _fbc cookie (Correction 3)
+          if(validCookie){
+            var cParts=validCookie.split('.');
+            var cClickId=cParts.length>=4?cParts.slice(3).join('.'):'';
+            if(cClickId===fbclid) return validCookie;
+          }
           return 'fb.1.'+Date.now()+'.'+fbclid;
         }
       }catch(_e){}
-      return '';
+      return validCookie;
+    }
+
+    function currentCampaignSignature(){
+      if(!urlParams) return '';
+      var parts=[];
+      ['utm_source','utm_medium','utm_campaign','utm_content','utm_term','fbclid','gclid'].forEach(function(k){
+        var v=urlParams.get(k);
+        if(v&&v.trim()) parts.push(k+'='+v.trim());
+      });
+      return parts.join('&');
     }
 
     function getContextToken(){
+      if(!consentGranted) return '';
       var tok='';
       try{
-        if(typeof sessionStorage!=='undefined') tok=sessionStorage.getItem(CTX_KEY)||'';
-        if(!tok&&typeof localStorage!=='undefined') tok=localStorage.getItem(CTX_KEY)||'';
-        if(!/^rctx_[a-f0-9]{16,32}$/i.test(tok)){
+        var campSig=currentCampaignSignature();
+        var prevCamp=typeof sessionStorage!=='undefined'?(sessionStorage.getItem(CTX_CAMP_KEY)||''):'';
+        var shouldRotate=Boolean(campSig && campSig!==prevCamp);
+        if(!shouldRotate){
+          if(typeof sessionStorage!=='undefined') tok=sessionStorage.getItem(CTX_KEY)||'';
+          if(!tok&&typeof localStorage!=='undefined') tok=localStorage.getItem(CTX_KEY)||'';
+        }
+        if(shouldRotate||!/^rctx_[a-f0-9]{16,32}$/i.test(tok)){
           var hex=makeUuid().replace(/-/g,'').slice(0,20).toLowerCase();
           tok='rctx_'+hex;
-          if(typeof sessionStorage!=='undefined') sessionStorage.setItem(CTX_KEY,tok);
+          if(typeof sessionStorage!=='undefined'){
+            sessionStorage.setItem(CTX_KEY,tok);
+            if(campSig) sessionStorage.setItem(CTX_CAMP_KEY,campSig);
+          }
           if(typeof localStorage!=='undefined') localStorage.setItem(CTX_KEY,tok);
         }
       }catch(_e){ warn('context_token_unavailable'); return ''; }
@@ -543,14 +665,22 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       try{
         var u=new URL(window.location.href);
         u.hash='';
-        ['email','e-mail','mail','phone','telefone','tel','celular','whatsapp','cpf','cnpj','doc','documento','name','nome','token','access_token','password','senha','rrbfy_test_session'].forEach(function(k){
+        ['email','e-mail','mail','phone','telefone','tel','celular','whatsapp','cpf','cnpj','doc','documento','name','nome','token','access_token','password','senha','rrbfy_test_session','rrbfy_ts','rrbfy_ts_for'].forEach(function(k){
           u.searchParams.delete(k);
         });
         return u.toString();
       }catch(_e){ return String(window.location.href||'').split('#')[0]; }
     }
 
-    if(CFG.useBrowser){
+    function activeBrowserPixelIds(){
+      if(testSession&&testSessionPixelId){
+        return CFG.pixelIds.filter(function(pid){ return pid===testSessionPixelId; });
+      }
+      return CFG.pixelIds;
+    }
+
+    function ensureFbqInit(){
+      if(!CFG.useBrowser||!consentGranted) return;
       if(!window.fbq){
         !function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
         n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;
@@ -560,7 +690,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       }
       try{ window.fbq.disablePushState=true; }catch(_e){}
       window.__rrbfyInitPids=window.__rrbfyInitPids||{};
-      CFG.pixelIds.forEach(function(pid){
+      activeBrowserPixelIds().forEach(function(pid){
         if(!window.__rrbfyInitPids[pid]){
           window.__rrbfyInitPids[pid]=true;
           window.fbq('init',pid);
@@ -568,7 +698,9 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       });
     }
 
-    function postEvent(payload){
+    ensureFbqInit();
+
+    function postEvent(payload, allowFallbackRetry){
       var json=JSON.stringify(payload);
       if(typeof fetch==='function'){
         try{
@@ -580,8 +712,33 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
             headers:{'Content-Type':'application/json'},
             body:json
           }).then(function(r){
-            if(!r||typeof r.json!=='function') return;
-            return r.json().then(function(data){ info(payload.eventName,payload.eventId,data&&data.status); });
+            if(!r) return;
+            return (typeof r.json==='function'?r.json():Promise.resolve(null)).then(function(data){
+              if(data&&data.sessionPixelId&&testSession&&!testSessionPixelId){
+                testSessionPixelId=String(data.sessionPixelId);
+                try{
+                  if(typeof sessionStorage!=='undefined'){
+                    var raw=sessionStorage.getItem(TEST_SESSION_KEY);
+                    if(raw){
+                      var p=JSON.parse(raw);
+                      p.pixelId=testSessionPixelId;
+                      sessionStorage.setItem(TEST_SESSION_KEY,JSON.stringify(p));
+                    }
+                  }
+                }catch(_e){}
+              }
+              if(data&&(data.error==='invalid_test_session'||data.sessionStatus==='expired'||data.sessionStatus==='ended'||data.sessionStatus==='mismatch')){
+                warn('test_session_cleared');
+                clearTestSession();
+                if(allowFallbackRetry&&CFG.useServer&&CFG.capiEnabled&&payload.testSession){
+                  var clean={};
+                  Object.keys(payload).forEach(function(k){ if(k!=='testSession') clean[k]=payload[k]; });
+                  postEvent(clean,false);
+                }
+                return;
+              }
+              info(payload.eventName,payload.eventId,data&&data.status);
+            });
           }).catch(function(){ warn('capi_transport_failed'); });
           return;
         }catch(_e){ warn('fetch_unavailable'); }
@@ -603,6 +760,20 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       return true;
     }
 
+    function checkSessionExpiryBeforeEmit(){
+      if(!testSession) return;
+      try{
+        if(typeof sessionStorage!=='undefined'){
+          var raw=sessionStorage.getItem(TEST_SESSION_KEY);
+          if(!raw){ clearTestSession(); return; }
+          var p=JSON.parse(raw);
+          if(!p||Number(p.exp)<=Date.now()||p.configId!==CFG.configId){
+            clearTestSession();
+          }
+        }
+      }catch(_e){ clearTestSession(); }
+    }
+
     function emit(eventName,actionKey,cooldownMs){
       if(eventName==='Purchase'){
         warn('purchase_blocked_on_browser');
@@ -612,6 +783,11 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
         warn('unsupported_event');
         return null;
       }
+      if(!consentGranted){
+        warn('consent_required');
+        return null;
+      }
+      checkSessionExpiryBeforeEmit();
       if(!canFire(actionKey||eventName,cooldownMs===undefined?4000:cooldownMs)) return null;
 
       var eventId='rrbfy_web_'+makeUuid();
@@ -619,11 +795,27 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       var fbp=getFbp();
       var fbc=getFbc();
       var ctxTok=getContextToken();
+      var targetBrowserPids=activeBrowserPixelIds();
 
       if(CFG.useBrowser&&window.fbq){
-        CFG.pixelIds.forEach(function(pid){
-          try{ window.fbq('trackSingle',pid,eventName,{},{eventID:eventId}); }
-          catch(_e){ warn('fbq_track_failed'); }
+        targetBrowserPids.forEach(function(pid){
+          var fired=false;
+          try{
+            window.fbq('trackSingle',pid,eventName,{},{eventID:eventId});
+            fired=true;
+          }catch(_e){ warn('fbq_track_failed'); }
+          // Report independent browser telemetry ONLY when trackSingle actually executed in a test session
+          if(fired&&testSession){
+            postEvent({
+              eventName:'BrowserTelemetry',
+              reportedEventName:eventName,
+              pixelId:pid,
+              eventId:eventId,
+              sourceUrl:href,
+              contextToken:ctxTok||undefined,
+              testSession:testSession
+            },false);
+          }
         });
       }
 
@@ -637,17 +829,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
           contextToken:ctxTok||undefined,
           installToken:CFG.installToken||undefined,
           testSession:testSession||undefined
-        });
-      }else if(CFG.useBrowser&&!CFG.useServer&&testSession){
-        // Telemetry-only in browser-only test sessions: server never forwards to Meta CAPI.
-        postEvent({
-          eventName:'BrowserTelemetry',
-          reportedEventName:eventName,
-          eventId:eventId,
-          sourceUrl:href,
-          contextToken:ctxTok||undefined,
-          testSession:testSession
-        });
+        },true);
       }else if(CFG.useServer&&!CFG.capiEnabled&&!testSession){
         warn('capi_domain_not_configured');
       }
@@ -662,11 +844,22 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
         sourceUrl:sanitizedHref(),
         contextToken:getContextToken()||undefined,
         testSession:testSession
-      });
+      },false);
     }
 
-    // Expose safe programmatic API for custom buttons/forms/downsell JS redirects
+    // Expose safe programmatic API for custom buttons/forms/downsell JS redirects, consent and test cleanup
     window.RRBFY=window.RRBFY||{};
+    window.RRBFY.setConsent=function(granted){
+      consentGranted=Boolean(granted);
+      window.__rrbfyConsent=consentGranted;
+      if(consentGranted){
+        ensureFbqInit();
+        emit('PageView','pv:consent:'+((window.location.pathname||'/')+(window.location.search||'')),2000);
+      }
+    };
+    window.RRBFY.endTestSession=function(){
+      clearTestSession();
+    };
     window.RRBFY.track=function(name,opts){
       if(name==='Purchase'){
         warn('purchase_blocked_on_browser');

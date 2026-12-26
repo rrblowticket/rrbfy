@@ -63,8 +63,19 @@ export const UTM_SCRIPT = `(function(){
     if(!val) return true;
     if(explicitIncoming && val===explicitIncoming) return false;
     return val.indexOf('|')===-1 &&
+      val.indexOf('hQwK21wXxR')===-1 &&
       !/^(?:fb|ig|meta)[-_]\\d{10,}$/i.test(val) &&
       !/utm_(?:source|campaign)=/i.test(val);
+  }
+
+  function hasExplicitTrackingValue(val){
+    if(!val||typeof val!=='string') return false;
+    var s=val.trim();
+    if(!s) return false;
+    return s.indexOf('|')!==-1 ||
+      s.indexOf('hQwK21wXxR')!==-1 ||
+      /^(?:fb|ig|meta)[-_]\\d{10,}$/i.test(s) ||
+      /utm_(?:source|campaign)=/i.test(s);
   }
 
   function makeUuid(){
@@ -93,8 +104,13 @@ export const UTM_SCRIPT = `(function(){
 
   function writeFbcFromClick(fbclid){
     if(!fbclid||!/^[a-z0-9_.-]{4,400}$/i.test(fbclid)) return;
-    if(readCookie('_fbc')) return;
     try{
+      var existing=readCookie('_fbc');
+      if(existing){
+        var parts=existing.split('.');
+        var existingClickId=parts.length>=4?parts.slice(3).join('.'):'';
+        if(existingClickId===fbclid) return;
+      }
       var val='fb.1.'+Date.now()+'.'+fbclid;
       var secure=(window.location&&window.location.protocol==='https:')?'; Secure':'';
       if(typeof document!=='undefined'){
@@ -103,21 +119,43 @@ export const UTM_SCRIPT = `(function(){
     }catch(_e){ warn('fbc_cookie_write_failed'); }
   }
 
-  function getOrCreateContextToken(){
+  function resolveScopedCtxKey(){
+    try{
+      var cfgMap=window&&window.__rrbfyConfigs;
+      if(cfgMap&&typeof cfgMap==='object'){
+        var ids=Object.keys(cfgMap);
+        if(ids.length===1) return 'rrbfy_ctx_'+ids[0];
+      }
+    }catch(_e){}
+    return CTX_KEY;
+  }
+
+  function createFreshContextToken(key){
+    var tok='rctx_'+makeUuid().replace(/-/g,'').slice(0,20).toLowerCase();
+    try{
+      if(typeof sessionStorage!=='undefined') sessionStorage.setItem(key,tok);
+      if(typeof localStorage!=='undefined') localStorage.setItem(key,tok);
+    }catch(_e){ return ''; }
+    return tok;
+  }
+
+  function getOrCreateContextToken(rotate){
+    var key=resolveScopedCtxKey();
     var tok='';
     try{
-      if(typeof sessionStorage!=='undefined') tok=sessionStorage.getItem(CTX_KEY)||'';
-      if(!tok&&typeof localStorage!=='undefined') tok=localStorage.getItem(CTX_KEY)||'';
+      if(rotate) return createFreshContextToken(key);
+      if(typeof sessionStorage!=='undefined') tok=sessionStorage.getItem(key)||'';
+      if(!tok&&typeof localStorage!=='undefined') tok=localStorage.getItem(key)||'';
       if(!/^rctx_[a-f0-9]{16,32}$/i.test(tok)){
-        tok='rctx_'+makeUuid().replace(/-/g,'').slice(0,20).toLowerCase();
-        if(typeof sessionStorage!=='undefined') sessionStorage.setItem(CTX_KEY,tok);
-        if(typeof localStorage!=='undefined') localStorage.setItem(CTX_KEY,tok);
+        return createFreshContextToken(key);
       }
     }catch(_e){ return ''; }
     return /^rctx_[a-f0-9]{16,32}$/i.test(tok)?tok:'';
   }
 
   try{
+    var consentRequired=Boolean(window.__rrbfyConsentRequired);
+    var consentGranted=window.__rrbfyConsent!==false && !consentRequired;
     var now=Date.now();
     var origin=(window.location&&window.location.origin)||'';
     var params=new URLSearchParams((window.location&&window.location.search)||'');
@@ -134,7 +172,7 @@ export const UTM_SCRIPT = `(function(){
       }
     });
 
-    if(incoming.fbclid) writeFbcFromClick(incoming.fbclid);
+    if(incoming.fbclid && consentGranted) writeFbcFromClick(incoming.fbclid);
 
     var state=null;
     try{
@@ -164,7 +202,7 @@ export const UTM_SCRIPT = `(function(){
         localStorage.setItem(LEGACY_KEY,JSON.stringify(fresh));
       }catch(_e){ warn('storage_write_failed'); }
     }else if(Object.keys(incoming).length>0&&state.lastTouch){
-      // Only non-campaign tracking tokens (src/sck/xcod) came in; fill only missing non-campaign keys.
+      // Only non-campaign tracking tokens (src/sck/xcod) came in; update explicit non-campaign keys.
       ['sck','xcod','src'].forEach(function(k){
         if(incoming[k]) state.lastTouch[k]=incoming[k];
       });
@@ -180,7 +218,7 @@ export const UTM_SCRIPT = `(function(){
     var keysToApply=Object.keys(saved);
     var hasUtm=Boolean(saved.utm_source||saved.utm_campaign||saved.utm_medium||saved.utm_content||saved.utm_term);
     var sckVal=hasUtm?[saved.utm_source||'',saved.utm_campaign||'',saved.utm_medium||'',saved.utm_content||'',saved.utm_term||''].join('|'):'';
-    var ctxToken=getOrCreateContextToken();
+    var ctxToken=consentGranted?getOrCreateContextToken(hasIncomingCampaign):'';
 
     function shouldPropagateToUrl(u, forceOptIn){
       if(!u) return false;
@@ -208,22 +246,33 @@ export const UTM_SCRIPT = `(function(){
           if(!u.searchParams.has(k)&&saved[k]) u.searchParams.set(k,saved[k]);
         });
 
-        // Handle sck & xcod cleanly while preserving any local CTA identifier in src
+        // Handle sck & xcod cleanly: ALWAYS preserve explicit valid incoming XCOD/SCK verbatim!
         var curSck=u.searchParams.get('sck')||'';
         var curXcod=u.searchParams.get('xcod')||'';
         var curSrc=u.searchParams.get('src')||'';
+        var explicitSavedSck=hasExplicitTrackingValue(saved.sck)?saved.sck:'';
+        var explicitSavedXcod=hasExplicitTrackingValue(saved.xcod)?saved.xcod:'';
 
-        if(hasUtm){
-          if(isPlaceholderTracking(curSck,saved.sck)){
+        if(isPlaceholderTracking(curSck,explicitSavedSck)){
+          if(explicitSavedSck){
+            if(curSck&&!curSrc) curSrc=curSck;
+            u.searchParams.set('sck',explicitSavedSck);
+          }else if(hasUtm){
             if(curSck&&!curSrc) curSrc=curSck;
             u.searchParams.set('sck',sckVal);
+          }else if(saved.sck&&!curSck){
+            u.searchParams.set('sck',saved.sck);
           }
-          if(isPlaceholderTracking(curXcod,saved.xcod)){
+        }
+
+        if(isPlaceholderTracking(curXcod,explicitSavedXcod)){
+          if(explicitSavedXcod){
+            u.searchParams.set('xcod',explicitSavedXcod);
+          }else if(hasUtm){
             u.searchParams.set('xcod',sckVal);
+          }else if(saved.xcod&&!curXcod){
+            u.searchParams.set('xcod',saved.xcod);
           }
-        }else{
-          if(saved.sck&&!curSck) u.searchParams.set('sck',saved.sck);
-          if(saved.xcod&&!curXcod) u.searchParams.set('xcod',saved.xcod);
         }
 
         // Preserve original src / local placeholder verbatim (never mutate an existing src value!)
