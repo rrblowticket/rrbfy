@@ -263,13 +263,13 @@ test("Correção 1: Script remove rrbfy_ts da URL antes do fbq('init'), limpa se
   assert.equal(currentHref.includes("rrbfy_ts"), false);
 
   vm.runInContext(scriptB, ctx);
-  assert.equal(sessionStorage.getItem("rrbfy_test_session_cfg-B"), null);
-
   await new Promise((r) => setTimeout(r, 20));
   const cfgAPv = fetched.find((e) => e.eventName === "PageView" && e.testSession);
   assert.ok(cfgAPv, "cfg-A deve enviar PageView com sessão de teste após resolução do servidor");
   const cfgBCalls = fetched.filter((e) => e.testSession === "expired_key");
   assert.equal(cfgBCalls.length, 0, "cfg-B não deve enviar sessão expirada");
+  const cfgBProdCalls = fetched.filter((e) => !e.testSession);
+  assert.equal(cfgBProdCalls.length, 0, "cfg-B não deve disparar produção durante sessão isolada de cfg-A");
 });
 
 test("Correção 2: Contexto unificado rrbfy_ctx_v3 compartilhado na mesma visita e isolado por configuração no banco", () => {

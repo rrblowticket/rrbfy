@@ -363,3 +363,106 @@ test("Bloqueio 4: revogação de consentimento remove rrbfy_ctx, fbclid e src=rc
   assert.equal(cleanedDirect.searchParams.has("rrbfy_ctx"), false);
   assert.equal(cleanedDirect.searchParams.has("fbclid"), false);
 });
+
+test("Homologação: estado compartilhado de sessão bloqueia outro pixel nas DUAS ordens de carregamento e na restauração", async () => {
+  const mkEnv = (search: string, preseed?: Record<string, string>) => {
+    let href = `https://loja.vercel.app/${search}`;
+    let curSearch = search;
+    const sessionStorage = makeMemoryStorage();
+    if (preseed) {
+      for (const [k, v] of Object.entries(preseed)) sessionStorage.setItem(k, v);
+    }
+    const fbqCalls: unknown[][] = [];
+    const fetched: Array<{ body: Record<string, unknown> }> = [];
+    const win: Record<string, unknown> = {
+      location: {
+        get href() {
+          return href;
+        },
+        hostname: "loja.vercel.app",
+        pathname: "/",
+        get search() {
+          return curSearch;
+        },
+        origin: "https://loja.vercel.app",
+        protocol: "https:",
+      },
+      history: {
+        replaceState: (_s: unknown, _t: string, nextUrl: string) => {
+          href = `https://loja.vercel.app${nextUrl}`;
+          curSearch = nextUrl.includes("?") ? `?${nextUrl.split("?")[1]}` : "";
+        },
+      },
+      fbq: (...args: unknown[]) => fbqCalls.push(args),
+      addEventListener: () => {},
+    };
+    const ctx = vm.createContext({
+      window: win,
+      document: makeFakeDocument(),
+      sessionStorage,
+      localStorage: makeMemoryStorage(),
+      history: win.history,
+      URL,
+      URLSearchParams,
+      fetch: (_u: string, init?: { body?: string }) => {
+        const b = JSON.parse(init?.body ?? "{}") as Record<string, unknown>;
+        fetched.push({ body: b });
+        return Promise.resolve({
+          json: () => Promise.resolve({ ok: true, status: "accepted", sessionPixelId: "2222222222" }),
+        });
+      },
+      console: { warn: () => {}, info: () => {} },
+    });
+    return { ctx, fbqCalls, fetched, getHref: () => href };
+  };
+
+  const tsSearch = "?rrbfy_ts=rrbfy_ts_1234567890abcdef1234567890abcdef12345678&rrbfy_ts_for=cfg-target";
+
+  // Ordem 1: Script ALVO carrega primeiro (remove params da URL) -> outro script carrega depois
+  const envTargetFirst = mkEnv(tsSearch);
+  vm.runInContext(makePixelScript("cfg-target", ["2222222222"]), envTargetFirst.ctx);
+  assert.equal(envTargetFirst.getHref().includes("rrbfy_ts="), false);
+  vm.runInContext(makePixelScript("cfg-other", ["9999999999"]), envTargetFirst.ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    envTargetFirst.fbqCalls.some((c) => c[1] === "9999999999"),
+    false,
+    "Outro pixel não pode disparar mesmo após o script alvo remover rrbfy_ts da URL",
+  );
+  assert.equal(
+    envTargetFirst.fbqCalls.some((c) => c[0] === "trackSingle" && c[1] === "2222222222" && c[2] === "PageView"),
+    true,
+  );
+
+  // Ordem 2: Outro script carrega primeiro -> Script ALVO carrega depois
+  const envOtherFirst = mkEnv(tsSearch);
+  vm.runInContext(makePixelScript("cfg-other", ["9999999999"]), envOtherFirst.ctx);
+  assert.equal(envOtherFirst.getHref().includes("rrbfy_ts="), true);
+  vm.runInContext(makePixelScript("cfg-target", ["2222222222"]), envOtherFirst.ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(envOtherFirst.fbqCalls.some((c) => c[1] === "9999999999"), false);
+  assert.equal(
+    envOtherFirst.fbqCalls.some((c) => c[0] === "trackSingle" && c[1] === "2222222222" && c[2] === "PageView"),
+    true,
+  );
+
+  // Restauração da sessão (reload sem query params) - outro script antes e depois
+  const exp = Date.now() + 60_000;
+  const restored = mkEnv("", {
+    rrbfy_test_session_owner: JSON.stringify({ configId: "cfg-target", exp }),
+    "rrbfy_test_session_cfg-target": JSON.stringify({
+      key: "rrbfy_ts_1234567890abcdef1234567890abcdef12345678",
+      exp,
+      configId: "cfg-target",
+      pixelId: "2222222222",
+    }),
+  });
+  vm.runInContext(makePixelScript("cfg-other", ["9999999999"]), restored.ctx);
+  vm.runInContext(makePixelScript("cfg-target", ["2222222222"]), restored.ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(restored.fbqCalls.some((c) => c[1] === "9999999999"), false);
+  assert.equal(
+    restored.fbqCalls.some((c) => c[0] === "trackSingle" && c[1] === "2222222222" && c[2] === "PageView"),
+    true,
+  );
+});

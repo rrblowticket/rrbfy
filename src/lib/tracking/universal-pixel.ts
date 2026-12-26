@@ -512,11 +512,41 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
 
     var CHECKOUT_RE=new RegExp('(?:${checkoutHostsPattern}|hotmart\\\\.com\\\\/product)','i');
     var TEST_SESSION_KEY='rrbfy_test_session_'+CFG.configId;
+    var TEST_SESSION_OWNER_KEY='rrbfy_test_session_owner';
     var TEST_SESSION_TTL_MS=15*60*1000;
     var CTX_KEY='rrbfy_ctx_v3';
     var CTX_CAMP_KEY='rrbfy_ctx_camp_v3';
     var urlParams=null;
     try{ urlParams=new URLSearchParams(window.location.search||''); }catch(_e){ urlParams=null; }
+
+    function readSharedTestOwner(){
+      try{
+        if(window.__rrbfyTestSessionOwner && typeof window.__rrbfyTestSessionOwner==='string'){
+          return window.__rrbfyTestSessionOwner;
+        }
+        if(typeof sessionStorage!=='undefined'){
+          var rawOwn=sessionStorage.getItem(TEST_SESSION_OWNER_KEY);
+          if(rawOwn){
+            var parsedOwn=JSON.parse(rawOwn);
+            if(parsedOwn && typeof parsedOwn.configId==='string' && Number(parsedOwn.exp)>Date.now()){
+              window.__rrbfyTestSessionOwner=parsedOwn.configId;
+              return parsedOwn.configId;
+            }
+            sessionStorage.removeItem(TEST_SESSION_OWNER_KEY);
+          }
+        }
+      }catch(_e){}
+      return '';
+    }
+
+    function writeSharedTestOwner(ownerId,exp){
+      window.__rrbfyTestSessionOwner=ownerId;
+      try{
+        if(typeof sessionStorage!=='undefined'){
+          sessionStorage.setItem(TEST_SESSION_OWNER_KEY,JSON.stringify({configId:ownerId,exp:exp}));
+        }
+      }catch(_e){}
+    }
 
     function clearTestSession(blockProductionOnThisPage){
       testSession='';
@@ -525,7 +555,21 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       pendingTestEvents=[];
       if(blockProductionOnThisPage) testSessionBlocked=true;
       CFG._debug=false;
-      try{ if(typeof sessionStorage!=='undefined') sessionStorage.removeItem(TEST_SESSION_KEY); }catch(_e){}
+      try{
+        if(typeof sessionStorage!=='undefined'){
+          sessionStorage.removeItem(TEST_SESSION_KEY);
+          var rawOwn=sessionStorage.getItem(TEST_SESSION_OWNER_KEY);
+          if(rawOwn){
+            var parsedOwn=JSON.parse(rawOwn);
+            if(!parsedOwn || parsedOwn.configId===CFG.configId){
+              sessionStorage.removeItem(TEST_SESSION_OWNER_KEY);
+            }
+          }
+        }
+      }catch(_e){}
+      if(window.__rrbfyTestSessionOwner===CFG.configId && !blockProductionOnThisPage){
+        window.__rrbfyTestSessionOwner='';
+      }
     }
 
     function stripTestParamsFromUrl(){
@@ -549,9 +593,18 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     var pendingTestEvents=[];
     var qsTs=urlParams?(urlParams.get('rrbfy_ts')||''):'';
     var qsTsFor=urlParams?(urlParams.get('rrbfy_ts_for')||''):'';
-    var qsTargetsAnother=Boolean(qsTs && qsTsFor && qsTsFor!==CFG.configId);
+    var sharedOwner=readSharedTestOwner();
+    var qsTargetsAnother=Boolean(
+      (qsTs && qsTsFor && qsTsFor!==CFG.configId) ||
+      (sharedOwner && sharedOwner!==CFG.configId)
+    );
 
-    // If an isolated test session targeting ANOTHER script is active on this page,
+    if(qsTs && qsTsFor && qsTsFor!==CFG.configId){
+      writeSharedTestOwner(qsTsFor,Date.now()+TEST_SESSION_TTL_MS);
+    }
+
+    // If an isolated test session targeting ANOTHER script is active on this page
+    // (detected via URL params, shared window state, or sessionStorage owner),
     // suppress all production tracking from this unrelated script!
     if(qsTargetsAnother){
       warn('suppressed_by_other_test_session');
@@ -563,6 +616,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
         testSessionPixelId='';
         testSessionReady=false; // MUST resolve authoritative sessionPixelId on server BEFORE any fbq init or PageView!
         var exp=Date.now()+TEST_SESSION_TTL_MS;
+        writeSharedTestOwner(CFG.configId,exp);
         if(typeof sessionStorage!=='undefined'){
           sessionStorage.setItem(TEST_SESSION_KEY,JSON.stringify({key:testSession,exp:exp,configId:CFG.configId,pixelId:''}));
         }
@@ -574,12 +628,14 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
           if(parsedSess&&typeof parsedSess.key==='string'&&parsedSess.configId===CFG.configId&&Number(parsedSess.exp)>Date.now()){
             testSession=parsedSess.key;
             testSessionPixelId=typeof parsedSess.pixelId==='string'?parsedSess.pixelId:'';
+            writeSharedTestOwner(CFG.configId,Number(parsedSess.exp));
             // ALWAYS revalidate restored sessions with the server before any fbq init or dispatch!
             testSessionReady=false;
           }else{
             sessionStorage.removeItem(TEST_SESSION_KEY);
             // Expired session in this tab: block accidental production firing on this test page load.
             testSessionBlocked=true;
+            writeSharedTestOwner(CFG.configId,Date.now()+TEST_SESSION_TTL_MS);
           }
         }
       }
