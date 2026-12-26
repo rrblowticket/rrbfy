@@ -9,7 +9,9 @@ import { verifiedCheckoutTestContext } from "@/lib/tracking/checkout-test-contex
 import {
   buildPurchaseCapiPayload,
   isFunnelTestOrder as detectFunnelTestOrder,
+  resolveAttributionContextForOrder,
   selectAuthorizedPixelsForOrder,
+  type AttributionContextRow,
   type PurchasePixelCandidate,
   type VerifiedPurchaseContext,
 } from "@/lib/webhooks/purchase-capi";
@@ -160,22 +162,45 @@ async function dispatchMetaCapi(
     const ctxToken = extractAttributionContextToken(order.contextToken, order.sck, order.xcod, order.utmSource);
     if (ctxToken) {
       try {
-        const { data: ctxRow } = await admin
+        const { data: ctxRows } = await admin
           .from("tracking_attribution_contexts")
-          .select("pixel_config_id,source_url,fbp,fbc,client_ip_address,client_user_agent,expires_at")
+          .select("pixel_config_id,source_url,fbp,fbc,client_ip_address,client_user_agent,expires_at,updated_at")
           .eq("user_id", userId)
           .eq("dashboard_id", resolvedDashboardId)
           .eq("context_token", ctxToken)
-          .maybeSingle();
-        if (ctxRow && (!ctxRow.expires_at || Date.parse(String(ctxRow.expires_at)) > Date.now())) {
-          verifiedContextPixelConfigId = String(ctxRow.pixel_config_id ?? "") || null;
-          verifiedContext = {
-            source_url: String(ctxRow.source_url ?? ""),
-            user_agent: (ctxRow.client_user_agent as string | null) ?? null,
-            client_ip_address: (ctxRow.client_ip_address as string | null) ?? null,
-            fbp: (ctxRow.fbp as string | null) ?? null,
-            fbc: (ctxRow.fbc as string | null) ?? null,
-          };
+          .order("updated_at", { ascending: false })
+          .limit(20);
+        const ctxResolution = resolveAttributionContextForOrder({
+          rows: Array.isArray(ctxRows) ? (ctxRows as AttributionContextRow[]) : [],
+          pixels,
+          orderProductName: order.productName,
+          resolvedDashboardId,
+        });
+        if (ctxResolution.kind === "ambiguous") {
+          console.warn("[rrbfy purchase] ambiguous_shared_context", {
+            dashboardId: resolvedDashboardId,
+            orderId: order.externalOrderId,
+            candidateCount: ctxResolution.candidates.length,
+          });
+          for (const c of ctxResolution.candidates) {
+            const firstId = c.pixel_id.split(",")[0]?.trim() || "unknown";
+            await logPurchaseEventSafe(admin, {
+              user_id: userId,
+              dashboard_id: resolvedDashboardId,
+              pixel_config_id: c.id,
+              pixel_id: firstId,
+              event_id: `rrbfy_${order.externalOrderId}`,
+              delivery_status: "ambiguous_blocked",
+              is_test: false,
+              diagnostic_note:
+                "Envio bloqueado: múltiplos pixels ativos compartilham este contexto de atribuição sem diferenciação de produto.",
+            });
+          }
+          return;
+        }
+        if (ctxResolution.kind === "resolved") {
+          verifiedContextPixelConfigId = ctxResolution.pixelConfigId;
+          verifiedContext = ctxResolution.context;
         }
       } catch {
         // Graceful when migration 013 is not yet applied.

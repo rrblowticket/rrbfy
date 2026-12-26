@@ -602,5 +602,5 @@ test("Correções 4, 5 e 6: verificação estática de migration 014, proteção
 
   const integrationsRoute = readFileSync("src/app/api/integrations/route.ts", "utf8");
   assert.match(integrationsRoute, /action === "set_dedicated_test"/);
-  assert.match(integrationsRoute, /savePixelSecrets/);
+  assert.match(integrationsRoute, /rrbfy_create_pixel_atomic/);
 });

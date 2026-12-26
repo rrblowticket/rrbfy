@@ -518,11 +518,12 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     var urlParams=null;
     try{ urlParams=new URLSearchParams(window.location.search||''); }catch(_e){ urlParams=null; }
 
-    function clearTestSession(){
+    function clearTestSession(blockProductionOnThisPage){
       testSession='';
       testSessionPixelId='';
-      testSessionReady=true;
+      testSessionReady=false;
       pendingTestEvents=[];
+      if(blockProductionOnThisPage) testSessionBlocked=true;
       CFG._debug=false;
       try{ if(typeof sessionStorage!=='undefined') sessionStorage.removeItem(TEST_SESSION_KEY); }catch(_e){}
     }
@@ -544,10 +545,17 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     var testSession='';
     var testSessionPixelId='';
     var testSessionReady=true;
+    var testSessionBlocked=false;
     var pendingTestEvents=[];
     var qsTs=urlParams?(urlParams.get('rrbfy_ts')||''):'';
     var qsTsFor=urlParams?(urlParams.get('rrbfy_ts_for')||''):'';
     var qsTargetsAnother=Boolean(qsTs && qsTsFor && qsTsFor!==CFG.configId);
+
+    // If an isolated test session targeting ANOTHER script is active on this page,
+    // suppress all production tracking from this unrelated script!
+    if(qsTargetsAnother){
+      warn('suppressed_by_other_test_session');
+    }
 
     try{
       if(qsTs && !qsTargetsAnother){
@@ -558,7 +566,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
         if(typeof sessionStorage!=='undefined'){
           sessionStorage.setItem(TEST_SESSION_KEY,JSON.stringify({key:testSession,exp:exp,configId:CFG.configId,pixelId:''}));
         }
-      }else if(typeof sessionStorage!=='undefined'){
+      }else if(!qsTargetsAnother && typeof sessionStorage!=='undefined'){
         var rawSess=sessionStorage.getItem(TEST_SESSION_KEY);
         if(rawSess){
           var parsedSess=null;
@@ -566,9 +574,12 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
           if(parsedSess&&typeof parsedSess.key==='string'&&parsedSess.configId===CFG.configId&&Number(parsedSess.exp)>Date.now()){
             testSession=parsedSess.key;
             testSessionPixelId=typeof parsedSess.pixelId==='string'?parsedSess.pixelId:'';
-            testSessionReady=Boolean(testSessionPixelId);
+            // ALWAYS revalidate restored sessions with the server before any fbq init or dispatch!
+            testSessionReady=false;
           }else{
             sessionStorage.removeItem(TEST_SESSION_KEY);
+            // Expired session in this tab: block accidental production firing on this test page load.
+            testSessionBlocked=true;
           }
         }
       }
@@ -714,12 +725,16 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       });
     }
 
-    if(!testSession||testSessionReady){
+    if(!qsTargetsAnother && !testSessionBlocked && (!testSession||testSessionReady)){
       ensureFbqInit();
     }
 
     function flushPendingTestEvents(){
-      if(!testSession||!testSessionReady||!testSessionPixelId) return;
+      if(!consentGranted){
+        pendingTestEvents=[];
+        return;
+      }
+      if(!testSession||!testSessionReady||!testSessionPixelId||testSessionBlocked) return;
       ensureFbqInit();
       var queue=pendingTestEvents.slice();
       pendingTestEvents=[];
@@ -744,15 +759,15 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
             return (typeof r.json==='function'?r.json():Promise.resolve(null)).then(function(data){
               if(data&&(data.error==='invalid_test_session'||data.sessionStatus==='expired'||data.sessionStatus==='ended'||data.sessionStatus==='mismatch'||data.sessionStatus==='not_found')){
                 warn('test_session_cleared');
-                // NEVER resend an expired/ended/invalid test event as production traffic!
-                clearTestSession();
+                // NEVER resend an expired/ended/invalid test event OR turn subsequent clicks on this test page into production!
+                clearTestSession(true);
                 return;
               }
               if(data&&data.sessionPixelId&&testSession){
                 var resolvedPid=String(data.sessionPixelId);
                 if(CFG.pixelIds.indexOf(resolvedPid)===-1){
                   warn('test_session_pixel_mismatch');
-                  clearTestSession();
+                  clearTestSession(true);
                   return;
                 }
                 testSessionPixelId=resolvedPid;
@@ -797,13 +812,13 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       try{
         if(typeof sessionStorage!=='undefined'){
           var raw=sessionStorage.getItem(TEST_SESSION_KEY);
-          if(!raw){ clearTestSession(); return; }
+          if(!raw){ clearTestSession(true); return; }
           var p=JSON.parse(raw);
           if(!p||Number(p.exp)<=Date.now()||p.configId!==CFG.configId){
-            clearTestSession();
+            clearTestSession(true);
           }
         }
-      }catch(_e){ clearTestSession(); }
+      }catch(_e){ clearTestSession(true); }
     }
 
     function dispatchResolvedEvent(eventName,eventId){
@@ -859,11 +874,19 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
         warn('unsupported_event');
         return null;
       }
+      if(qsTargetsAnother){
+        warn('suppressed_by_other_test_session');
+        return null;
+      }
       if(!consentGranted){
         warn('consent_required');
         return null;
       }
       checkSessionExpiryBeforeEmit();
+      if(testSessionBlocked){
+        warn('test_session_ended_no_prod_fallback');
+        return null;
+      }
       if(!canFire(actionKey||eventName,cooldownMs===undefined?4000:cooldownMs)) return null;
 
       var eventId='rrbfy_web_'+makeUuid();
@@ -895,7 +918,12 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     window.__rrbfyConsentListeners=window.__rrbfyConsentListeners||[];
     window.__rrbfyConsentListeners.push(function(granted){
       consentGranted=Boolean(granted);
-      if(consentGranted){
+      if(!consentGranted){
+        // Immediately drop any queued events when consent is revoked!
+        pendingTestEvents=[];
+        return;
+      }
+      if(!qsTargetsAnother && !testSessionBlocked){
         if(!testSession||testSessionReady) ensureFbqInit();
         emit('PageView','pv:consent:'+((window.location.pathname||'/')+(window.location.search||'')),2000);
       }
@@ -914,7 +942,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       };
     }
     window.RRBFY.endTestSession=function(){
-      clearTestSession();
+      clearTestSession(true);
     };
     window.RRBFY.track=function(name,opts){
       if(name==='Purchase'){

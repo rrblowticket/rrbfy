@@ -263,9 +263,32 @@ export const UTM_SCRIPT = `(function(){
       return false;
     }
 
+    var originalHrefMap=typeof WeakMap!=='undefined'?new WeakMap():null;
+
+    function stripRrbfyParams(href){
+      if(!href) return href;
+      var s=String(href).trim();
+      if(!s||s.charAt(0)==='#'||s.indexOf('javascript:')===0||s.indexOf('mailto:')===0||s.indexOf('tel:')===0) return href;
+      try{
+        var base=origin||(window.location&&window.location.href)||'';
+        var u=new URL(s,base);
+        u.searchParams.delete('rrbfy_ctx');
+        ['fbclid','gclid','utm_source','utm_medium','utm_campaign','utm_content','utm_term'].forEach(function(k){
+          u.searchParams.delete(k);
+        });
+        var curSrc=u.searchParams.get('src')||'';
+        if(/^rctx_[a-f0-9]{16,32}$/i.test(curSrc)){
+          u.searchParams.delete('src');
+        }
+        return u.toString();
+      }catch(_e){
+        return href;
+      }
+    }
+
     function decorateUrl(href, opts){
       if(!href) return href;
-      if(!isConsentAllowed()) return href;
+      if(!isConsentAllowed()) return stripRrbfyParams(href);
       var s=String(href).trim();
       if(!s||s.charAt(0)==='#'||s.indexOf('javascript:')===0||s.indexOf('mailto:')===0||s.indexOf('tel:')===0) return href;
       try{
@@ -335,7 +358,10 @@ export const UTM_SCRIPT = `(function(){
       }
     }
 
-    registerConsentListener(function(){
+    registerConsentListener(function(granted){
+      if(!granted){
+        window.__rrbfyCtx=null;
+      }
       hydrateFromConsent();
       applyLinks();
     });
@@ -346,6 +372,16 @@ export const UTM_SCRIPT = `(function(){
       for(var i=0;i<links.length;i++){
         var a=links[i];
         var curHref=a.getAttribute('href');
+        if(!curHref) continue;
+        if(originalHrefMap&&!originalHrefMap.has(a)){
+          originalHrefMap.set(a,curHref);
+        }
+        if(!isConsentAllowed()){
+          // Restore exact original href if RRBFY previously decorated it; otherwise strip RRBFY-only params.
+          var restored=originalHrefMap&&originalHrefMap.has(a)?originalHrefMap.get(a):stripRrbfyParams(curHref);
+          if(restored&&restored!==curHref) a.setAttribute('href',restored);
+          continue;
+        }
         var optIn=Boolean(a.getAttribute&&a.getAttribute('data-rrbfy-utm')==='true');
         var next=decorateUrl(curHref,{force:optIn});
         if(next&&next!==curHref) a.setAttribute('href',next);

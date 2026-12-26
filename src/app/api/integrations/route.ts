@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import {
   resolveHotmartBasicCandidates,
@@ -11,7 +12,6 @@ import { checkPixelConnection } from "@/lib/meta/pixel-connection";
 import {
   loadPixelSecrets,
   loadPixelSecretsForConfigIds,
-  savePixelSecrets,
 } from "@/lib/tracking/pixel-secrets";
 import {
   computePixelConnectionStatus,
@@ -545,20 +545,32 @@ export async function POST(request: Request) {
       tokenCheck,
     });
 
-    const basePayload = {
-      user_id: user.id,
-      platform: "meta",
+    if (!isAdminConfigured) {
+      return NextResponse.json(
+        { ok: false, error: "Servidor administrativo indisponível para salvar credenciais com segurança." },
+        { status: 503 },
+      );
+    }
+
+    const admin = createAdminClient();
+    const atomicConfig = {
       name: v.name,
       pixel_id: v.pixelIdString,
-      access_token: v.accessToken,
       nickname: v.nickname,
       product_name: v.productName,
-      test_event_code: null as string | null,
       delivery_method: v.deliveryMethod,
       domain_verified: v.allowedDomains.length > 0,
-      dashboard_id: v.dashboardId,
+      allowed_domains: v.allowedDomains,
+      validated_pixel_ids: validatedPixelIds,
+      ad_account_id: v.adAccountId,
+      connection_status: connectionStatus,
+      is_dedicated_test: Boolean(v.isDedicatedTest),
       lead_enabled: v.leadEnabled,
+      lead_rule_type: v.leadRuleType,
+      lead_rule_value: v.leadRuleValue,
       atc_enabled: v.atcEnabled,
+      atc_rule_type: v.atcRuleType,
+      atc_rule_value: v.atcRuleValue,
       ic_enabled: v.icEnabled,
       ic_rule_type: v.icRuleType,
       ic_button_text: v.icButtonText,
@@ -567,59 +579,27 @@ export async function POST(request: Request) {
       status: v.status,
     };
 
-    const fullPayload = {
-      ...basePayload,
-      allowed_domains: v.allowedDomains,
-      validated_pixel_ids: validatedPixelIds,
-      ad_account_id: v.adAccountId,
-      connection_status: connectionStatus,
-      is_dedicated_test: Boolean(v.isDedicatedTest),
-      lead_rule_type: v.leadRuleType,
-      lead_rule_value: v.leadRuleValue,
-      atc_rule_type: v.atcRuleType,
-      atc_rule_value: v.atcRuleValue,
-    };
+    const { data, error } = await admin.rpc("rrbfy_create_pixel_atomic", {
+      p_user_id: user.id,
+      p_dashboard_id: v.dashboardId,
+      p_config: atomicConfig,
+      p_shared_token: v.accessToken,
+      p_pixel_credentials: v.pixelCredentials,
+    });
 
-    let schemaMigrationPending = false;
-    let { data, error } = await supabase
-      .from("pixels_config")
-      .insert(fullPayload)
-      .select("id,name,pixel_id,platform,product_name,status")
-      .single();
-
-    // Only allow fallback for pre-013/014 columns, NEVER dropping dashboard_id, delivery_method or rules.
-    if (error && (error.code === "42703" || error.code === "PGRST204")) {
-      schemaMigrationPending = true;
-      const pre013 = await supabase
-        .from("pixels_config")
-        .insert(basePayload)
-        .select("id,name,pixel_id,platform,product_name,status")
-        .single();
-      data = pre013.data;
-      error = pre013.error;
-    }
-
-    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-
-    if (data?.id) {
-      const hasAnySecretToSave = Boolean(v.accessToken) || v.pixelCredentials.length > 0;
-      const secretRes = await savePixelSecrets({
-        pixelConfigId: String(data.id),
-        userId: user.id,
-        sharedAccessToken: v.accessToken,
-        pixelCredentials: v.pixelCredentials,
-      });
-      if (hasAnySecretToSave && !secretRes.saved) {
-        return NextResponse.json(
-          {
-            ok: false,
-            error:
-              "O Pixel foi criado, mas não foi possível persistir as credenciais CAPI com segurança no servidor.",
-            code: secretRes.errorCode ?? "secret_save_failed",
-          },
-          { status: 500 },
-        );
-      }
+    if (error) {
+      console.warn("[rrbfy integrations] create_pixel_atomic failed", error.code);
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            error.code === "PGRST202" || error.code === "42883"
+              ? "Migration 016 pendente: função atômica de criação de Pixel não encontrada."
+              : "Não foi possível criar o Pixel e salvar suas credenciais de forma atômica.",
+          code: error.code ?? "create_failed",
+        },
+        { status: 500 },
+      );
     }
 
     return NextResponse.json({
@@ -628,7 +608,8 @@ export async function POST(request: Request) {
       connection_status: connectionStatus,
       validated_pixel_ids: validatedPixelIds,
       token_check: tokenCheck,
-      schemaMigrationPending,
+      secrets_saved: Boolean(v.accessToken) || v.pixelCredentials.length > 0,
+      schemaMigrationPending: false,
     });
   }
 
@@ -742,15 +723,38 @@ export async function POST(request: Request) {
       tokenCheck,
     });
 
-    const basePatch: Record<string, unknown> = {
+    if (!isAdminConfigured) {
+      return NextResponse.json(
+        { ok: false, error: "Servidor administrativo indisponível para salvar credenciais com segurança." },
+        { status: 503 },
+      );
+    }
+
+    const secretChanged =
+      v.hasAccessTokenInput ||
+      clearSharedToken ||
+      v.pixelCredentials.length > 0 ||
+      removeCredIds.size > 0;
+
+    const admin = createAdminClient();
+    const atomicPatch = {
       name: v.name,
       pixel_id: v.pixelIdString,
       nickname: v.nickname,
       product_name: v.productName,
       delivery_method: v.deliveryMethod,
       domain_verified: v.allowedDomains.length > 0,
+      allowed_domains: v.allowedDomains,
+      validated_pixel_ids: validatedPixelIds,
+      ad_account_id: v.adAccountId,
+      connection_status: connectionStatus,
+      clear_test_event_code: v.clearTestEventCode,
       lead_enabled: v.leadEnabled,
+      lead_rule_type: v.leadRuleType,
+      lead_rule_value: v.leadRuleValue,
       atc_enabled: v.atcEnabled,
+      atc_rule_type: v.atcRuleType,
+      atc_rule_value: v.atcRuleValue,
       ic_enabled: v.icEnabled,
       ic_rule_type: v.icRuleType,
       ic_button_text: v.icButtonText,
@@ -758,64 +762,26 @@ export async function POST(request: Request) {
       purchase_value_mode: v.purchaseValueMode,
       status: v.status,
     };
-    if (v.clearTestEventCode) {
-      basePatch.test_event_code = null;
-    }
 
-    const fullPatch: Record<string, unknown> = {
-      ...basePatch,
-      allowed_domains: v.allowedDomains,
-      validated_pixel_ids: validatedPixelIds,
-      ad_account_id: v.adAccountId,
-      connection_status: connectionStatus,
-      lead_rule_type: v.leadRuleType,
-      lead_rule_value: v.leadRuleValue,
-      atc_rule_type: v.atcRuleType,
-      atc_rule_value: v.atcRuleValue,
-    };
-
-    let schemaMigrationPending = false;
-    let { data, error } = await supabase
-      .from("pixels_config")
-      .update(fullPatch)
-      .eq("id", id)
-      .eq("user_id", user.id)
-      .select("id,name,pixel_id,platform,product_name,status")
-      .single();
-
-    if (error && (error.code === "42703" || error.code === "PGRST204")) {
-      schemaMigrationPending = true;
-      const pre013 = await supabase
-        .from("pixels_config")
-        .update(basePatch)
-        .eq("id", id)
-        .eq("user_id", user.id)
-        .select("id,name,pixel_id,platform,product_name,status")
-        .single();
-      data = pre013.data;
-      error = pre013.error;
-    }
-
-    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-
-    const secretChanged =
-      v.hasAccessTokenInput ||
-      clearSharedToken ||
-      v.pixelCredentials.length > 0 ||
-      removeCredIds.size > 0;
-    const secretRes = await savePixelSecrets({
-      pixelConfigId: id,
-      userId: user.id,
-      sharedAccessToken: effectiveSharedToken,
-      pixelCredentials: mergedCreds,
+    const { data, error } = await admin.rpc("rrbfy_update_pixel_atomic", {
+      p_id: id,
+      p_user_id: user.id,
+      p_patch: atomicPatch,
+      p_update_secrets: secretChanged,
+      p_shared_token: effectiveSharedToken,
+      p_pixel_credentials: mergedCreds,
     });
-    if (secretChanged && !secretRes.saved) {
+
+    if (error) {
+      console.warn("[rrbfy integrations] update_pixel_atomic failed", error.code);
       return NextResponse.json(
         {
           ok: false,
           error:
-            "As configurações foram atualizadas, mas não foi possível salvar/revogar as credenciais CAPI com segurança no servidor.",
-          code: secretRes.errorCode ?? "secret_save_failed",
+            error.code === "PGRST202" || error.code === "42883"
+              ? "Migration 016 pendente: função atômica de atualização de Pixel não encontrada."
+              : "Não foi possível atualizar o Pixel e suas credenciais de forma atômica.",
+          code: error.code ?? "update_failed",
         },
         { status: 500 },
       );
@@ -827,8 +793,8 @@ export async function POST(request: Request) {
       connection_status: connectionStatus,
       validated_pixel_ids: validatedPixelIds,
       token_check: tokenCheck,
-      secrets_saved: secretRes.saved,
-      schemaMigrationPending,
+      secrets_saved: secretChanged,
+      schemaMigrationPending: false,
     });
   }
 

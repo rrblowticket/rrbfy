@@ -278,3 +278,27 @@ Correções mínimas e objetivas aplicadas exclusivamente na branch `feat/univer
 
 - Aplicação controlada das migrations `013 → 014 → 015` em um banco Supabase de **staging** e execução das queries `has_column_privilege`/`has_table_privilege` listadas no final da migration `015`.
 - Validação ao vivo com Graph API da Meta e webhook real da Hotmart usando Preview Deploy da Vercel (nunca produção antes da aprovação final).
+
+---
+
+## 11. Correções Finais de Integração e Preparação para Homologação (pós-`2f9ceda`)
+
+Correções aplicadas exclusivamente na branch `feat/universal-tracking-engine`, sem alterar `main`, sem deploy em produção, sem migrations no banco remoto de produção e sem editar `cavandoopoco.vercel.app`.
+
+### 11.1 Bloqueios corrigidos
+
+| # | Bloqueio | Arquivos | Solução efetiva |
+|---|---|---|---|
+| **1** | Cadastro e edição de pixels retornando `42501` após migration `015` | `supabase/migrations/016_atomic_pixel_persistence.sql`, `src/app/api/integrations/route.ts` | Revogado também `INSERT/UPDATE` de `authenticated` em `connection_status` (mantendo `SELECT`). Criadas RPCs atômicas `SECURITY DEFINER` exclusivas para `service_role`: `rrbfy_create_pixel_atomic` e `rrbfy_update_pixel_atomic`, que gravam/rotacionam/revogam `pixels_config` + `pixel_secrets` na **mesma transação PostgreSQL**. `integrations/route.ts` verifica ownership de usuário, dashboard, conta de anúncios e pixel antes de invocar as RPCs. |
+| **2** | `.maybeSingle()` falhando quando 2 pixels do mesmo dashboard compartilham `context_token` | `src/lib/webhooks/purchase-capi.ts`, `src/app/api/webhooks/[platform]/route.ts` | Substituído `.maybeSingle()` por `.select(...)` + `resolveAttributionContextForOrder(...)`: ignora contextos expirados e pixels inativos, desempata por `product_name` compatível ou default único e registra explicitamente `ambiguous_blocked` quando 2+ pixels permanecem indistinguíveis. |
+| **3** | Sessões restauradas do `sessionStorage`, cliques pós-encerramento, scripts não relacionados e fila pendente | `src/lib/tracking/universal-pixel.ts` | Sessão restaurada do `sessionStorage` sempre inicia com `testSessionReady = false` e é **revalidada no servidor** antes de qualquer `fbq('init')` ou disparo. Expiração/encerramento ativa `testSessionBlocked = true`, impedindo que os próximos cliques na aba de teste virem eventos de produção. Scripts não relacionados (`qsTargetsAnother`) ficam suprimidos durante sessão isolada. `setConsent(false)` limpa imediatamente `pendingTestEvents = []` e `flushPendingTestEvents()` verifica `consentGranted`. |
+| **4** | Revogação de consentimento deixando `rrbfy_ctx`/`fbclid` em links já decorados | `src/lib/tracking/utm-script-source.ts` | Mapeado `href` original por âncora via `WeakMap` + função `stripRrbfyParams()` que remove `rrbfy_ctx`, `fbclid`, `gclid`, `utm_*` e `src=rctx_...`, preservando integralmente parâmetros originais de checkout (`off`, `checkoutMode`, `sck`/`src` originais). `window.__rrbfyCtx` é zerado na revogação. |
+
+### 11.2 Testes de integração reais em PostgreSQL 16 (`tests/pg-integration.sh`)
+
+Executado em container local `postgres:16-alpine` aplicando em ordem real `013 → 014 → 015 → 016`:
+- Privilégios efetivos confirmados via `has_table_privilege` / `has_column_privilege` (`anon`/`authenticated` sem leitura em `pixel_secrets`, sem `SELECT` em `access_token`/`pixel_credentials`, sem `UPDATE` em `validated_pixel_ids`/`connection_status`, com `SELECT` em `name`).
+- `rrbfy_create_pixel_atomic` cria pixel + segredo atomicamente; dashboard de outro usuário é bloqueado com `42501` sem deixar registro parcial.
+- `rrbfy_update_pixel_atomic` rotaciona e revoga tokens (`NULL`) atomicamente.
+- Mesmo `context_token` inserido em 2 `pixel_config_id` do mesmo dashboard funciona após remoção da constraint única da `013`.
+- Trigger `trg_tracking_ctx_immutable_owner` bloqueia alteração de `user_id` em `tracking_attribution_contexts`.

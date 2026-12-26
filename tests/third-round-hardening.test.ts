@@ -346,8 +346,8 @@ test("Cenários 9 e 10: Segurança efetiva de tokens (migration 015) e falha exp
   assert.equal(failedSave.errorCode, "42501");
 
   const integrationsRoute = readFileSync("src/app/api/integrations/route.ts", "utf8");
-  assert.match(integrationsRoute, /if \(hasAnySecretToSave && !secretRes\.saved\)/);
-  assert.match(integrationsRoute, /if \(secretChanged && !secretRes\.saved\)/);
+  assert.match(integrationsRoute, /rrbfy_create_pixel_atomic/);
+  assert.match(integrationsRoute, /rrbfy_update_pixel_atomic/);
   assert.match(integrationsRoute, /clear_access_token/);
 });
 

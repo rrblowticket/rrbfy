@@ -165,6 +165,134 @@ export function selectAuthorizedPixelsForOrder(input: {
   return { kind: "none", reason: "no_eligible_pixel" };
 }
 
+export type AttributionContextRow = {
+  pixel_config_id: string | null;
+  source_url: string | null;
+  client_user_agent?: string | null;
+  client_ip_address?: string | null;
+  fbp?: string | null;
+  fbc?: string | null;
+  expires_at?: string | null;
+  updated_at?: string | null;
+};
+
+export type AttributionContextResolution =
+  | {
+      kind: "resolved";
+      pixelConfigId: string;
+      context: VerifiedPurchaseContext;
+    }
+  | {
+      kind: "ambiguous";
+      candidates: PurchasePixelCandidate[];
+      reason: "multiple_context_pixels";
+    }
+  | { kind: "none" };
+
+/**
+ * Deterministically resolves the matching server-side attribution context when
+ * one or more pixel configs in the same dashboard share the unified `rctx_...` token.
+ *
+ * - Ignores expired contexts and inactive/non-production pixels.
+ * - Matches compatible product first (`product_name === orderProductName`), then
+ *   blank-product defaults.
+ * - If 2+ eligible pixels remain indistinguishable, returns `ambiguous` instead of
+ *   guessing or silently failing `.maybeSingle()`.
+ */
+export function resolveAttributionContextForOrder(input: {
+  rows: AttributionContextRow[];
+  pixels: PurchasePixelCandidate[];
+  orderProductName: string;
+  resolvedDashboardId: string;
+  nowMs?: number;
+}): AttributionContextResolution {
+  const nowMs = input.nowMs ?? Date.now();
+  const orderProdNorm = input.orderProductName.trim().toLowerCase();
+
+  const validRows = input.rows.filter(
+    (r) => r.pixel_config_id && (!r.expires_at || Date.parse(String(r.expires_at)) > nowMs),
+  );
+  if (validRows.length === 0) return { kind: "none" };
+
+  // Deduplicate by pixel_config_id keeping the most recent row
+  const rowByConfig = new Map<string, AttributionContextRow>();
+  for (const r of validRows) {
+    const cid = String(r.pixel_config_id);
+    const prev = rowByConfig.get(cid);
+    if (!prev) {
+      rowByConfig.set(cid, r);
+      continue;
+    }
+    const prevTs = prev.updated_at ? Date.parse(String(prev.updated_at)) : 0;
+    const curTs = r.updated_at ? Date.parse(String(r.updated_at)) : 0;
+    if (curTs >= prevTs) rowByConfig.set(cid, r);
+  }
+
+  const eligiblePixels = input.pixels.filter((px) => {
+    if (!rowByConfig.has(px.id)) return false;
+    if (px.status && px.status !== "active") return false;
+    if (px.dashboard_id !== input.resolvedDashboardId) return false;
+    if (px.delivery_method === "browser") return false;
+    if (px.is_dedicated_test) return false;
+    return true;
+  });
+
+  if (eligiblePixels.length === 0) return { kind: "none" };
+
+  const toResolved = (px: PurchasePixelCandidate): AttributionContextResolution => {
+    const row = rowByConfig.get(px.id)!;
+    return {
+      kind: "resolved",
+      pixelConfigId: px.id,
+      context: {
+        source_url: String(row.source_url ?? ""),
+        user_agent: row.client_user_agent ?? null,
+        client_ip_address: row.client_ip_address ?? null,
+        fbp: row.fbp ?? null,
+        fbc: row.fbc ?? null,
+      },
+    };
+  };
+
+  if (eligiblePixels.length === 1) {
+    const only = eligiblePixels[0];
+    const prodCompatible =
+      !only.product_name?.trim() ||
+      only.product_name.trim().toLowerCase() === orderProdNorm;
+    return prodCompatible ? toResolved(only) : { kind: "none" };
+  }
+
+  // Priority 1: Exact product_name match among context-linked pixels
+  const exactProduct = eligiblePixels.filter(
+    (p) => p.product_name?.trim() && p.product_name.trim().toLowerCase() === orderProdNorm,
+  );
+  if (exactProduct.length === 1) {
+    return toResolved(exactProduct[0]);
+  }
+  if (exactProduct.length > 1) {
+    return {
+      kind: "ambiguous",
+      candidates: exactProduct,
+      reason: "multiple_context_pixels",
+    };
+  }
+
+  // Priority 2: Single blank-product default among context-linked pixels
+  const defaults = eligiblePixels.filter((p) => !p.product_name?.trim());
+  if (defaults.length === 1) {
+    return toResolved(defaults[0]);
+  }
+  if (defaults.length > 1) {
+    return {
+      kind: "ambiguous",
+      candidates: defaults,
+      reason: "multiple_context_pixels",
+    };
+  }
+
+  return { kind: "none" };
+}
+
 export function isPurchaseWithinMetaWindow(
   occurredAt: string | null | undefined,
   nowSec = Math.floor(Date.now() / 1000),
