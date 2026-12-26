@@ -29,7 +29,8 @@ export const UTM_SCRIPT = `(function(){
   var ALL_KEYS=['utm_source','utm_medium','utm_campaign','utm_content','utm_term','fbclid','gclid','xcod','sck','src'];
   var STORAGE_V2='rrbfy_attribution_v2';
   var LEGACY_KEY='rrbfy_utms';
-  var CTX_KEY='rrbfy_ctx_token';
+  var CTX_KEY='rrbfy_ctx_v3';
+  var CTX_CAMP_KEY='rrbfy_ctx_camp_v3';
   var TTL_MS=30*24*60*60*1000;
   var CHECKOUT_HOSTS=${CHECKOUT_HOSTS_JSON};
 
@@ -119,43 +120,71 @@ export const UTM_SCRIPT = `(function(){
     }catch(_e){ warn('fbc_cookie_write_failed'); }
   }
 
-  function resolveScopedCtxKey(){
-    try{
-      var cfgMap=window&&window.__rrbfyConfigs;
-      if(cfgMap&&typeof cfgMap==='object'){
-        var ids=Object.keys(cfgMap);
-        if(ids.length===1) return 'rrbfy_ctx_'+ids[0];
-      }
-    }catch(_e){}
-    return CTX_KEY;
+  function computeCampaignSignature(searchParams){
+    if(!searchParams) return '';
+    var parts=[];
+    ['utm_source','utm_medium','utm_campaign','utm_content','utm_term','fbclid','gclid'].forEach(function(k){
+      var v=searchParams.get(k);
+      if(v&&v.trim()) parts.push(k+'='+v.trim());
+    });
+    return parts.join('&');
   }
 
-  function createFreshContextToken(key){
-    var tok='rctx_'+makeUuid().replace(/-/g,'').slice(0,20).toLowerCase();
-    try{
-      if(typeof sessionStorage!=='undefined') sessionStorage.setItem(key,tok);
-      if(typeof localStorage!=='undefined') localStorage.setItem(key,tok);
-    }catch(_e){ return ''; }
-    return tok;
+  function isConsentAllowed(){
+    if(window.__rrbfyConsentRequired) return window.__rrbfyConsent===true;
+    return window.__rrbfyConsent!==false;
   }
 
-  function getOrCreateContextToken(rotate){
-    var key=resolveScopedCtxKey();
+  // Single unified context token shared between utm-script.js and ALL pixel.js instances
+  // on the same page, independent of script load order (Etapa 1).
+  function getUnifiedContextToken(searchParams){
+    if(!isConsentAllowed()) return '';
     var tok='';
     try{
-      if(rotate) return createFreshContextToken(key);
-      if(typeof sessionStorage!=='undefined') tok=sessionStorage.getItem(key)||'';
-      if(!tok&&typeof localStorage!=='undefined') tok=localStorage.getItem(key)||'';
-      if(!/^rctx_[a-f0-9]{16,32}$/i.test(tok)){
-        return createFreshContextToken(key);
+      var campSig=computeCampaignSignature(searchParams);
+      if(window.__rrbfyCtx&&typeof window.__rrbfyCtx.token==='string'&&/^rctx_[a-f0-9]{16,32}$/i.test(window.__rrbfyCtx.token)){
+        if(!campSig||window.__rrbfyCtx.campSig===campSig){
+          return window.__rrbfyCtx.token;
+        }
       }
+      var prevCamp=typeof sessionStorage!=='undefined'?(sessionStorage.getItem(CTX_CAMP_KEY)||''):'';
+      var shouldRotate=Boolean(campSig&&campSig!==prevCamp);
+      if(!shouldRotate){
+        if(typeof sessionStorage!=='undefined') tok=sessionStorage.getItem(CTX_KEY)||'';
+        if(!tok&&typeof localStorage!=='undefined') tok=localStorage.getItem(CTX_KEY)||'';
+      }
+      if(shouldRotate||!/^rctx_[a-f0-9]{16,32}$/i.test(tok)){
+        tok='rctx_'+makeUuid().replace(/-/g,'').slice(0,20).toLowerCase();
+        try{ if(typeof sessionStorage!=='undefined'){ sessionStorage.setItem(CTX_KEY,tok); if(campSig) sessionStorage.setItem(CTX_CAMP_KEY,campSig); } }catch(_e){}
+        try{ if(typeof localStorage!=='undefined') localStorage.setItem(CTX_KEY,tok); }catch(_e){}
+      }
+      window.__rrbfyCtx={token:tok,campSig:campSig||prevCamp};
     }catch(_e){ return ''; }
     return /^rctx_[a-f0-9]{16,32}$/i.test(tok)?tok:'';
   }
 
+  function registerConsentListener(fn){
+    window.__rrbfyConsentListeners=window.__rrbfyConsentListeners||[];
+    window.__rrbfyConsentListeners.push(fn);
+  }
+
+  function installGlobalSetConsent(){
+    window.RRBFY=window.RRBFY||{};
+    if(!window.__rrbfySetConsentInstalled){
+      window.__rrbfySetConsentInstalled=true;
+      window.RRBFY.setConsent=function(granted){
+        var g=Boolean(granted);
+        window.__rrbfyConsent=g;
+        var list=window.__rrbfyConsentListeners||[];
+        for(var i=0;i<list.length;i++){
+          try{ list[i](g); }catch(_e){ warn('consent_listener_failed'); }
+        }
+      };
+    }
+  }
+
   try{
-    var consentRequired=Boolean(window.__rrbfyConsentRequired);
-    var consentGranted=window.__rrbfyConsent!==false && !consentRequired;
+    var consentGranted=isConsentAllowed();
     var now=Date.now();
     var origin=(window.location&&window.location.origin)||'';
     var params=new URLSearchParams((window.location&&window.location.search)||'');
@@ -172,53 +201,60 @@ export const UTM_SCRIPT = `(function(){
       }
     });
 
-    if(incoming.fbclid && consentGranted) writeFbcFromClick(incoming.fbclid);
+    var state={ firstTouch:null, lastTouch:null, updatedAt:now, expiresAt:now+TTL_MS, origin:origin };
+    var saved={};
+    var ctxToken='';
 
-    var state=null;
-    try{
-      var rawV2=localStorage.getItem(STORAGE_V2);
-      if(rawV2){
-        var parsed=JSON.parse(rawV2);
-        if(parsed&&typeof parsed==='object'&&parsed.expiresAt>now&&(!parsed.origin||parsed.origin===origin)){
-          state=parsed;
-        }
+    function hydrateFromConsent(){
+      consentGranted=isConsentAllowed();
+      if(!consentGranted){
+        saved={};
+        ctxToken='';
+        return;
       }
-    }catch(_e){ warn('storage_read_failed'); }
+      if(incoming.fbclid) writeFbcFromClick(incoming.fbclid);
 
-    if(!state){
-      state={ firstTouch:null, lastTouch:null, updatedAt:now, expiresAt:now+TTL_MS, origin:origin };
+      var loaded=null;
+      try{
+        var rawV2=localStorage.getItem(STORAGE_V2);
+        if(rawV2){
+          var parsed=JSON.parse(rawV2);
+          if(parsed&&typeof parsed==='object'&&parsed.expiresAt>Date.now()&&(!parsed.origin||parsed.origin===origin)){
+            loaded=parsed;
+          }
+        }
+      }catch(_e){ warn('storage_read_failed'); }
+
+      state=loaded||{ firstTouch:null, lastTouch:null, updatedAt:Date.now(), expiresAt:Date.now()+TTL_MS, origin:origin };
+
+      if(hasIncomingCampaign){
+        var fresh=cloneObj(incoming);
+        state.lastTouch=fresh;
+        if(!state.firstTouch) state.firstTouch=cloneObj(fresh);
+        state.updatedAt=Date.now();
+        state.expiresAt=state.updatedAt+TTL_MS;
+        state.origin=origin;
+        try{
+          localStorage.setItem(STORAGE_V2,JSON.stringify(state));
+          localStorage.setItem(LEGACY_KEY,JSON.stringify(fresh));
+        }catch(_e){ warn('storage_write_failed'); }
+      }else if(Object.keys(incoming).length>0&&state.lastTouch){
+        ['sck','xcod','src'].forEach(function(k){
+          if(incoming[k]) state.lastTouch[k]=incoming[k];
+        });
+        state.updatedAt=Date.now();
+        state.expiresAt=state.updatedAt+TTL_MS;
+        try{
+          localStorage.setItem(STORAGE_V2,JSON.stringify(state));
+          localStorage.setItem(LEGACY_KEY,JSON.stringify(state.lastTouch));
+        }catch(_e){ warn('storage_write_failed'); }
+      }
+
+      saved=cloneObj(state.lastTouch||{});
+      ctxToken=getUnifiedContextToken(params);
     }
 
-    if(hasIncomingCampaign){
-      // ATOMIC last-touch replacement: NEVER merge stale params from a previous campaign.
-      var fresh=cloneObj(incoming);
-      state.lastTouch=fresh;
-      if(!state.firstTouch) state.firstTouch=cloneObj(fresh);
-      state.updatedAt=now;
-      state.expiresAt=now+TTL_MS;
-      state.origin=origin;
-      try{
-        localStorage.setItem(STORAGE_V2,JSON.stringify(state));
-        localStorage.setItem(LEGACY_KEY,JSON.stringify(fresh));
-      }catch(_e){ warn('storage_write_failed'); }
-    }else if(Object.keys(incoming).length>0&&state.lastTouch){
-      // Only non-campaign tracking tokens (src/sck/xcod) came in; update explicit non-campaign keys.
-      ['sck','xcod','src'].forEach(function(k){
-        if(incoming[k]) state.lastTouch[k]=incoming[k];
-      });
-      state.updatedAt=now;
-      state.expiresAt=now+TTL_MS;
-      try{
-        localStorage.setItem(STORAGE_V2,JSON.stringify(state));
-        localStorage.setItem(LEGACY_KEY,JSON.stringify(state.lastTouch));
-      }catch(_e){ warn('storage_write_failed'); }
-    }
-
-    var saved=cloneObj(state.lastTouch||{});
-    var keysToApply=Object.keys(saved);
-    var hasUtm=Boolean(saved.utm_source||saved.utm_campaign||saved.utm_medium||saved.utm_content||saved.utm_term);
-    var sckVal=hasUtm?[saved.utm_source||'',saved.utm_campaign||'',saved.utm_medium||'',saved.utm_content||'',saved.utm_term||''].join('|'):'';
-    var ctxToken=consentGranted?getOrCreateContextToken(hasIncomingCampaign):'';
+    hydrateFromConsent();
 
     function shouldPropagateToUrl(u, forceOptIn){
       if(!u) return false;
@@ -229,6 +265,7 @@ export const UTM_SCRIPT = `(function(){
 
     function decorateUrl(href, opts){
       if(!href) return href;
+      if(!isConsentAllowed()) return href;
       var s=String(href).trim();
       if(!s||s.charAt(0)==='#'||s.indexOf('javascript:')===0||s.indexOf('mailto:')===0||s.indexOf('tel:')===0) return href;
       try{
@@ -236,6 +273,11 @@ export const UTM_SCRIPT = `(function(){
         var u=new URL(s,base);
         var forceOptIn=Boolean(opts&&opts.force);
         if(!shouldPropagateToUrl(u,forceOptIn)) return href;
+
+        var activeCtx=getUnifiedContextToken(params)||ctxToken;
+        var keysToApply=Object.keys(saved);
+        var hasUtm=Boolean(saved.utm_source||saved.utm_campaign||saved.utm_medium||saved.utm_content||saved.utm_term);
+        var sckVal=hasUtm?[saved.utm_source||'',saved.utm_campaign||'',saved.utm_medium||'',saved.utm_content||'',saved.utm_term||''].join('|'):'';
 
         // Apply active last-touch attribution params without overwriting critical checkout offer params.
         var protectedKeys={off:1,checkoutMode:1,coupon:1,cupom:1,bid:1,split:1,aff:1,recurrency:1};
@@ -279,11 +321,11 @@ export const UTM_SCRIPT = `(function(){
         if(saved.src&&!curSrc) curSrc=saved.src;
         if(curSrc){
           u.searchParams.set('src',curSrc);
-        }else if(ctxToken){
-          u.searchParams.set('src',ctxToken);
+        }else if(activeCtx){
+          u.searchParams.set('src',activeCtx);
         }
-        if(ctxToken && !u.searchParams.has('rrbfy_ctx')){
-          u.searchParams.set('rrbfy_ctx',ctxToken);
+        if(activeCtx && !u.searchParams.has('rrbfy_ctx')){
+          u.searchParams.set('rrbfy_ctx',activeCtx);
         }
 
         return u.toString();
@@ -292,6 +334,12 @@ export const UTM_SCRIPT = `(function(){
         return href;
       }
     }
+
+    registerConsentListener(function(){
+      hydrateFromConsent();
+      applyLinks();
+    });
+    installGlobalSetConsent();
 
     function applyLinks(){
       var links=document.querySelectorAll('a[href]');

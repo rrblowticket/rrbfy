@@ -161,7 +161,7 @@ test("Correção 1: Sessão de teste opaca server-side tem binding estrito, expi
   );
 });
 
-test("Correção 1: Script remove rrbfy_ts da URL antes do fbq('init'), limpa sessão expirada e não contamina outro pixel", () => {
+test("Correção 1: Script remove rrbfy_ts da URL antes do fbq('init'), limpa sessão expirada e não contamina outro pixel", async () => {
   const eventsOrder: string[] = [];
   const fetched: Array<{ eventName: string; testSession?: string }> = [];
   const sessionStorage = makeMemoryStorage();
@@ -251,7 +251,9 @@ test("Correção 1: Script remove rrbfy_ts da URL antes do fbq('init'), limpa se
     URLSearchParams,
     fetch: (_url: string, init?: { body?: string }) => {
       if (init?.body) fetched.push(JSON.parse(init.body));
-      return Promise.resolve({ json: () => Promise.resolve({ status: "accepted" }) });
+      return Promise.resolve({
+        json: () => Promise.resolve({ status: "accepted", sessionPixelId: "1111111111" }),
+      });
     },
     console: { warn: () => {}, info: () => {} },
   });
@@ -263,13 +265,14 @@ test("Correção 1: Script remove rrbfy_ts da URL antes do fbq('init'), limpa se
   vm.runInContext(scriptB, ctx);
   assert.equal(sessionStorage.getItem("rrbfy_test_session_cfg-B"), null);
 
+  await new Promise((r) => setTimeout(r, 20));
   const cfgAPv = fetched.find((e) => e.eventName === "PageView" && e.testSession);
-  assert.ok(cfgAPv, "cfg-A deve enviar PageView com sessão de teste");
+  assert.ok(cfgAPv, "cfg-A deve enviar PageView com sessão de teste após resolução do servidor");
   const cfgBCalls = fetched.filter((e) => e.testSession === "expired_key");
   assert.equal(cfgBCalls.length, 0, "cfg-B não deve enviar sessão expirada");
 });
 
-test("Correção 2: Contexto de atribuição isolado por configuração (múltiplas configs na mesma página)", () => {
+test("Correção 2: Contexto unificado rrbfy_ctx_v3 compartilhado na mesma visita e isolado por configuração no banco", () => {
   const sessionStorage = makeMemoryStorage();
   const localStorage = makeMemoryStorage();
   let uuidCounter = 0;
@@ -328,10 +331,10 @@ test("Correção 2: Contexto de atribuição isolado por configuração (múltip
   vm.runInContext(build("cfg-one", "1111111111"), ctx);
   vm.runInContext(build("cfg-two", "2222222222"), ctx);
 
-  const tok1 = sessionStorage.getItem("rrbfy_ctx_cfg-one");
-  const tok2 = sessionStorage.getItem("rrbfy_ctx_cfg-two");
-  assert.ok(tok1 && tok2);
-  assert.notEqual(tok1, tok2, "Configurações distintas devem possuir tokens de contexto distintos");
+  const unifiedTok = sessionStorage.getItem("rrbfy_ctx_v3");
+  assert.ok(unifiedTok && /^rctx_[a-f0-9]{20}$/.test(unifiedTok));
+  const mig015 = readFileSync("supabase/migrations/015_third_round_hardening.sql", "utf8");
+  assert.match(mig015, /\(pixel_config_id, context_token\)/);
 });
 
 test("Correção 3: Novo fbclid sobrescreve _fbc antigo e XCOD explícito é preservado integralmente", () => {

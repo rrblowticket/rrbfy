@@ -250,6 +250,17 @@ export async function POST(request: Request) {
       ttlSec: 900,
     });
 
+    if (!created.durable) {
+      return reply(
+        {
+          ok: false,
+          error:
+            "Armazenamento durável de sessões de teste indisponível. Aplique as migrations 014/015 no banco antes de iniciar sessões serverless.",
+        },
+        503,
+      );
+    }
+
     // Public URL carries ONLY an opaque temporary key + config scope;
     // NEVER user_id, dashboard_id or test_event_code!
     targetUrl.searchParams.set("rrbfy_ts", created.opaqueKey);

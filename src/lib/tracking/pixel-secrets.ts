@@ -39,11 +39,12 @@ export function maskSecretToken(tok: string | null | undefined): string | null {
 }
 
 /**
- * Server-only secret loader. Reads from `pixel_secrets` (service_role only,
- * inaccessible from Supabase Data API) and falls back to legacy `pixels_config`
- * columns only if migration 014 has not yet been applied.
+ * Server-only secret loader backed by `pixel_secrets` (service_role only,
+ * inaccessible from Supabase Data API).
  *
- * Caller MUST verify user ownership before calling when serving authenticated routes.
+ * Legacy fallback to `pixels_config` columns runs ONLY when migration 014
+ * (`pixel_secrets` table) does not exist yet — never resurrecting a revoked
+ * token after `pixel_secrets` is active.
  */
 export async function loadPixelSecretsForConfigIds(
   configIds: string[],
@@ -53,7 +54,7 @@ export async function loadPixelSecretsForConfigIds(
   if (configIds.length === 0 || !isAdminConfigured) return result;
 
   const admin = createAdminClient();
-  let secretsTableAvailable = true;
+  let secretsTableMissing = false;
 
   try {
     let q = admin
@@ -65,7 +66,10 @@ export async function loadPixelSecretsForConfigIds(
 
     if (error) {
       if (error.code === "42P01" || error.code === "PGRST205") {
-        secretsTableAvailable = false;
+        secretsTableMissing = true;
+      } else {
+        console.warn("[rrbfy secrets] load_failed", error.code);
+        return result;
       }
     } else if (Array.isArray(data)) {
       for (const row of data) {
@@ -80,22 +84,22 @@ export async function loadPixelSecretsForConfigIds(
           pixelCredentials: normalizePerPixelCredentials(row.pixel_credentials),
         });
       }
+      // Once `pixel_secrets` exists, treat absent rows strictly as "no secret configured"
+      // so revoked tokens are never resurrected from legacy columns.
+      return result;
     }
   } catch {
-    secretsTableAvailable = false;
+    console.warn("[rrbfy secrets] load_exception");
+    return result;
   }
 
-  // Fallback for pre-014 rows or rows not yet backfilled into `pixel_secrets`
-  const missingIds = secretsTableAvailable
-    ? configIds.filter((id) => !result.has(id))
-    : configIds;
-
-  if (missingIds.length > 0) {
+  // Strictly pre-014 compatibility when `pixel_secrets` table does not exist yet.
+  if (secretsTableMissing) {
     try {
       let q = admin
         .from("pixels_config")
         .select("id,access_token,pixel_credentials")
-        .in("id", missingIds);
+        .in("id", configIds);
       if (expectedUserId) q = q.eq("user_id", expectedUserId);
       const { data, error } = await q;
       if (!error && Array.isArray(data)) {
@@ -112,11 +116,10 @@ export async function loadPixelSecretsForConfigIds(
           });
         }
       } else if (error && (error.code === "42703" || error.code === "PGRST204")) {
-        // Pre-013 schema without pixel_credentials column
         let q2 = admin
           .from("pixels_config")
           .select("id,access_token")
-          .in("id", missingIds);
+          .in("id", configIds);
         if (expectedUserId) q2 = q2.eq("user_id", expectedUserId);
         const { data: legacyData } = await q2;
         if (Array.isArray(legacyData)) {
@@ -156,32 +159,84 @@ export async function loadPixelSecrets(
   );
 }
 
+export type SavePixelSecretsResult = {
+  saved: boolean;
+  savedToSecretsTable: boolean;
+  mode: "pixel_secrets" | "failed";
+  errorCode?: string;
+};
+
 /**
- * Persists pixel secrets into `pixel_secrets` (service_role only).
- * Falls back gracefully when migration 014 is not yet applied.
+ * Persists (or revokes) pixel secrets into `pixel_secrets` (service_role only).
+ * Never silently reports success when persistence fails.
  */
-export async function savePixelSecrets(input: {
-  pixelConfigId: string;
-  userId: string;
-  sharedAccessToken: string | null;
-  pixelCredentials: PerPixelCredentialEntry[];
-}): Promise<{ savedToSecretsTable: boolean }> {
-  if (!isAdminConfigured) return { savedToSecretsTable: false };
-  const admin = createAdminClient();
+export async function savePixelSecrets(
+  input: {
+    pixelConfigId: string;
+    userId: string;
+    sharedAccessToken: string | null;
+    pixelCredentials: PerPixelCredentialEntry[];
+  },
+  writer?: (payload: {
+    pixel_config_id: string;
+    user_id: string;
+    shared_access_token: string | null;
+    pixel_credentials: PerPixelCredentialEntry[];
+    updated_at: string;
+  }) => Promise<{ error: { code?: string } | null }>,
+): Promise<SavePixelSecretsResult> {
+  const payload = {
+    pixel_config_id: input.pixelConfigId,
+    user_id: input.userId,
+    shared_access_token: input.sharedAccessToken,
+    pixel_credentials: input.pixelCredentials,
+    updated_at: new Date().toISOString(),
+  };
+
   try {
-    const { error } = await admin.from("pixel_secrets").upsert(
-      {
-        pixel_config_id: input.pixelConfigId,
-        user_id: input.userId,
-        shared_access_token: input.sharedAccessToken,
-        pixel_credentials: input.pixelCredentials,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "pixel_config_id" },
-    );
-    if (!error) return { savedToSecretsTable: true };
+    if (writer) {
+      const { error } = await writer(payload);
+      if (!error) {
+        return { saved: true, savedToSecretsTable: true, mode: "pixel_secrets" };
+      }
+      return {
+        saved: false,
+        savedToSecretsTable: false,
+        mode: "failed",
+        errorCode: error.code ?? "write_error",
+      };
+    }
+
+    if (!isAdminConfigured) {
+      return {
+        saved: false,
+        savedToSecretsTable: false,
+        mode: "failed",
+        errorCode: "admin_not_configured",
+      };
+    }
+
+    const admin = createAdminClient();
+    const { error } = await admin
+      .from("pixel_secrets")
+      .upsert(payload, { onConflict: "pixel_config_id" });
+    if (!error) {
+      return { saved: true, savedToSecretsTable: true, mode: "pixel_secrets" };
+    }
+    console.warn("[rrbfy secrets] save_failed", error.code);
+    return {
+      saved: false,
+      savedToSecretsTable: false,
+      mode: "failed",
+      errorCode: error.code ?? "write_error",
+    };
   } catch {
-    // Graceful pre-014 fallback
+    console.warn("[rrbfy secrets] save_exception");
+    return {
+      saved: false,
+      savedToSecretsTable: false,
+      mode: "failed",
+      errorCode: "exception",
+    };
   }
-  return { savedToSecretsTable: false };
 }

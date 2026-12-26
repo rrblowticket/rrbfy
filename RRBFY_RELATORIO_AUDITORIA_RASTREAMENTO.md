@@ -243,3 +243,38 @@ O webhook da Hotmart retorna parâmetros de rastreamento nativos em `purchase.or
 4. **Pendências honestas:**
    - Validação ao vivo com Graph API da Meta, Hotmart sandbox/real e Supabase com migration `014` aplicada depende da execução do Preview Deploy e do ambiente de staging.
    - Nenhum merge em `main` e nenhum deploy em produção foi executado.
+
+---
+
+## 10. Terceira Rodada de Correções Pontuais (Auditoria Independente pós-`6e198c0`)
+
+Correções mínimas e objetivas aplicadas exclusivamente na branch `feat/universal-tracking-engine` (sem merge em `main`, sem deploy em produção e sem migrations remotas).
+
+### 10.1 Correções aplicadas
+
+| Etapa | Arquivos | Correção efetiva |
+|---|---|---|
+| **1. Unificar contexto de atribuição** | `src/lib/tracking/utm-script-source.ts`, `src/lib/tracking/universal-pixel.ts`, `supabase/migrations/015_third_round_hardening.sql` | Fonte única compartilhada (`window.__rrbfyCtx` + chaves `rrbfy_ctx_v3` / `rrbfy_ctx_camp_v3`), garantindo o **mesmo** `rctx_...` no CAPI e no checkout tanto na ordem `UTM → Pixel` quanto na ordem `Pixel → UTM`, com rotação única por nova campanha. A migration `015` remove corretamente a `CONSTRAINT UNIQUE (context_token)` real criada pela migration `013` (usando consulta a `pg_constraint`) e mantém unicidade em `(pixel_config_id, context_token)`. |
+| **2. Isolamento real das sessões de teste** | `src/lib/tracking/universal-pixel.ts`, `src/app/api/pixel.js/route.ts`, `src/app/api/integrations/pixel-capi-test/route.ts` | Durante sessão de teste sem `sessionPixelId` resolvido, `fbq('init')` e o primeiro `PageView` ficam **retidos** até a resposta do servidor ao `ScriptLoaded`. Um script não relacionado **não** consome nem remove `rrbfy_ts` da URL. `BrowserTelemetry` com `pixelId` divergente é rejeitado com `403 pixel_id_mismatch`. Sessões expiradas/encerradas/inválidas **nunca** reenviam o evento como produção e retornam cabeçalhos CORS apropriados em HTTPS/localhost. Se `createServerTestSession` não persistir de forma durável (`!created.durable`), a rota retorna `503`. |
+| **3. Segurança efetiva dos tokens** | `supabase/migrations/015_third_round_hardening.sql`, `src/lib/tracking/pixel-secrets.ts`, `src/app/api/integrations/route.ts` | Em vez de apenas `REVOKE SELECT (col)`, a migration `015` executa `REVOKE ALL ON public.pixels_config FROM PUBLIC, anon, authenticated` e concede apenas colunas explícitas não-sensíveis (excluindo `access_token` e `pixel_credentials`, e bloqueando `INSERT/UPDATE` cliente em `validated_pixel_ids`, `last_validated_at` e `last_activity_at`). `savePixelSecrets` retorna status explícito e `create_pixel`/`update_pixel` respondem `500` se a persistência/revogação falhar. Suporte a `clear_access_token` e `remove_pixel_credential_ids`. `loadPixelSecrets` só faz fallback legado se a tabela `pixel_secrets` não existir (`42P01`/`PGRST205`). |
+| **4. Consentimento sincronizado** | `src/lib/tracking/utm-script-source.ts`, `src/lib/tracking/universal-pixel.ts` | Quando consentimento é exigido e não concedido, o script de UTMs não grava `_fbc`/`localStorage`/`sessionStorage` nem propaga `rctx_`/`fbclid`/`gclid` ao checkout. `window.RRBFY.setConsent(true\|false)` notifica globalmente (`window.__rrbfyConsentListeners`) UTM e todos os pixels instalados; revogação interrompe imediatamente coleta e propagação. |
+
+### 10.2 Testes de regressão acrescentados (`tests/third-round-hardening.test.ts`)
+
+1. UTM carregada antes do Pixel (`rrbfy_ctx` === `contextToken`).
+2. Pixel carregado antes da UTM (`rrbfy_ctx` === `contextToken`).
+3. Dois pixels na mesma página compartilhando o contexto da campanha atual.
+4. Sessão de teste direcionada ao 2º script não consumida pelo 1º.
+5. Primeiro `PageView` e `fbq('init')` disparados **somente** no Pixel ID autorizado pela sessão.
+6. Sessão expirada/encerrada limpa sem reenvio indevido como produção.
+7. Contexto idêntico no checkout e no servidor.
+8. Nova campanha rotaciona o token sem reaproveitar contexto antigo.
+9. Verificação estrutural da migration `015` (`DROP CONSTRAINT`, `REVOKE ALL`, colunas protegidas).
+10. Falha explícita de `savePixelSecrets` e verificação em `integrations/route.ts`.
+11. Consentimento negado → concedido → revogado sincronizando UTM e múltiplos pixels.
+12. Preservação dos fluxos PIX pendente, pagamento aprovado e reembolso.
+
+### 10.3 Pendências reais (não comprovadas por simulação)
+
+- Aplicação controlada das migrations `013 → 014 → 015` em um banco Supabase de **staging** e execução das queries `has_column_privilege`/`has_table_privilege` listadas no final da migration `015`.
+- Validação ao vivo com Graph API da Meta e webhook real da Hotmart usando Preview Deploy da Vercel (nunca produção antes da aprovação final).

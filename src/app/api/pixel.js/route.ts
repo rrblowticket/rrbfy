@@ -399,6 +399,10 @@ export async function POST(request: Request) {
       };
     } else {
       testSessionStatus = resolved.status;
+      const errCorsOrigin =
+        origin && (origin.startsWith("https://") || origin.startsWith("http://localhost"))
+          ? origin
+          : null;
       return jsonReply(
         {
           ok: false,
@@ -407,7 +411,7 @@ export async function POST(request: Request) {
           sessionStatus: testSessionStatus,
         },
         403,
-        null,
+        errCorsOrigin,
       );
     }
   }
@@ -492,10 +496,15 @@ export async function POST(request: Request) {
     if (!testSession || !px.user_id) {
       return jsonReply({ ok: false, status: "forbidden" }, 403, authorizedOrigin);
     }
-    const targetPid =
-      event.pixelId && pixelIds.includes(event.pixelId)
-        ? event.pixelId
-        : testSession.pixelId || pixelIds[0] || "unknown";
+    // Strictly reject telemetry reporting a Pixel ID different from the session's authorized destination!
+    if (event.pixelId && event.pixelId !== testSession.pixelId) {
+      return jsonReply(
+        { ok: false, status: "pixel_id_mismatch" },
+        403,
+        authorizedOrigin,
+      );
+    }
+    const targetPid = testSession.pixelId || pixelIds[0] || "unknown";
     await logPixelEventSafe(admin, {
       user_id: px.user_id,
       dashboard_id: px.dashboard_id ?? null,
@@ -508,7 +517,8 @@ export async function POST(request: Request) {
       is_test: true,
       test_session_id: testSession.id,
       source_domain: sourceDomain,
-      diagnostic_note: "Evidência independente de execução no navegador (fbq trackSingle).",
+      diagnostic_note:
+        "Executado no navegador (fbq trackSingle — não confirma recebimento na Meta).",
     });
     return jsonReply(
       {

@@ -513,14 +513,16 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     var CHECKOUT_RE=new RegExp('(?:${checkoutHostsPattern}|hotmart\\\\.com\\\\/product)','i');
     var TEST_SESSION_KEY='rrbfy_test_session_'+CFG.configId;
     var TEST_SESSION_TTL_MS=15*60*1000;
-    var CTX_KEY='rrbfy_ctx_'+CFG.configId;
-    var CTX_CAMP_KEY='rrbfy_ctx_camp_'+CFG.configId;
+    var CTX_KEY='rrbfy_ctx_v3';
+    var CTX_CAMP_KEY='rrbfy_ctx_camp_v3';
     var urlParams=null;
     try{ urlParams=new URLSearchParams(window.location.search||''); }catch(_e){ urlParams=null; }
 
     function clearTestSession(){
       testSession='';
       testSessionPixelId='';
+      testSessionReady=true;
+      pendingTestEvents=[];
       CFG._debug=false;
       try{ if(typeof sessionStorage!=='undefined') sessionStorage.removeItem(TEST_SESSION_KEY); }catch(_e){}
     }
@@ -541,12 +543,17 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
 
     var testSession='';
     var testSessionPixelId='';
+    var testSessionReady=true;
+    var pendingTestEvents=[];
+    var qsTs=urlParams?(urlParams.get('rrbfy_ts')||''):'';
+    var qsTsFor=urlParams?(urlParams.get('rrbfy_ts_for')||''):'';
+    var qsTargetsAnother=Boolean(qsTs && qsTsFor && qsTsFor!==CFG.configId);
+
     try{
-      var qsTs=urlParams?(urlParams.get('rrbfy_ts')||''):'';
-      var qsTsFor=urlParams?(urlParams.get('rrbfy_ts_for')||''):'';
-      var qsTargetsThis=!qsTsFor||qsTsFor===CFG.configId;
-      if(qsTs && qsTargetsThis){
+      if(qsTs && !qsTargetsAnother){
         testSession=qsTs.trim();
+        testSessionPixelId='';
+        testSessionReady=false; // MUST resolve authoritative sessionPixelId on server BEFORE any fbq init or PageView!
         var exp=Date.now()+TEST_SESSION_TTL_MS;
         if(typeof sessionStorage!=='undefined'){
           sessionStorage.setItem(TEST_SESSION_KEY,JSON.stringify({key:testSession,exp:exp,configId:CFG.configId,pixelId:''}));
@@ -559,6 +566,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
           if(parsedSess&&typeof parsedSess.key==='string'&&parsedSess.configId===CFG.configId&&Number(parsedSess.exp)>Date.now()){
             testSession=parsedSess.key;
             testSessionPixelId=typeof parsedSess.pixelId==='string'?parsedSess.pixelId:'';
+            testSessionReady=Boolean(testSessionPixelId);
           }else{
             sessionStorage.removeItem(TEST_SESSION_KEY);
           }
@@ -566,19 +574,20 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       }
     }catch(_e){ warn('test_session_storage_unavailable'); }
 
-    // Strip opaque test query parameters BEFORE initializing external trackers (Correction 1)
-    if(urlParams&&(urlParams.has('rrbfy_ts')||urlParams.has('rrbfy_ts_for')||urlParams.has('rrbfy_test_session'))){
+    // ONLY strip test parameters if this script actually owns the session (never consume another script's params!)
+    if(!qsTargetsAnother && urlParams && (urlParams.has('rrbfy_ts')||urlParams.has('rrbfy_ts_for')||urlParams.has('rrbfy_test_session'))){
       stripTestParamsFromUrl();
     }
     CFG._debug=Boolean(testSession);
 
-    // Consent handling (Correction 7)
-    var consentGranted=true;
-    if(CFG.requireConsent||window.__rrbfyConsentRequired){
-      consentGranted=window.__rrbfyConsent===true;
-    }else if(window.__rrbfyConsent===false){
-      consentGranted=false;
+    // Synchronized consent handling (Etapa 4)
+    function isConsentAllowed(){
+      if(CFG.requireConsent||window.__rrbfyConsentRequired){
+        return window.__rrbfyConsent===true;
+      }
+      return window.__rrbfyConsent!==false;
     }
+    var consentGranted=isConsentAllowed();
 
     function makeUuid(){
       try{
@@ -615,7 +624,6 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       try{
         var fbclid=urlParams?urlParams.get('fbclid'):'';
         if(fbclid&&/^[a-z0-9_.-]{4,400}$/i.test(fbclid)){
-          // Current URL click ALWAYS takes precedence over a stale _fbc cookie (Correction 3)
           if(validCookie){
             var cParts=validCookie.split('.');
             var cClickId=cParts.length>=4?cParts.slice(3).join('.'):'';
@@ -637,11 +645,17 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       return parts.join('&');
     }
 
+    // Single unified context token shared with utm-script.js and ALL pixel.js instances (Etapa 1).
     function getContextToken(){
       if(!consentGranted) return '';
       var tok='';
       try{
         var campSig=currentCampaignSignature();
+        if(window.__rrbfyCtx&&typeof window.__rrbfyCtx.token==='string'&&/^rctx_[a-f0-9]{16,32}$/i.test(window.__rrbfyCtx.token)){
+          if(!campSig||window.__rrbfyCtx.campSig===campSig){
+            return window.__rrbfyCtx.token;
+          }
+        }
         var prevCamp=typeof sessionStorage!=='undefined'?(sessionStorage.getItem(CTX_CAMP_KEY)||''):'';
         var shouldRotate=Boolean(campSig && campSig!==prevCamp);
         if(!shouldRotate){
@@ -651,12 +665,10 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
         if(shouldRotate||!/^rctx_[a-f0-9]{16,32}$/i.test(tok)){
           var hex=makeUuid().replace(/-/g,'').slice(0,20).toLowerCase();
           tok='rctx_'+hex;
-          if(typeof sessionStorage!=='undefined'){
-            sessionStorage.setItem(CTX_KEY,tok);
-            if(campSig) sessionStorage.setItem(CTX_CAMP_KEY,campSig);
-          }
-          if(typeof localStorage!=='undefined') localStorage.setItem(CTX_KEY,tok);
+          try{ if(typeof sessionStorage!=='undefined'){ sessionStorage.setItem(CTX_KEY,tok); if(campSig) sessionStorage.setItem(CTX_CAMP_KEY,campSig); } }catch(_e){}
+          try{ if(typeof localStorage!=='undefined') localStorage.setItem(CTX_KEY,tok); }catch(_e){}
         }
+        window.__rrbfyCtx={token:tok,campSig:campSig||prevCamp};
       }catch(_e){ warn('context_token_unavailable'); return ''; }
       return /^rctx_[a-f0-9]{16,32}$/i.test(tok)?tok:'';
     }
@@ -673,7 +685,9 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     }
 
     function activeBrowserPixelIds(){
-      if(testSession&&testSessionPixelId){
+      if(testSession){
+        // Strict isolation: NEVER fire browser events for any pixel until server resolves exact sessionPixelId!
+        if(!testSessionPixelId) return [];
         return CFG.pixelIds.filter(function(pid){ return pid===testSessionPixelId; });
       }
       return CFG.pixelIds;
@@ -681,6 +695,8 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
 
     function ensureFbqInit(){
       if(!CFG.useBrowser||!consentGranted) return;
+      var pids=activeBrowserPixelIds();
+      if(pids.length===0) return;
       if(!window.fbq){
         !function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
         n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;
@@ -690,7 +706,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       }
       try{ window.fbq.disablePushState=true; }catch(_e){}
       window.__rrbfyInitPids=window.__rrbfyInitPids||{};
-      activeBrowserPixelIds().forEach(function(pid){
+      pids.forEach(function(pid){
         if(!window.__rrbfyInitPids[pid]){
           window.__rrbfyInitPids[pid]=true;
           window.fbq('init',pid);
@@ -698,9 +714,21 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       });
     }
 
-    ensureFbqInit();
+    if(!testSession||testSessionReady){
+      ensureFbqInit();
+    }
 
-    function postEvent(payload, allowFallbackRetry){
+    function flushPendingTestEvents(){
+      if(!testSession||!testSessionReady||!testSessionPixelId) return;
+      ensureFbqInit();
+      var queue=pendingTestEvents.slice();
+      pendingTestEvents=[];
+      queue.forEach(function(item){
+        dispatchResolvedEvent(item.eventName,item.eventId);
+      });
+    }
+
+    function postEvent(payload, onResolved){
       var json=JSON.stringify(payload);
       if(typeof fetch==='function'){
         try{
@@ -714,8 +742,21 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
           }).then(function(r){
             if(!r) return;
             return (typeof r.json==='function'?r.json():Promise.resolve(null)).then(function(data){
-              if(data&&data.sessionPixelId&&testSession&&!testSessionPixelId){
-                testSessionPixelId=String(data.sessionPixelId);
+              if(data&&(data.error==='invalid_test_session'||data.sessionStatus==='expired'||data.sessionStatus==='ended'||data.sessionStatus==='mismatch'||data.sessionStatus==='not_found')){
+                warn('test_session_cleared');
+                // NEVER resend an expired/ended/invalid test event as production traffic!
+                clearTestSession();
+                return;
+              }
+              if(data&&data.sessionPixelId&&testSession){
+                var resolvedPid=String(data.sessionPixelId);
+                if(CFG.pixelIds.indexOf(resolvedPid)===-1){
+                  warn('test_session_pixel_mismatch');
+                  clearTestSession();
+                  return;
+                }
+                testSessionPixelId=resolvedPid;
+                testSessionReady=true;
                 try{
                   if(typeof sessionStorage!=='undefined'){
                     var raw=sessionStorage.getItem(TEST_SESSION_KEY);
@@ -726,16 +767,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
                     }
                   }
                 }catch(_e){}
-              }
-              if(data&&(data.error==='invalid_test_session'||data.sessionStatus==='expired'||data.sessionStatus==='ended'||data.sessionStatus==='mismatch')){
-                warn('test_session_cleared');
-                clearTestSession();
-                if(allowFallbackRetry&&CFG.useServer&&CFG.capiEnabled&&payload.testSession){
-                  var clean={};
-                  Object.keys(payload).forEach(function(k){ if(k!=='testSession') clean[k]=payload[k]; });
-                  postEvent(clean,false);
-                }
-                return;
+                if(typeof onResolved==='function') onResolved(resolvedPid);
               }
               info(payload.eventName,payload.eventId,data&&data.status);
             });
@@ -774,6 +806,50 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       }catch(_e){ clearTestSession(); }
     }
 
+    function dispatchResolvedEvent(eventName,eventId){
+      var href=sanitizedHref();
+      var fbp=getFbp();
+      var fbc=getFbc();
+      var ctxTok=getContextToken();
+      var targetBrowserPids=activeBrowserPixelIds();
+
+      if(CFG.useBrowser&&window.fbq){
+        targetBrowserPids.forEach(function(pid){
+          var fired=false;
+          try{
+            window.fbq('trackSingle',pid,eventName,{},{eventID:eventId});
+            fired=true;
+          }catch(_e){ warn('fbq_track_failed'); }
+          if(fired&&testSession){
+            postEvent({
+              eventName:'BrowserTelemetry',
+              reportedEventName:eventName,
+              pixelId:pid,
+              eventId:eventId,
+              sourceUrl:href,
+              contextToken:ctxTok||undefined,
+              testSession:testSession
+            });
+          }
+        });
+      }
+
+      if(CFG.useServer&&(CFG.capiEnabled||testSession)){
+        postEvent({
+          eventName:eventName,
+          eventId:eventId,
+          sourceUrl:href,
+          fbp:fbp||undefined,
+          fbc:fbc||undefined,
+          contextToken:ctxTok||undefined,
+          installToken:CFG.installToken||undefined,
+          testSession:testSession||undefined
+        });
+      }else if(CFG.useServer&&!CFG.capiEnabled&&!testSession){
+        warn('capi_domain_not_configured');
+      }
+    }
+
     function emit(eventName,actionKey,cooldownMs){
       if(eventName==='Purchase'){
         warn('purchase_blocked_on_browser');
@@ -791,52 +867,18 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       if(!canFire(actionKey||eventName,cooldownMs===undefined?4000:cooldownMs)) return null;
 
       var eventId='rrbfy_web_'+makeUuid();
-      var href=sanitizedHref();
-      var fbp=getFbp();
-      var fbc=getFbc();
-      var ctxTok=getContextToken();
-      var targetBrowserPids=activeBrowserPixelIds();
 
-      if(CFG.useBrowser&&window.fbq){
-        targetBrowserPids.forEach(function(pid){
-          var fired=false;
-          try{
-            window.fbq('trackSingle',pid,eventName,{},{eventID:eventId});
-            fired=true;
-          }catch(_e){ warn('fbq_track_failed'); }
-          // Report independent browser telemetry ONLY when trackSingle actually executed in a test session
-          if(fired&&testSession){
-            postEvent({
-              eventName:'BrowserTelemetry',
-              reportedEventName:eventName,
-              pixelId:pid,
-              eventId:eventId,
-              sourceUrl:href,
-              contextToken:ctxTok||undefined,
-              testSession:testSession
-            },false);
-          }
-        });
+      // Defer browser init & event dispatch until server resolves sessionPixelId (Etapa 2)
+      if(testSession&&!testSessionReady){
+        pendingTestEvents.push({eventName:eventName,eventId:eventId});
+        return eventId;
       }
 
-      if(CFG.useServer&&(CFG.capiEnabled||testSession)){
-        postEvent({
-          eventName:eventName,
-          eventId:eventId,
-          sourceUrl:href,
-          fbp:fbp||undefined,
-          fbc:fbc||undefined,
-          contextToken:ctxTok||undefined,
-          installToken:CFG.installToken||undefined,
-          testSession:testSession||undefined
-        },true);
-      }else if(CFG.useServer&&!CFG.capiEnabled&&!testSession){
-        warn('capi_domain_not_configured');
-      }
+      dispatchResolvedEvent(eventName,eventId);
       return eventId;
     }
 
-    // Optional explicit telemetry heartbeat during script load when test session is active
+    // Resolve active test session on server BEFORE any browser fbq('init') or PageView fires!
     if(testSession){
       postEvent({
         eventName:'ScriptLoaded',
@@ -844,19 +886,33 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
         sourceUrl:sanitizedHref(),
         contextToken:getContextToken()||undefined,
         testSession:testSession
-      },false);
+      },function(){
+        flushPendingTestEvents();
+      });
     }
 
-    // Expose safe programmatic API for custom buttons/forms/downsell JS redirects, consent and test cleanup
-    window.RRBFY=window.RRBFY||{};
-    window.RRBFY.setConsent=function(granted){
+    // Global synchronized consent API shared across UTM and all Pixel configs (Etapa 4)
+    window.__rrbfyConsentListeners=window.__rrbfyConsentListeners||[];
+    window.__rrbfyConsentListeners.push(function(granted){
       consentGranted=Boolean(granted);
-      window.__rrbfyConsent=consentGranted;
       if(consentGranted){
-        ensureFbqInit();
+        if(!testSession||testSessionReady) ensureFbqInit();
         emit('PageView','pv:consent:'+((window.location.pathname||'/')+(window.location.search||'')),2000);
       }
-    };
+    });
+
+    window.RRBFY=window.RRBFY||{};
+    if(!window.__rrbfySetConsentInstalled){
+      window.__rrbfySetConsentInstalled=true;
+      window.RRBFY.setConsent=function(granted){
+        var g=Boolean(granted);
+        window.__rrbfyConsent=g;
+        var list=window.__rrbfyConsentListeners||[];
+        for(var i=0;i<list.length;i++){
+          try{ list[i](g); }catch(_e){ warn('consent_listener_failed'); }
+        }
+      };
+    }
     window.RRBFY.endTestSession=function(){
       clearTestSession();
     };

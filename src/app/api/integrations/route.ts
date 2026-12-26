@@ -602,12 +602,24 @@ export async function POST(request: Request) {
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
 
     if (data?.id) {
-      await savePixelSecrets({
+      const hasAnySecretToSave = Boolean(v.accessToken) || v.pixelCredentials.length > 0;
+      const secretRes = await savePixelSecrets({
         pixelConfigId: String(data.id),
         userId: user.id,
         sharedAccessToken: v.accessToken,
         pixelCredentials: v.pixelCredentials,
       });
+      if (hasAnySecretToSave && !secretRes.saved) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              "O Pixel foi criado, mas não foi possível persistir as credenciais CAPI com segurança no servidor.",
+            code: secretRes.errorCode ?? "secret_save_failed",
+          },
+          { status: 500 },
+        );
+      }
     }
 
     return NextResponse.json({
@@ -666,15 +678,26 @@ export async function POST(request: Request) {
     }
 
     const existingSecrets = await loadPixelSecrets(id, user.id);
-    const effectiveSharedToken = v.hasAccessTokenInput
-      ? v.accessToken
-      : existingSecrets.sharedAccessToken;
+    const clearSharedToken = Boolean(body.clear_access_token);
+    const removeCredIds = new Set(
+      Array.isArray(body.remove_pixel_credential_ids)
+        ? body.remove_pixel_credential_ids.map((x) => String(x).trim())
+        : [],
+    );
 
-    // Merge new per-pixel credentials with existing ones for pixels still in this config
+    const effectiveSharedToken = clearSharedToken
+      ? null
+      : v.hasAccessTokenInput
+        ? v.accessToken
+        : existingSecrets.sharedAccessToken;
+
+    // Merge new per-pixel credentials with existing ones for pixels still in this config (honoring explicit revocations)
     const allowedSet = new Set(v.pixelIds);
     const mergedCredsMap = new Map<string, string>();
     for (const old of existingSecrets.pixelCredentials) {
-      if (allowedSet.has(old.pixel_id)) mergedCredsMap.set(old.pixel_id, old.access_token);
+      if (allowedSet.has(old.pixel_id) && !removeCredIds.has(old.pixel_id)) {
+        mergedCredsMap.set(old.pixel_id, old.access_token);
+      }
     }
     for (const next of v.pixelCredentials) {
       if (allowedSet.has(next.pixel_id)) mergedCredsMap.set(next.pixel_id, next.access_token);
@@ -735,9 +758,6 @@ export async function POST(request: Request) {
       purchase_value_mode: v.purchaseValueMode,
       status: v.status,
     };
-    if (v.hasAccessTokenInput && v.accessToken) {
-      basePatch.access_token = v.accessToken;
-    }
     if (v.clearTestEventCode) {
       basePatch.test_event_code = null;
     }
@@ -778,12 +798,28 @@ export async function POST(request: Request) {
 
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
 
-    await savePixelSecrets({
+    const secretChanged =
+      v.hasAccessTokenInput ||
+      clearSharedToken ||
+      v.pixelCredentials.length > 0 ||
+      removeCredIds.size > 0;
+    const secretRes = await savePixelSecrets({
       pixelConfigId: id,
       userId: user.id,
       sharedAccessToken: effectiveSharedToken,
       pixelCredentials: mergedCreds,
     });
+    if (secretChanged && !secretRes.saved) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "As configurações foram atualizadas, mas não foi possível salvar/revogar as credenciais CAPI com segurança no servidor.",
+          code: secretRes.errorCode ?? "secret_save_failed",
+        },
+        { status: 500 },
+      );
+    }
 
     return NextResponse.json({
       ok: true,
@@ -791,6 +827,7 @@ export async function POST(request: Request) {
       connection_status: connectionStatus,
       validated_pixel_ids: validatedPixelIds,
       token_check: tokenCheck,
+      secrets_saved: secretRes.saved,
       schemaMigrationPending,
     });
   }
