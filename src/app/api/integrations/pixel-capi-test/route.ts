@@ -7,7 +7,6 @@ import {
   sendCapiTest,
   validCapiTestCode,
 } from "@/lib/meta/capi-test";
-import { TEST_CONFIG_ID, TEST_PIXEL_ID } from "@/lib/meta/web-event-test";
 import { isOriginAuthorizedForDomains, parseAllowedDomains } from "@/lib/tracking/domains";
 import { loadPixelSecrets } from "@/lib/tracking/pixel-secrets";
 import { checkDistributedCapiTestRateLimit } from "@/lib/tracking/rate-limit";
@@ -195,11 +194,11 @@ export async function POST(request: Request) {
     );
   }
 
-  if (simulatedPurchase && (id !== TEST_CONFIG_ID || pixelId !== TEST_PIXEL_ID)) {
+  if (simulatedPurchase && (pixel.is_dedicated_test !== true || !validCapiTestCode(ephemeralCode))) {
     return reply(
       {
         ok: false,
-        error: "Purchase simulado disponível somente no pixel de teste dedicado.",
+        error: "Purchase simulado exige um Pixel dedicado de teste e um código TEST válido e temporário.",
       },
       403,
     );

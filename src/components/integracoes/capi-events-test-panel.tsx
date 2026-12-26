@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button";
 import type { PixelConfigItem } from "./pixel-panel";
 
 type CapiDiagnosticResult = {
-  kind: "diagnostic";
+  kind: "diagnostic" | "simulated_purchase";
   pixelId: string;
   pixelName: string;
   eventName: string;
@@ -117,7 +117,7 @@ export function CapiEventsTestPanel({
   const [selectedId, setSelectedId] = useState<string>(dashboardPixels[0]?.id ?? "");
   const [selectedMetaPixelId, setSelectedMetaPixelId] = useState<string>("");
   const [testCode, setTestCode] = useState("");
-  const [testKind, setTestKind] = useState<"diagnostic" | "page_session">("diagnostic");
+  const [testKind, setTestKind] = useState<"diagnostic" | "page_session" | "simulated_purchase">("diagnostic");
   const [pageUrl, setPageUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [endingSession, setEndingSession] = useState(false);
@@ -143,6 +143,10 @@ export function CapiEventsTestPanel({
       setError("Selecione um Pixel pertencente ao dashboard ativo.");
       return;
     }
+    if (testKind === "simulated_purchase" && !selectedPixel.is_dedicated_test) {
+      setError("Purchase simulado é permitido somente em um Pixel dedicado de teste.");
+      return;
+    }
     const cleanCode = testCode.trim();
     if (!/^TEST[A-Z0-9]{1,64}$/i.test(cleanCode)) {
       setError("Informe um código de evento de teste válido fornecido pela Meta (ex.: TEST3223).");
@@ -158,7 +162,7 @@ export function CapiEventsTestPanel({
 
     setSubmitting(true);
     setError(null);
-    if (testKind === "diagnostic") {
+    if (testKind !== "page_session") {
       setDiagResult(null);
     } else {
       setSessionResult(null);
@@ -191,7 +195,7 @@ export function CapiEventsTestPanel({
         return;
       }
 
-      if (testKind === "diagnostic") {
+      if (testKind !== "page_session") {
         setDiagResult(json as unknown as CapiDiagnosticResult);
       } else {
         setSessionResult(json as unknown as PageSessionResult);
@@ -276,6 +280,7 @@ export function CapiEventsTestPanel({
                 onChange={(e) => {
                   setSelectedId(e.target.value);
                   setSelectedMetaPixelId("");
+                  setTestKind("diagnostic");
                   setDiagResult(null);
                   setSessionResult(null);
                   setSessionEvents([]);
@@ -346,7 +351,7 @@ export function CapiEventsTestPanel({
                 className="input"
                 value={testKind}
                 onChange={(e) => {
-                  setTestKind(e.target.value as "diagnostic" | "page_session");
+                  setTestKind(e.target.value as "diagnostic" | "page_session" | "simulated_purchase");
                   setDiagResult(null);
                   setSessionResult(null);
                   setError(null);
@@ -358,6 +363,9 @@ export function CapiEventsTestPanel({
                 <option value="page_session">
                   Teste de rastreamento da página (PageView + InitiateCheckout reais)
                 </option>
+                {selectedPixel?.is_dedicated_test && (
+                  <option value="simulated_purchase">Purchase simulado (R$ 0,00 — somente teste dedicado)</option>
+                )}
               </select>
             </div>
 
@@ -417,6 +425,10 @@ export function CapiEventsTestPanel({
             comunicação com a Meta CAPI. Não comprova sozinho que o script ou os botões da
             página de vendas estejam funcionando.
           </p>
+        ) : testKind === "simulated_purchase" ? (
+          <p className="text-[11px] text-muted">
+            <strong className="text-fg">Escopo deste teste:</strong> envia Purchase de R$ 0,00, com código TEST, somente ao Pixel dedicado. Não cria pedido nem comprova o webhook.
+          </p>
         ) : (
           <p className="text-[11px] text-muted">
             <strong className="text-fg">Escopo deste teste:</strong> gera um link temporário
@@ -442,7 +454,8 @@ export function CapiEventsTestPanel({
               submitting ||
               !selectedPixel ||
               selectedPixel.status !== "active" ||
-              selectedPixel.delivery_method === "browser"
+              selectedPixel.delivery_method === "browser" ||
+              (testKind === "simulated_purchase" && !selectedPixel.is_dedicated_test)
             }
           >
             {submitting ? (
@@ -456,7 +469,9 @@ export function CapiEventsTestPanel({
               ? "Processando..."
               : testKind === "diagnostic"
                 ? "Enviar evento de teste CAPI"
-                : "Iniciar sessão de teste da página"}
+                : testKind === "simulated_purchase"
+                  ? "Enviar Purchase simulado"
+                  : "Iniciar sessão de teste da página"}
           </Button>
         </div>
 
@@ -471,7 +486,7 @@ export function CapiEventsTestPanel({
                   <AlertTriangle className="size-4 text-chart-amber" />
                 )}
                 <strong className="text-sm text-fg">
-                  Resultado do Teste de Conexão CAPI
+                  {diagResult.kind === "simulated_purchase" ? "Resultado do Purchase simulado" : "Resultado do Teste de Conexão CAPI"}
                 </strong>
               </div>
               <Badge tone={statusBadgeTone(diagResult.result.status)}>

@@ -466,3 +466,24 @@ test("Homologação: estado compartilhado de sessão bloqueia outro pixel nas DU
     true,
   );
 });
+
+
+test("Homologação: consentimento repetido não duplica PageView e falha do fbq não impede CAPI", async () => {
+  const fetched: string[] = [];
+  const win = {
+    location: { href: "https://loja.vercel.app/", hostname: "loja.vercel.app", pathname: "/", search: "", origin: "https://loja.vercel.app" },
+    fbq: () => { throw new Error("browser unavailable"); },
+    addEventListener: () => {},
+  };
+  vm.runInContext(makePixelScript("cfg-release", ["1111111111"]), vm.createContext({
+    window: win, document: makeFakeDocument(), sessionStorage: makeMemoryStorage(), localStorage: makeMemoryStorage(), history: { replaceState: () => {} }, URL, URLSearchParams,
+    fetch: (_u: string, init?: { body?: string }) => {
+      fetched.push(JSON.parse(init?.body ?? "{}").eventName);
+      return Promise.resolve({ json: () => Promise.resolve({ status: "accepted" }) });
+    }, console: { warn: () => {}, info: () => {} },
+  }));
+  const api = (win as unknown as { RRBFY: {setConsent: (value: boolean) => void} }).RRBFY;
+  api.setConsent(true); api.setConsent(true); api.setConsent(true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(fetched, ["PageView"]);
+});

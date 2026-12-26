@@ -761,6 +761,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
     }
 
     function ensureFbqInit(){
+      try{
       if(!CFG.useBrowser||!consentGranted) return;
       var pids=activeBrowserPixelIds();
       if(pids.length===0) return;
@@ -775,10 +776,11 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       window.__rrbfyInitPids=window.__rrbfyInitPids||{};
       pids.forEach(function(pid){
         if(!window.__rrbfyInitPids[pid]){
-          window.__rrbfyInitPids[pid]=true;
           window.fbq('init',pid);
+          window.__rrbfyInitPids[pid]=true;
         }
       });
+      }catch(_e){ warn('fbq_init_failed'); }
     }
 
     if(!qsTargetsAnother && !testSessionBlocked && (!testSession||testSessionReady)){
@@ -814,7 +816,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
             mode:'cors',
             credentials:sameOriginTest?'same-origin':'omit',
             // Send only the origin, never the temporary session query string.
-            referrerPolicy:'origin',
+            referrerPolicy:'strict-origin',
             keepalive:true,
             headers:{'Content-Type':'application/json'},
             body:json
@@ -895,6 +897,7 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
 
       if(CFG.useBrowser&&window.fbq){
         targetBrowserPids.forEach(function(pid){
+          if(!window.__rrbfyInitPids || !window.__rrbfyInitPids[pid]) return;
           var fired=false;
           try{
             window.fbq('trackSingle',pid,eventName,{},{eventID:eventId});
@@ -979,18 +982,27 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
       });
     }
 
+    // A page view must be emitted once per actual route, not once per consent button click.
+    var pageViewRoute=null;
+    function emitPageViewForCurrentRoute(){
+      var route=(window.location.pathname||'/')+(window.location.search||'');
+      if(pageViewRoute===route) return;
+      if(emit('PageView','pv:'+route,2000)) pageViewRoute=route;
+    }
+
     // Global synchronized consent API shared across UTM and all Pixel configs (Etapa 4)
     window.__rrbfyConsentListeners=window.__rrbfyConsentListeners||[];
     window.__rrbfyConsentListeners.push(function(granted){
       consentGranted=Boolean(granted);
       if(!consentGranted){
         // Immediately drop any queued events when consent is revoked!
+        if(pendingTestEvents.some(function(item){return item.eventName==='PageView';})) pageViewRoute=null;
         pendingTestEvents=[];
         return;
       }
       if(!qsTargetsAnother && !testSessionBlocked){
         if(!testSession||testSessionReady) ensureFbqInit();
-        emit('PageView','pv:consent:'+((window.location.pathname||'/')+(window.location.search||'')),2000);
+        emitPageViewForCurrentRoute();
       }
     });
 
@@ -1022,14 +1034,14 @@ export function buildUniversalPixelScript(input: BuildUniversalPixelScriptInput)
 
     // Initial PageView
     var lastRoute=(window.location.pathname||'/')+(window.location.search||'');
-    emit('PageView','pv:'+lastRoute,2000);
+    emitPageViewForCurrentRoute();
 
     // SPA route-change tracking (ignores history.pushState back-guards on the same URL!)
     function checkRoute(){
       var nextRoute=(window.location.pathname||'/')+(window.location.search||'');
       if(nextRoute!==lastRoute){
         lastRoute=nextRoute;
-        emit('PageView','pv:'+nextRoute,1500);
+        emitPageViewForCurrentRoute();
       }
     }
     if(typeof window.addEventListener==='function'){
