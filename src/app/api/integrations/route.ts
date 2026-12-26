@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import {
   resolveHotmartBasicCandidates,
@@ -7,6 +8,16 @@ import {
 } from "@/lib/webhooks/hotmart-sync";
 import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
 import { loadDashboardMetaHierarchy } from "@/lib/meta/accounts-hierarchy";
+import { checkPixelConnection } from "@/lib/meta/pixel-connection";
+import {
+  loadPixelSecrets,
+  loadPixelSecretsForConfigIds,
+} from "@/lib/tracking/pixel-secrets";
+import {
+  computePixelConnectionStatus,
+  validatePixelPayload,
+} from "@/lib/tracking/pixel-validation";
+import { resolvePixelDestinations } from "@/lib/tracking/universal-pixel";
 
 function maskSecret(val: string | null | undefined): string | null {
   if (!val) return null;
@@ -44,7 +55,7 @@ export async function GET(request: Request) {
   let pxQuery = supabase
     .from("pixels_config")
     .select(
-      "id,name,pixel_id,platform,product_name,status,access_token,test_event_code,delivery_method,domain_verified,dashboard_id,nickname,lead_enabled,atc_enabled,ic_enabled,ic_rule_type,ic_button_text,purchase_send_mode,purchase_value_mode",
+      "id,name,pixel_id,platform,product_name,status,test_event_code,delivery_method,domain_verified,dashboard_id,nickname,lead_enabled,atc_enabled,ic_enabled,ic_rule_type,ic_button_text,purchase_send_mode,purchase_value_mode,allowed_domains,validated_pixel_ids,ad_account_id,connection_status,is_dedicated_test,lead_rule_type,lead_rule_value,atc_rule_type,atc_rule_value,last_validated_at,last_activity_at",
     )
     .eq("user_id", user.id)
     .order("created_at", { ascending: false });
@@ -55,7 +66,7 @@ export async function GET(request: Request) {
     pxQuery = pxQuery.eq("dashboard_id", dashboardId);
   }
 
-  const [accountsRes, webhooksRes, pixelsRes, dashboardsRes] =
+  const [accountsRes, webhooksRes, initialPixelsRes, dashboardsRes] =
     await Promise.all([
       accQuery,
       whQuery,
@@ -66,6 +77,24 @@ export async function GET(request: Request) {
         .eq("user_id", user.id)
         .order("created_at", { ascending: true }),
     ]);
+
+  let pixelsRes = initialPixelsRes;
+  let schemaMigrationPending = false;
+  if (
+    pixelsRes.error &&
+    (pixelsRes.error.code === "42703" || pixelsRes.error.code === "PGRST204")
+  ) {
+    schemaMigrationPending = true;
+    let legacyPxQuery = supabase
+      .from("pixels_config")
+      .select(
+        "id,name,pixel_id,platform,product_name,status,test_event_code,delivery_method,domain_verified,dashboard_id,nickname,lead_enabled,atc_enabled,ic_enabled,ic_rule_type,ic_button_text,purchase_send_mode,purchase_value_mode",
+      )
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false });
+    if (dashboardId) legacyPxQuery = legacyPxQuery.eq("dashboard_id", dashboardId);
+    pixelsRes = (await legacyPxQuery) as typeof pixelsRes;
+  }
 
   if (accountsRes.error || webhooksRes.error || pixelsRes.error) {
     return NextResponse.json({ ok: false, error: "Não foi possível carregar as integrações do dashboard." }, { status: 500 });
@@ -131,32 +160,77 @@ export async function GET(request: Request) {
   }));
 
   const pixelsData = (pixelsRes.data ?? []) as Record<string, unknown>[];
+  const secretsMap = await loadPixelSecretsForConfigIds(
+    pixelsData.map((p) => String(p.id)),
+    user.id,
+  );
 
-  const pixels = pixelsData.map((p) => ({
-    id: String(p.id),
-    name: String(p.name),
-    pixel_id: String(p.pixel_id),
-    platform: String(p.platform),
-    product_name: (p.product_name as string | null) ?? null,
-    status: String(p.status),
-    has_access_token: Boolean(p.access_token),
-    access_token_masked: maskSecret(p.access_token as string | null | undefined),
-    test_event_code: (p.test_event_code as string | null) ?? null,
-    delivery_method: (p.delivery_method as string | undefined) ?? "both",
-    domain_verified: Boolean(p.domain_verified),
-    dashboard_id: (p.dashboard_id as string | null) ?? null,
-    nickname: (p.nickname as string | null) ?? null,
-    lead_enabled: Boolean(p.lead_enabled),
-    atc_enabled: Boolean(p.atc_enabled),
-    ic_enabled: p.ic_enabled !== false,
-    ic_rule_type: (p.ic_rule_type as string | undefined) ?? "contains_text",
-    ic_button_text: (p.ic_button_text as string | undefined) ?? "QUERO APROVEITAR",
-    purchase_send_mode: (p.purchase_send_mode as string | undefined) ?? "approved_only",
-    purchase_value_mode: (p.purchase_value_mode as string | undefined) ?? "sale_value",
-  }));
+  const pixels = pixelsData.map((p) => {
+    const pid = String(p.id);
+    const secretRec = secretsMap.get(pid);
+    const allowedDomains = Array.isArray(p.allowed_domains)
+      ? (p.allowed_domains as string[]).filter((d) => typeof d === "string" && d.trim())
+      : [];
+    const validatedPixelIds = Array.isArray(p.validated_pixel_ids)
+      ? (p.validated_pixel_ids as string[]).filter((d) => typeof d === "string" && d.trim())
+      : [];
+    const hasSharedToken = Boolean(secretRec?.sharedAccessToken);
+    const perPixelMeta = (secretRec?.pixelCredentials ?? []).map((entry) => ({
+      pixel_id: entry.pixel_id,
+      has_token: true,
+      token_masked: maskSecret(entry.access_token),
+    }));
+    const hasToken = hasSharedToken || perPixelMeta.length > 0;
+    const deliveryMethod = (p.delivery_method as string | undefined) ?? "both";
+    const status = String(p.status);
+    const rawConnStatus = String(p.connection_status ?? "");
+    const connectionStatus =
+      rawConnStatus ||
+      (status !== "active"
+        ? "inactive"
+        : deliveryMethod !== "browser" && (!hasToken || allowedDomains.length === 0)
+          ? "incomplete"
+          : "registered");
+
+    return {
+      id: pid,
+      name: String(p.name),
+      pixel_id: String(p.pixel_id),
+      platform: String(p.platform),
+      product_name: (p.product_name as string | null) ?? null,
+      status,
+      has_access_token: hasToken,
+      access_token_masked: maskSecret(secretRec?.sharedAccessToken),
+      pixel_credentials_meta: perPixelMeta,
+      validated_pixel_ids: validatedPixelIds,
+      test_event_code: (p.test_event_code as string | null) ?? null,
+      delivery_method: deliveryMethod,
+      domain_verified: Boolean(p.domain_verified),
+      dashboard_id: (p.dashboard_id as string | null) ?? null,
+      nickname: (p.nickname as string | null) ?? null,
+      lead_enabled: Boolean(p.lead_enabled),
+      lead_rule_type: (p.lead_rule_type as string | undefined) ?? "form_submit",
+      lead_rule_value: (p.lead_rule_value as string | null) ?? null,
+      atc_enabled: Boolean(p.atc_enabled),
+      atc_rule_type: (p.atc_rule_type as string | undefined) ?? "css_selector",
+      atc_rule_value: (p.atc_rule_value as string | null) ?? null,
+      ic_enabled: p.ic_enabled !== false,
+      ic_rule_type: (p.ic_rule_type as string | undefined) ?? "contains_text",
+      ic_button_text: (p.ic_button_text as string | undefined) ?? "QUERO APROVEITAR",
+      purchase_send_mode: (p.purchase_send_mode as string | undefined) ?? "approved_only",
+      purchase_value_mode: (p.purchase_value_mode as string | undefined) ?? "sale_value",
+      allowed_domains: allowedDomains,
+      ad_account_id: (p.ad_account_id as string | null) ?? null,
+      connection_status: connectionStatus,
+      is_dedicated_test: Boolean(p.is_dedicated_test),
+      last_validated_at: (p.last_validated_at as string | null) ?? null,
+      last_activity_at: (p.last_activity_at as string | null) ?? null,
+    };
+  });
 
   return NextResponse.json({
     ok: true,
+    schemaMigrationPending,
     businesses: metaHierarchy.businesses,
     accounts,
     webhooks,
@@ -406,166 +480,348 @@ export async function POST(request: Request) {
   }
 
   if (action === "create_pixel") {
-    const name = String(body.name ?? "").trim();
-    const pixelId = String(body.pixel_id ?? "").trim();
-    const accessToken = String(body.access_token ?? "").trim() || null;
-    const nickname = String(body.nickname ?? "").trim() || null;
-    const productName = String(body.product_name ?? "").trim() || null;
-    const testEventCode = String(body.test_event_code ?? "").trim() || null;
-    const deliveryMethod = String(body.delivery_method ?? "both");
-    const domainVerified = Boolean(body.domain_verified);
-    const dashboardId = body.dashboard_id ? String(body.dashboard_id) : null;
-
-    if (!name || !pixelId) {
-      return NextResponse.json({ ok: false, error: "Informe o nome e o ID do Pixel Meta." }, { status: 400 });
+    const validated = validatePixelPayload(body, { isUpdate: false });
+    if (!validated.ok) {
+      return NextResponse.json({ ok: false, error: validated.error }, { status: 400 });
     }
+    const v = validated.value;
 
-    const fullPayload = {
-      user_id: user.id,
-      platform: "meta",
-      name,
-      pixel_id: pixelId,
-      access_token: accessToken,
-      nickname,
-      product_name: productName,
-      test_event_code: testEventCode,
-      delivery_method: deliveryMethod,
-      domain_verified: domainVerified,
-      dashboard_id: dashboardId,
-      lead_enabled: Boolean(body.lead_enabled),
-      atc_enabled: Boolean(body.atc_enabled),
-      ic_enabled: body.ic_enabled !== false,
-      ic_rule_type: String(body.ic_rule_type ?? "contains_text"),
-      ic_button_text: String(body.ic_button_text ?? "QUERO APROVEITAR"),
-      purchase_send_mode: String(body.purchase_send_mode ?? "approved_only"),
-      purchase_value_mode: String(body.purchase_value_mode ?? "sale_value"),
-      status: "active",
-    };
+    // Verify dashboard ownership
+    const { data: dash, error: dashErr } = await supabase
+      .from("dashboards")
+      .select("id")
+      .eq("id", v.dashboardId)
+      .eq("user_id", user.id)
+      .maybeSingle();
+    if (dashErr) return NextResponse.json({ ok: false, error: "Falha ao verificar o dashboard." }, { status: 500 });
+    if (!dash) return NextResponse.json({ ok: false, error: "Dashboard não encontrado." }, { status: 404 });
 
-    let { data, error } = await supabase
-      .from("pixels_config")
-      .insert(fullPayload)
-      .select("id,name,pixel_id,platform,product_name,status")
-      .single();
-
-    if (error) {
-      // Fallback if migration 004 columns are not applied yet — keep dashboard_id!
-      const withDash = await supabase
-        .from("pixels_config")
-        .insert({
-          user_id: user.id,
-          platform: "meta",
-          name,
-          pixel_id: pixelId,
-          access_token: accessToken,
-          product_name: productName,
-          test_event_code: testEventCode,
-          dashboard_id: dashboardId,
-          status: "active",
-        })
-        .select("id,name,pixel_id,platform,product_name,status")
-        .single();
-
-      if (!withDash.error) {
-        data = withDash.data;
-        error = null;
-      } else {
-        // Last-resort fallback if migration 003 (dashboard_id) is also not applied yet
-        const baseRes = await supabase
-          .from("pixels_config")
-          .insert({
-            user_id: user.id,
-            platform: "meta",
-            name,
-            pixel_id: pixelId,
-            access_token: accessToken,
-            product_name: productName,
-            test_event_code: testEventCode,
-            status: "active",
-          })
-          .select("id,name,pixel_id,platform,product_name,status")
-          .single();
-        data = baseRes.data;
-        error = baseRes.error;
+    // Verify optional ad account ownership & dashboard coherence
+    if (v.adAccountId) {
+      const { data: acc } = await supabase
+        .from("ad_accounts")
+        .select("id")
+        .eq("id", v.adAccountId)
+        .eq("user_id", user.id)
+        .eq("dashboard_id", v.dashboardId)
+        .maybeSingle();
+      if (!acc) {
+        return NextResponse.json(
+          { ok: false, error: "A conta de anúncios selecionada não pertence a este dashboard." },
+          { status: 400 },
+        );
       }
     }
 
-    if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-    return NextResponse.json({ ok: true, pixel: data });
+    const createDestinations = resolvePixelDestinations({
+      pixel_id: v.pixelIdString,
+      access_token: v.accessToken,
+      pixel_credentials: v.pixelCredentials,
+      validated_pixel_ids: v.pixelIds,
+    });
+    const validatedPixelIds: string[] = [];
+    let tokenCheck: "ok" | "auth_rejected" | "inconclusive" | "unavailable" | "not_checked" = "not_checked";
+    if (v.deliveryMethod !== "browser" && createDestinations.some((d) => Boolean(d.accessToken))) {
+      const checks = await Promise.all(
+        createDestinations.map((d) => checkPixelConnection(d.pixelId, d.accessToken)),
+      );
+      checks.forEach((c) => {
+        if (c.status === "readable") validatedPixelIds.push(c.pixelId);
+      });
+      if (checks.some((c) => c.status === "auth_rejected")) tokenCheck = "auth_rejected";
+      else if (checks.every((c) => c.status === "readable")) tokenCheck = "ok";
+      else if (checks.some((c) => c.status === "access_unconfirmed")) tokenCheck = "inconclusive";
+      else tokenCheck = "unavailable";
+    }
+
+    const connectionStatus = computePixelConnectionStatus({
+      status: v.status,
+      deliveryMethod: v.deliveryMethod,
+      hasToken: createDestinations.some((d) => Boolean(d.accessToken)),
+      allowedDomains: v.allowedDomains,
+      atcEnabled: v.atcEnabled,
+      atcRuleType: v.atcRuleType,
+      atcRuleValue: v.atcRuleValue,
+      tokenCheck,
+    });
+
+    if (!isAdminConfigured) {
+      return NextResponse.json(
+        { ok: false, error: "Servidor administrativo indisponível para salvar credenciais com segurança." },
+        { status: 503 },
+      );
+    }
+
+    const admin = createAdminClient();
+    const atomicConfig = {
+      name: v.name,
+      pixel_id: v.pixelIdString,
+      nickname: v.nickname,
+      product_name: v.productName,
+      delivery_method: v.deliveryMethod,
+      domain_verified: v.allowedDomains.length > 0,
+      allowed_domains: v.allowedDomains,
+      validated_pixel_ids: validatedPixelIds,
+      ad_account_id: v.adAccountId,
+      connection_status: connectionStatus,
+      is_dedicated_test: Boolean(v.isDedicatedTest),
+      lead_enabled: v.leadEnabled,
+      lead_rule_type: v.leadRuleType,
+      lead_rule_value: v.leadRuleValue,
+      atc_enabled: v.atcEnabled,
+      atc_rule_type: v.atcRuleType,
+      atc_rule_value: v.atcRuleValue,
+      ic_enabled: v.icEnabled,
+      ic_rule_type: v.icRuleType,
+      ic_button_text: v.icButtonText,
+      purchase_send_mode: v.purchaseSendMode,
+      purchase_value_mode: v.purchaseValueMode,
+      status: v.status,
+    };
+
+    const { data, error } = await admin.rpc("rrbfy_create_pixel_atomic", {
+      p_user_id: user.id,
+      p_dashboard_id: v.dashboardId,
+      p_config: atomicConfig,
+      p_shared_token: v.accessToken,
+      p_pixel_credentials: v.pixelCredentials,
+    });
+
+    if (error) {
+      console.warn("[rrbfy integrations] create_pixel_atomic failed", error.code);
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            error.code === "PGRST202" || error.code === "42883"
+              ? "Migration 016 pendente: função atômica de criação de Pixel não encontrada."
+              : "Não foi possível criar o Pixel e salvar suas credenciais de forma atômica.",
+          code: error.code ?? "create_failed",
+        },
+        { status: 500 },
+      );
+    }
+
+    return NextResponse.json({
+      ok: true,
+      pixel: data,
+      connection_status: connectionStatus,
+      validated_pixel_ids: validatedPixelIds,
+      token_check: tokenCheck,
+      secrets_saved: Boolean(v.accessToken) || v.pixelCredentials.length > 0,
+      schemaMigrationPending: false,
+    });
   }
 
   if (action === "update_pixel") {
     const id = String(body.id ?? "").trim();
-    const name = String(body.name ?? "").trim();
-    const pixelId = String(body.pixel_id ?? "").trim();
-    const accessToken = String(body.access_token ?? "").trim();
-    const nickname = String(body.nickname ?? "").trim() || null;
-    const productName = String(body.product_name ?? "").trim() || null;
-    const deliveryMethod = String(body.delivery_method ?? "both");
-    const hasTestCodeKey = Object.prototype.hasOwnProperty.call(
-      body,
-      "test_event_code",
-    );
-    const testEventCode = String(body.test_event_code ?? "").trim() || null;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      return NextResponse.json({ ok: false, error: "ID do registro de Pixel inválido." }, { status: 400 });
+    }
 
-    if (!id || !name || !pixelId) {
+    const validated = validatePixelPayload(body, { isUpdate: true });
+    if (!validated.ok) {
+      return NextResponse.json({ ok: false, error: validated.error }, { status: 400 });
+    }
+    const v = validated.value;
+
+    const { data: existingRow, error: exErr } = await supabase
+      .from("pixels_config")
+      .select("id,dashboard_id,status")
+      .eq("id", id)
+      .eq("user_id", user.id)
+      .maybeSingle();
+    if (exErr) return NextResponse.json({ ok: false, error: "Falha ao verificar o Pixel." }, { status: 500 });
+    if (!existingRow) return NextResponse.json({ ok: false, error: "Pixel não encontrado." }, { status: 404 });
+
+    const effectiveDashboardId = String(existingRow.dashboard_id ?? v.dashboardId ?? "").trim();
+    if (v.dashboardId && existingRow.dashboard_id && v.dashboardId !== existingRow.dashboard_id) {
       return NextResponse.json(
-        { ok: false, error: "Informe o ID do registro, nome e ID do Pixel Meta." },
+        { ok: false, error: "Não é permitido transferir um Pixel entre dashboards por esta rota." },
+        { status: 403 },
+      );
+    }
+
+    if (v.adAccountId && effectiveDashboardId) {
+      const { data: acc } = await supabase
+        .from("ad_accounts")
+        .select("id")
+        .eq("id", v.adAccountId)
+        .eq("user_id", user.id)
+        .eq("dashboard_id", effectiveDashboardId)
+        .maybeSingle();
+      if (!acc) {
+        return NextResponse.json(
+          { ok: false, error: "A conta de anúncios selecionada não pertence a este dashboard." },
+          { status: 400 },
+        );
+      }
+    }
+
+    const existingSecrets = await loadPixelSecrets(id, user.id);
+    const clearSharedToken = Boolean(body.clear_access_token);
+    const removeCredIds = new Set(
+      Array.isArray(body.remove_pixel_credential_ids)
+        ? body.remove_pixel_credential_ids.map((x) => String(x).trim())
+        : [],
+    );
+
+    const effectiveSharedToken = clearSharedToken
+      ? null
+      : v.hasAccessTokenInput
+        ? v.accessToken
+        : existingSecrets.sharedAccessToken;
+
+    // Merge new per-pixel credentials with existing ones for pixels still in this config (honoring explicit revocations)
+    const allowedSet = new Set(v.pixelIds);
+    const mergedCredsMap = new Map<string, string>();
+    for (const old of existingSecrets.pixelCredentials) {
+      if (allowedSet.has(old.pixel_id) && !removeCredIds.has(old.pixel_id)) {
+        mergedCredsMap.set(old.pixel_id, old.access_token);
+      }
+    }
+    for (const next of v.pixelCredentials) {
+      if (allowedSet.has(next.pixel_id)) mergedCredsMap.set(next.pixel_id, next.access_token);
+    }
+    const mergedCreds = Array.from(mergedCredsMap.entries()).map(
+      ([pixel_id, access_token]) => ({ pixel_id, access_token }),
+    );
+
+    const updateDestinations = resolvePixelDestinations({
+      pixel_id: v.pixelIdString,
+      access_token: effectiveSharedToken,
+      pixel_credentials: mergedCreds,
+      validated_pixel_ids: v.pixelIds,
+    });
+    const validatedPixelIds: string[] = [];
+    let tokenCheck: "ok" | "auth_rejected" | "inconclusive" | "unavailable" | "not_checked" = "not_checked";
+    if (
+      v.status === "active" &&
+      v.deliveryMethod !== "browser" &&
+      updateDestinations.some((d) => Boolean(d.accessToken))
+    ) {
+      const checks = await Promise.all(
+        updateDestinations.map((d) => checkPixelConnection(d.pixelId, d.accessToken)),
+      );
+      checks.forEach((c) => {
+        if (c.status === "readable") validatedPixelIds.push(c.pixelId);
+      });
+      if (checks.some((c) => c.status === "auth_rejected")) tokenCheck = "auth_rejected";
+      else if (checks.every((c) => c.status === "readable")) tokenCheck = "ok";
+      else if (checks.some((c) => c.status === "access_unconfirmed")) tokenCheck = "inconclusive";
+      else tokenCheck = "unavailable";
+    }
+
+    const connectionStatus = computePixelConnectionStatus({
+      status: v.status,
+      deliveryMethod: v.deliveryMethod,
+      hasToken: updateDestinations.some((d) => Boolean(d.accessToken)),
+      allowedDomains: v.allowedDomains,
+      atcEnabled: v.atcEnabled,
+      atcRuleType: v.atcRuleType,
+      atcRuleValue: v.atcRuleValue,
+      tokenCheck,
+    });
+
+    if (!isAdminConfigured) {
+      return NextResponse.json(
+        { ok: false, error: "Servidor administrativo indisponível para salvar credenciais com segurança." },
+        { status: 503 },
+      );
+    }
+
+    const secretChanged =
+      v.hasAccessTokenInput ||
+      clearSharedToken ||
+      v.pixelCredentials.length > 0 ||
+      removeCredIds.size > 0;
+
+    const admin = createAdminClient();
+    const atomicPatch = {
+      name: v.name,
+      pixel_id: v.pixelIdString,
+      nickname: v.nickname,
+      product_name: v.productName,
+      delivery_method: v.deliveryMethod,
+      domain_verified: v.allowedDomains.length > 0,
+      allowed_domains: v.allowedDomains,
+      validated_pixel_ids: validatedPixelIds,
+      ad_account_id: v.adAccountId,
+      connection_status: connectionStatus,
+      clear_test_event_code: v.clearTestEventCode,
+      lead_enabled: v.leadEnabled,
+      lead_rule_type: v.leadRuleType,
+      lead_rule_value: v.leadRuleValue,
+      atc_enabled: v.atcEnabled,
+      atc_rule_type: v.atcRuleType,
+      atc_rule_value: v.atcRuleValue,
+      ic_enabled: v.icEnabled,
+      ic_rule_type: v.icRuleType,
+      ic_button_text: v.icButtonText,
+      purchase_send_mode: v.purchaseSendMode,
+      purchase_value_mode: v.purchaseValueMode,
+      status: v.status,
+    };
+
+    const { data, error } = await admin.rpc("rrbfy_update_pixel_atomic", {
+      p_id: id,
+      p_user_id: user.id,
+      p_patch: atomicPatch,
+      p_update_secrets: secretChanged,
+      p_shared_token: effectiveSharedToken,
+      p_pixel_credentials: mergedCreds,
+    });
+
+    if (error) {
+      console.warn("[rrbfy integrations] update_pixel_atomic failed", error.code);
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            error.code === "PGRST202" || error.code === "42883"
+              ? "Migration 016 pendente: função atômica de atualização de Pixel não encontrada."
+              : "Não foi possível atualizar o Pixel e suas credenciais de forma atômica.",
+          code: error.code ?? "update_failed",
+        },
+        { status: 500 },
+      );
+    }
+
+    return NextResponse.json({
+      ok: true,
+      pixel: data,
+      connection_status: connectionStatus,
+      validated_pixel_ids: validatedPixelIds,
+      token_check: tokenCheck,
+      secrets_saved: secretChanged,
+      schemaMigrationPending: false,
+    });
+  }
+
+  if (action === "set_dedicated_test") {
+    const id = String(body.id ?? "").trim();
+    const dashboardId = String(body.dashboard_id ?? "").trim();
+    const isDedicatedTest = body.is_dedicated_test;
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(dashboardId) ||
+      typeof isDedicatedTest !== "boolean" ||
+      body.confirm !== true
+    ) {
+      return NextResponse.json(
+        { ok: false, error: "Informe id, dashboard_id, is_dedicated_test e confirme a alteração." },
         { status: 400 },
       );
     }
 
-    const fullPatch: Record<string, unknown> = {
-      name,
-      pixel_id: pixelId,
-      nickname,
-      product_name: productName,
-      delivery_method: deliveryMethod,
-      lead_enabled: Boolean(body.lead_enabled),
-      atc_enabled: Boolean(body.atc_enabled),
-      ic_enabled: body.ic_enabled !== false,
-      ic_rule_type: String(body.ic_rule_type ?? "contains_text"),
-      ic_button_text: String(body.ic_button_text ?? "QUERO APROVEITAR"),
-      purchase_send_mode: String(body.purchase_send_mode ?? "approved_only"),
-      purchase_value_mode: String(body.purchase_value_mode ?? "sale_value"),
-    };
-    if (hasTestCodeKey) {
-      fullPatch.test_event_code = testEventCode;
-    }
-    if (accessToken) {
-      fullPatch.access_token = accessToken;
-    }
-
-    let { data, error } = await supabase
+    const { data, error } = await supabase
       .from("pixels_config")
-      .update(fullPatch)
+      .update({ is_dedicated_test: isDedicatedTest })
       .eq("id", id)
+      .eq("dashboard_id", dashboardId)
       .eq("user_id", user.id)
-      .select("id,name,pixel_id,platform,product_name,status")
+      .select("id,is_dedicated_test")
       .single();
-
-    if (error) {
-      const minimalPatch: Record<string, unknown> = {
-        name,
-        pixel_id: pixelId,
-        product_name: productName,
-      };
-      if (hasTestCodeKey) {
-        minimalPatch.test_event_code = testEventCode;
-      }
-      if (accessToken) {
-        minimalPatch.access_token = accessToken;
-      }
-      const fallback = await supabase
-        .from("pixels_config")
-        .update(minimalPatch)
-        .eq("id", id)
-        .eq("user_id", user.id)
-        .select("id,name,pixel_id,platform,product_name,status")
-        .single();
-      data = fallback.data;
-      error = fallback.error;
-    }
 
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     return NextResponse.json({ ok: true, pixel: data });

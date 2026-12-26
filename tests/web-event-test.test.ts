@@ -31,11 +31,12 @@ test("no send without test code or actual client IP",async()=>{
   }
 });
 function browser(mode:"browser"|"server"|"both",url=TEST_URL){
-  const calls:unknown[][]=[], posts:Record<string,unknown>[]=[], listeners:Record<string,(e:any)=>void>={};
+  type ClickEvent = { isTrusted: boolean; target: { closest: () => { innerText: string } } };
+  const calls:unknown[][]=[], posts:Record<string,unknown>[]=[], listeners:Record<string,(e:ClickEvent)=>void>={};
   let seq=0;
   const window={crypto:{randomUUID:()=>`12345678-1234-4abc-8abc-123456789ab${++seq}`},fbq:(...args:unknown[])=>calls.push(args)};
-  const sandbox={window,location:{href:url},document:{addEventListener:(name:string,fn:(e:any)=>void)=>listeners[name]=fn},
-    console:{info(){},warn(){}},fetch:async(_url:string,options:RequestInit)=>{posts.push(JSON.parse(String(options.body)));return {json:async()=>({status:"accepted"})}}};
+  const sandbox={window,location:{href:url},document:{addEventListener:(name:string,fn:(e:ClickEvent)=>void)=>listeners[name]=fn},
+    console:{info(){},warn(){}},fetch:async(_url:string,options:RequestInit)=>{posts.push(JSON.parse(String(options.body)) as Record<string,unknown>);return {json:async()=>({status:"accepted"})}}};
   const script=buildWebTestScript(mode,true,"contains_text",["testar clique"],"https://rrbfyutm.vercel.app/api/pixel.js");
   vm.runInNewContext(script,sandbox);
   const click=(trusted:boolean,txt:string)=>listeners.click?.({isTrusted:trusted,target:{closest:()=>({innerText:txt})}});
@@ -46,7 +47,7 @@ test("both uses identical IDs, clicks only once and ignores duplicate script/unt
   b.rerun();b.click(false,"Testar clique");b.click(true,"other");b.click(true,"Testar clique");b.click(true,"Testar clique");
   const tracks=b.calls.filter(v=>v[0]==="trackSingle");
   assert.equal(tracks.length,2);assert.equal(b.posts.length,2);
-  for(let i=0;i<2;i++){assert.equal((tracks[i][4] as any).eventID,b.posts[i].eventId);assert.equal(tracks[i][2],b.posts[i].eventName);}
+  for(let i=0;i<2;i++){assert.equal((tracks[i][4] as { eventID?: string }).eventID,b.posts[i].eventId);assert.equal(tracks[i][2],b.posts[i].eventName);}
 });
 test("modes are isolated and no events outside explicit test page",()=>{
   const b=browser("browser");assert.equal(b.posts.length,0);assert.equal(b.calls.length,2);

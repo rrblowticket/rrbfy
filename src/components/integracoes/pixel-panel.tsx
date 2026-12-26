@@ -2,8 +2,12 @@
 
 import { useState } from "react";
 import type { PixelConnectionResult, PixelConnectionStatus } from "@/lib/meta/pixel-connection";
-import type { CapiTestResult } from "@/lib/meta/capi-test";
 import {
+  CONNECTION_STATUS_LABELS,
+  type PixelConnectionStatus as OperationalPixelStatus,
+} from "@/lib/tracking/pixel-status";
+import {
+  Activity,
   Check,
   CheckCircle2,
   Code2,
@@ -11,6 +15,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   Trash2,
   X,
 } from "lucide-react";
@@ -29,14 +34,84 @@ export type PixelConfigItem = {
   test_event_code: string | null;
   delivery_method: "browser" | "server" | "both";
   domain_verified: boolean;
+  dashboard_id?: string | null;
   nickname?: string | null;
   lead_enabled?: boolean;
+  lead_rule_type?: string;
+  lead_rule_value?: string | null;
   atc_enabled?: boolean;
+  atc_rule_type?: string;
+  atc_rule_value?: string | null;
   ic_enabled?: boolean;
   ic_rule_type?: string;
   ic_button_text?: string;
   purchase_send_mode?: string;
   purchase_value_mode?: string;
+  allowed_domains?: string[];
+  validated_pixel_ids?: string[];
+  pixel_credentials_meta?: Array<{
+    pixel_id: string;
+    has_token: boolean;
+    token_masked: string | null;
+  }>;
+  ad_account_id?: string | null;
+  connection_status?: OperationalPixelStatus;
+  is_dedicated_test?: boolean;
+  last_validated_at?: string | null;
+  last_activity_at?: string | null;
+};
+
+type EventMonitorPayload = {
+  ok: boolean;
+  migrationPending?: boolean;
+  logsAvailable?: boolean;
+  pixel?: {
+    id: string;
+    name: string;
+    pixel_id: string;
+    dashboard_name: string;
+    status: string;
+    delivery_method: string;
+    allowed_domains: string[];
+    has_access_token: boolean;
+    has_legacy_test_code: boolean;
+    is_dedicated_test: boolean;
+    connection_status: OperationalPixelStatus;
+    last_validated_at: string | null;
+    last_activity_at: string | null;
+  };
+  stages?: {
+    scriptLoaded: boolean;
+    eventCaptured: boolean;
+    deliveredToRrbfy: boolean;
+    acceptedByMeta: boolean;
+    deduplicationVerified: boolean;
+  };
+  counts?: {
+    total: number;
+    accepted: number;
+    rejected: number;
+    duplicates: number;
+    dedupPairs: number;
+  };
+  events?: Array<{
+    id: string;
+    pixel_id: string;
+    event_name: string;
+    event_id: string;
+    channel: "browser" | "server";
+    delivery_status: string;
+    is_test: boolean;
+    source_domain: string | null;
+    http_status: number | null;
+    events_received: number | null;
+    meta_error_code: number | null;
+    diagnostic_note: string | null;
+    deduplicationPaired: boolean;
+    possibleDuplicate: boolean;
+    created_at: string;
+  }>;
+  error?: string;
 };
 
 const connectionLabels: Record<PixelConnectionStatus, string> = {
@@ -48,6 +123,33 @@ const connectionLabels: Record<PixelConnectionStatus, string> = {
   rate_limited: "Limite de requisições atingido",
   unavailable: "Conexão indisponível ou resposta inconclusiva",
 };
+
+function operationalTone(
+  status: OperationalPixelStatus | string | undefined,
+): "positive" | "negative" | "warning" | "neutral" | "primary" {
+  if (status === "validated") return "positive";
+  if (status === "script_installed") return "primary";
+  if (status === "invalid_token") return "negative";
+  if (status === "incomplete" || status === "pending") return "warning";
+  return "neutral";
+}
+
+function deliveryModeLabel(mode: string): string {
+  if (mode === "browser") return "Somente Navegador";
+  if (mode === "server") return "Somente Servidor (CAPI)";
+  return "Navegador + Servidor (CAPI)";
+}
+
+function eventStatusLabel(st: string): string {
+  if (st === "accepted") return "Aceito Meta";
+  if (st === "rejected") return "Rejeitado";
+  if (st === "duplicate") return "Duplicidade";
+  if (st === "ambiguous_blocked") return "Bloq. ambíguo";
+  if (st === "rate_limited") return "Rate limit";
+  if (st === "captured") return "Capturado Nav.";
+  if (st === "received") return "Recebido RRBFY";
+  return "Indisponível";
+}
 
 function PixelConnectionCheck({ id }: { id: string }) {
   const [loading, setLoading] = useState(false);
@@ -67,7 +169,7 @@ function PixelConnectionCheck({ id }: { id: string }) {
         body: JSON.stringify({ id }),
         signal: AbortSignal.timeout(20000),
       });
-      const data = await res.json() as {
+      const data = (await res.json()) as {
         ok?: boolean;
         results?: PixelConnectionResult[];
         checkedAt?: string;
@@ -100,81 +202,21 @@ function PixelConnectionCheck({ id }: { id: string }) {
               <div key={r.pixelId} className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-fg">Pixel {r.pixelId}</span>
                 <span className={r.status === "readable" ? "text-positive" : "text-muted"}>
-                  {connectionLabels[r.status]}{r.httpStatus ? ` · HTTP ${r.httpStatus}` : ""}{r.metaCode !== undefined ? ` · código ${r.metaCode}` : ""}
+                  {connectionLabels[r.status]}
+                  {r.httpStatus ? ` · HTTP ${r.httpStatus}` : ""}
+                  {r.metaCode !== undefined ? ` · código ${r.metaCode}` : ""}
                 </span>
               </div>
             ))}
-            {checkedAt && <p className="text-muted">Verificado em: {new Date(checkedAt).toLocaleString("pt-BR")}</p>}
-            <p className="text-muted">Diagnóstico de leitura. Nenhum evento ou dado de cliente foi enviado. Este resultado não confirma recebimento de eventos, desduplicação ou autorização para otimizar anúncios.</p>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function PixelCapiTest({ pixel, dashboardId }: { pixel: PixelConfigItem; dashboardId: string | null }) {
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [result, setResult] = useState<CapiTestResult | null>(null);
-  const [checkedAt, setCheckedAt] = useState("");
-  const [eventName, setEventName] = useState("RRBFYDiagnostic");
-  const dedicated = pixel.id === "8acd0199-f4eb-46a2-91f9-1457c9de19bb" && pixel.pixel_id.trim() === "1074323015695100";
-  const ready = Boolean(dashboardId && pixel.status === "active" && pixel.has_access_token && /^TEST[A-Z0-9]{1,64}$/i.test(pixel.test_event_code ?? "") && /^\d{5,32}$/.test(pixel.pixel_id.trim()) && pixel.delivery_method !== "browser");
-
-  async function run(kind: "diagnostic" | "simulated_purchase" = "diagnostic") {
-    if (!ready || loading || (kind === "simulated_purchase" && !dedicated)) return;
-    if (!window.confirm(kind === "simulated_purchase" ? "Enviar um Purchase simulado de R$ 0,00 exclusivamente ao pixel de testes? Não há pagamento, pedido real nem reenvio da venda." : "Enviar um único evento de diagnóstico usando o código TEST salvo? Use somente um conjunto de dados dedicado a testes. Nenhuma compra será criada.")) return;
-    setLoading(true);
-    setError("");
-    setResult(null);
-    setCheckedAt("");
-    try {
-      const res = await fetch("/api/integrations/pixel-capi-test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: pixel.id, dashboardId, confirm: true, kind }),
-        signal: AbortSignal.timeout(25000),
-      });
-      const data = await res.json() as { ok?: boolean; result?: CapiTestResult; checkedAt?: string; eventName?: string; error?: string };
-      if (!res.ok || !data.ok || !data.result) {
-        setError(data.error || "Não foi possível iniciar o teste.");
-        return;
-      }
-      setResult(data.result);
-      setEventName(data.eventName ?? "RRBFYDiagnostic");
-      setCheckedAt(data.checkedAt ?? "");
-    } catch {
-      setError("Resposta não confirmada. Confira os Eventos de teste da Meta antes de tentar novamente.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  return (
-    <div className="mt-3 space-y-2 border-t border-line pt-3">
-      <Button type="button" variant="secondary" size="sm" disabled={loading || !ready} onClick={() => run("diagnostic")}>
-        {loading ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
-        {loading ? "Enviando teste..." : "Enviar evento de teste CAPI"}
-      </Button>
-      {dedicated && <Button type="button" variant="secondary" size="sm" disabled={loading || !ready} onClick={() => run("simulated_purchase")}>Testar Purchase simulado (R$ 0,00)</Button>}
-      <p className="text-xs text-muted">
-        {ready ? "Envia RRBFYDiagnostic pelo servidor, somente com o código de teste e sem dados de compradores." : "Requer um Pixel ativo com um único ID, token CAPI, código TEST e envio pelo servidor."}
-      </p>
-      <div aria-live="polite" className="space-y-2 text-xs">
-        {error && <p className="text-negative">{error}</p>}
-        {result && (
-          <div className="space-y-1.5 rounded-lg border border-line bg-app/60 p-3">
-            <p className={result.status === "accepted" ? "text-positive" : result.status === "rejected" ? "text-negative" : "text-muted"}>
-              {result.status === "accepted" ? "Aceito pela API da Meta" : result.status === "rejected" ? "Rejeitado pela API da Meta" : result.status === "invalid_configuration" ? "Configuração inválida" : "Recebimento não confirmado"}
+            {checkedAt && (
+              <p className="text-muted">
+                Verificado em: {new Date(checkedAt).toLocaleString("pt-BR")}
+              </p>
+            )}
+            <p className="text-muted">
+              Diagnóstico de leitura. Para enviar eventos de teste CAPI ou testar a página
+              real, use <strong>Integrações &gt; Testes &gt; Testar eventos Meta — CAPI</strong>.
             </p>
-            {result.httpStatus !== undefined && <p>HTTP: {result.httpStatus}</p>}
-            {result.eventsReceived !== undefined && <p>Eventos recebidos: {result.eventsReceived}</p>}
-            {result.metaCode !== undefined && <p>Código Meta: {result.metaCode}{result.metaSubcode !== undefined ? ` · Subcódigo: ${result.metaSubcode}` : ""}</p>}
-            {result.traceId && <p className="break-all">Rastreio Meta: {result.traceId}</p>}
-            {result.eventId && <p className="break-all">ID do evento: {result.eventId}</p>}
-            {checkedAt && <p className="text-muted">Verificado em: {new Date(checkedAt).toLocaleString("pt-BR")}</p>}
-            <p className="text-muted">Procure {eventName} com origem Servidor na aba Eventos de teste da Meta. {eventName === "Purchase" ? "Simulação sem venda real; confira o ID do evento. Não valida atribuição nem a entrega de uma compra real." : "Este envio não testa compras, atribuição ou desduplicação."}</p>
           </div>
         )}
       </div>
@@ -206,11 +248,20 @@ export function PixelPanel({
   dashboardId,
   origin,
   onReload,
+  metaAccounts = [],
 }: {
   pixels: PixelConfigItem[];
   dashboardId: string | null;
   origin: string;
   onReload: () => Promise<void>;
+  metaAccounts?: Array<{
+    id: string;
+    account_id: string;
+    name: string;
+    business_name?: string | null;
+    profile_name?: string | null;
+    selected?: boolean;
+  }>;
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingPixelId, setEditingPixelId] = useState<string | null>(null);
@@ -225,9 +276,17 @@ export function PixelPanel({
   const [pixelInput, setPixelInput] = useState("");
   const [tokenInput, setTokenInput] = useState("");
   const [nicknameInput, setNicknameInput] = useState("");
+  const [adAccountId, setAdAccountId] = useState("");
+  const [allowedDomainsInput, setAllowedDomainsInput] = useState("");
+  const [pixelStatus, setPixelStatus] = useState<"active" | "inactive">("active");
+  const [clearLegacyTestCode, setClearLegacyTestCode] = useState(false);
 
   const [leadEnabled, setLeadEnabled] = useState(false);
+  const [leadRuleType, setLeadRuleType] = useState("form_submit");
+  const [leadRuleValue, setLeadRuleValue] = useState("");
   const [atcEnabled, setAtcEnabled] = useState(false);
+  const [atcRuleType, setAtcRuleType] = useState("css_selector");
+  const [atcRuleValue, setAtcRuleValue] = useState("");
   const [icEnabled, setIcEnabled] = useState(true);
   const [icRuleType, setIcRuleType] = useState("contains_text");
   const [icButtonTexts, setIcButtonTexts] = useState<string[]>(["QUERO APROVEITAR"]);
@@ -235,14 +294,37 @@ export function PixelPanel({
   const [purchaseSendMode, setPurchaseSendMode] = useState("approved_only");
   const [purchaseValueMode, setPurchaseValueMode] = useState("sale_value");
   const [productName, setProductName] = useState("");
-  const [testEventCode, setTestEventCode] = useState("");
   const [deliveryMethod, setDeliveryMethod] = useState<"browser" | "server" | "both">("both");
 
   // Generated Pixel Script modal
   const [createdPixelId, setCreatedPixelId] = useState<string | null>(null);
 
+  // Event Monitor & Diagnostics modal (Etapa 8)
+  const [monitorPixelId, setMonitorPixelId] = useState<string | null>(null);
+  const [monitorLoading, setMonitorLoading] = useState(false);
+  const [monitorData, setMonitorData] = useState<EventMonitorPayload | null>(null);
+
   const pixelScriptFor = (id: string) =>
     `<script src="${origin || "https://rrbfyutm.vercel.app"}/api/pixel.js?id=${id}" async></script>`;
+
+  async function openMonitor(pixelConfigId: string) {
+    if (!dashboardId) return;
+    setMonitorPixelId(pixelConfigId);
+    setMonitorLoading(true);
+    setMonitorData(null);
+    try {
+      const res = await fetch(
+        `/api/integrations/pixel-events?dashboardId=${encodeURIComponent(dashboardId)}&pixelConfigId=${encodeURIComponent(pixelConfigId)}`,
+        { cache: "no-store" },
+      );
+      const data = (await res.json()) as EventMonitorPayload;
+      setMonitorData(data);
+    } catch {
+      setMonitorData({ ok: false, error: "Falha de comunicação ao carregar o monitor." });
+    } finally {
+      setMonitorLoading(false);
+    }
+  }
 
   function openAddDrawer() {
     setError(null);
@@ -252,8 +334,15 @@ export function PixelPanel({
     setPixelInput("");
     setTokenInput("");
     setNicknameInput("");
+    setAllowedDomainsInput("");
+    setPixelStatus("active");
+    setClearLegacyTestCode(false);
     setLeadEnabled(false);
+    setLeadRuleType("form_submit");
+    setLeadRuleValue("");
     setAtcEnabled(false);
+    setAtcRuleType("css_selector");
+    setAtcRuleValue("");
     setIcEnabled(true);
     setIcRuleType("contains_text");
     setIcButtonTexts(["QUERO APROVEITAR"]);
@@ -261,7 +350,6 @@ export function PixelPanel({
     setPurchaseSendMode("approved_only");
     setPurchaseValueMode("sale_value");
     setProductName("");
-    setTestEventCode("");
     setDeliveryMethod("both");
     setDrawerOpen(true);
   }
@@ -284,8 +372,15 @@ export function PixelPanel({
     setPixelInput("");
     setTokenInput("");
     setNicknameInput(p.nickname ?? "");
+    setAllowedDomainsInput((p.allowed_domains ?? []).join("\n"));
+    setPixelStatus(p.status === "inactive" ? "inactive" : "active");
+    setClearLegacyTestCode(false);
     setLeadEnabled(Boolean(p.lead_enabled));
+    setLeadRuleType(p.lead_rule_type || "form_submit");
+    setLeadRuleValue(p.lead_rule_value ?? "");
     setAtcEnabled(Boolean(p.atc_enabled));
+    setAtcRuleType(p.atc_rule_type || "css_selector");
+    setAtcRuleValue(p.atc_rule_value ?? "");
     setIcEnabled(p.ic_enabled !== false);
     setIcRuleType(p.ic_rule_type || "contains_text");
     const parsedButtons = (p.ic_button_text || "QUERO APROVEITAR")
@@ -297,7 +392,6 @@ export function PixelPanel({
     setPurchaseSendMode(p.purchase_send_mode || "approved_only");
     setPurchaseValueMode(p.purchase_value_mode || "sale_value");
     setProductName(p.product_name ?? "");
-    setTestEventCode(p.test_event_code ?? "");
     setDeliveryMethod(p.delivery_method || "both");
     setDrawerOpen(true);
   }
@@ -369,14 +463,27 @@ export function PixelPanel({
         name: name.trim(),
         pixel_id: list.map((p) => p.pixelId).join(","),
         access_token:
-          tokenInput.trim() || list.find((p) => p.token)?.token || "",
+          tokenInput.trim() || (list.length === 1 ? list[0]?.token || "" : ""),
+        pixel_credentials: list
+          .filter((p) => p.token.trim())
+          .map((p) => ({
+            pixel_id: p.pixelId,
+            access_token: p.token.trim(),
+          })),
+        ad_account_id: adAccountId || null,
         nickname: list[0]?.nickname || nicknameInput.trim() || "",
         product_name: productName.trim() || null,
-        test_event_code: testEventCode.trim() || null,
+        allowed_domains: allowedDomainsInput,
+        status: pixelStatus,
+        clear_test_event_code: clearLegacyTestCode,
         delivery_method: deliveryMethod,
         dashboard_id: dashboardId,
         lead_enabled: leadEnabled,
+        lead_rule_type: leadRuleType,
+        lead_rule_value: leadRuleValue.trim() || null,
         atc_enabled: atcEnabled,
+        atc_rule_type: atcRuleType,
+        atc_rule_value: atcRuleValue.trim() || null,
         ic_enabled: icEnabled,
         ic_rule_type: icRuleType,
         ic_button_text:
@@ -431,13 +538,11 @@ export function PixelPanel({
       <Card>
         <CardHeader
           title="Utilize Pixels para aumentar a inteligência das campanhas"
-          description="Cada dashboard possui um único script de Pixel próprio. Você pode editar as regras sem trocar o código instalado na página."
+          description="Qualquer Pixel cadastrado utiliza automaticamente o motor universal (Navegador, Servidor CAPI ou Ambos com desduplicação por Event ID)."
           action={
-            pixels.length === 0 ? (
-              <Button size="sm" onClick={openAddDrawer}>
-                <Plus /> Adicionar Pixel
-              </Button>
-            ) : null
+            <Button size="sm" onClick={openAddDrawer}>
+              <Plus /> Adicionar Pixel
+            </Button>
           }
         />
         <div className="p-5">
@@ -448,55 +553,89 @@ export function PixelPanel({
                 Nenhum Pixel configurado ainda neste dashboard
               </p>
               <p className="mt-1 text-xs text-muted">
-                Clique em <strong>Adicionar Pixel</strong> para configurar seu Pixel Meta, regras de eventos e gerar o script exclusivo deste dashboard.
+                Clique em <strong>Adicionar Pixel</strong> para configurar seu Pixel Meta, domínios autorizados e regras de eventos.
               </p>
             </div>
           ) : (
             <div className="space-y-3">
-              {pixels.map((p) => (
-                <div
-                  key={p.id}
-                  className="rounded-xl border border-line bg-elevated/30 p-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <p className="text-sm font-semibold text-fg">{p.name}</p>
-                      <p className="metric text-xs text-muted">
-                        ID Meta: {p.pixel_id} · Tipo: Meta · Produto:{" "}
-                        {p.product_name || "Qualquer"} · CAPI:{" "}
-                        {p.has_access_token ? p.access_token_masked : "Não informado"}
-                        {p.test_event_code ? ` · Teste: ${p.test_event_code}` : ""}
-                      </p>
+              {pixels.map((p) => {
+                const opStatus: OperationalPixelStatus =
+                  p.connection_status ??
+                  (p.status !== "active" ? "inactive" : "registered");
+                return (
+                  <div
+                    key={p.id}
+                    className="rounded-xl border border-line bg-elevated/30 p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-semibold text-fg">{p.name}</p>
+                          <Badge tone={operationalTone(opStatus)}>
+                            {CONNECTION_STATUS_LABELS[opStatus] ?? opStatus}
+                          </Badge>
+                          {p.is_dedicated_test && (
+                            <Badge tone="primary">Ambiente de testes</Badge>
+                          )}
+                        </div>
+                        <p className="metric text-xs text-muted">
+                          ID Meta: {p.pixel_id} · Modo: {deliveryModeLabel(p.delivery_method)} ·
+                          Produto: {p.product_name || "Qualquer (padrão)"} · CAPI:{" "}
+                          {p.has_access_token ? p.access_token_masked : "Não informado"}
+                        </p>
+                        <p className="text-[11px] text-muted">
+                          Domínios autorizados:{" "}
+                          <span className="text-fg">
+                            {p.allowed_domains?.length
+                              ? p.allowed_domains.join(", ")
+                              : "Não configurado (necessário para CAPI web)"}
+                          </span>
+                          {p.last_activity_at
+                            ? ` · Última atividade: ${new Date(p.last_activity_at).toLocaleString("pt-BR")}`
+                            : ""}
+                          {p.test_event_code && !p.is_dedicated_test
+                            ? ` · Código TEST legado (${p.test_event_code}) — ignorado em vendas reais`
+                            : ""}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openMonitor(p.id)}
+                        >
+                          <Activity /> Monitor
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openEditDrawer(p)}
+                        >
+                          <Pencil /> Editar
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setCreatedPixelId(p.id)}
+                        >
+                          <Code2 /> Ver código
+                        </Button>
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          onClick={() => onDelete(p.id)}
+                        >
+                          <Trash2 /> Excluir
+                        </Button>
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge tone="positive">Status: Ativado</Badge>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => openEditDrawer(p)}
-                      >
-                        <Pencil /> Editar
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => setCreatedPixelId(p.id)}
-                      >
-                        <Code2 /> Ver código
-                      </Button>
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        onClick={() => onDelete(p.id)}
-                      >
-                        <Trash2 /> Excluir
-                      </Button>
-                    </div>
+                    <PixelConnectionCheck
+                      key={`${p.id}:${p.pixel_id}:${p.access_token_masked}:${p.status}`}
+                      id={p.id}
+                    />
                   </div>
-                  <PixelConnectionCheck key={`${p.id}:${p.pixel_id}:${p.access_token_masked}:${p.status}`} id={p.id} />
-                  <PixelCapiTest key={`${p.id}:${p.pixel_id}:${p.test_event_code}:${p.access_token_masked}:${p.status}`} pixel={p} dashboardId={dashboardId} />
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -531,17 +670,32 @@ export function PixelPanel({
                 <label className="label">Nome</label>
                 <input
                   className="input"
-                  placeholder="Ex.: ALICATE AMPERIMETRO"
+                  placeholder="Ex.: Meu Produto Principal"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                 />
               </div>
 
-              <div>
-                <label className="label">Tipo de Pixel</label>
-                <select className="input" defaultValue="meta">
-                  <option value="meta">Meta (Facebook)</option>
-                </select>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="label">Tipo de Pixel</label>
+                  <select className="input" defaultValue="meta">
+                    <option value="meta">Meta (Facebook)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="label">Status</label>
+                  <select
+                    className="input"
+                    value={pixelStatus}
+                    onChange={(e) =>
+                      setPixelStatus(e.target.value === "inactive" ? "inactive" : "active")
+                    }
+                  >
+                    <option value="active">Ativo</option>
+                    <option value="inactive">Inativo</option>
+                  </select>
+                </div>
               </div>
 
               {/* Pixels da Meta */}
@@ -608,14 +762,35 @@ export function PixelPanel({
                 </div>
                 <div>
                   <label className="label">
-                    Código de Evento de Teste CAPI (opcional — aba Eventos de Teste da Meta)
+                    Conta de anúncios Meta vinculada (este dashboard)
                   </label>
-                  <input
-                    className="input font-mono text-xs"
-                    placeholder="Ex.: TEST98552 (remova após testar)"
-                    value={testEventCode}
-                    onChange={(e) => setTestEventCode(e.target.value)}
+                  <select
+                    className="input"
+                    value={adAccountId}
+                    onChange={(e) => setAdAccountId(e.target.value)}
+                  >
+                    <option value="">Nenhuma conta vinculada</option>
+                    {metaAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.account_id})
+                        {acc.business_name ? ` — ${acc.business_name}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="label">
+                    Domínios autorizados (um por linha ou separados por vírgula)
+                  </label>
+                  <textarea
+                    className="input min-h-[64px] font-mono text-xs"
+                    placeholder={"Ex.:\ncavandoopoco.vercel.app"}
+                    value={allowedDomainsInput}
+                    onChange={(e) => setAllowedDomainsInput(e.target.value)}
                   />
+                  <p className="mt-1 text-[11px] text-muted">
+                    Obrigatório para envio seguro de PageView e InitiateCheckout via CAPI.
+                  </p>
                 </div>
                 <div className="flex justify-end">
                   <Button
@@ -629,6 +804,67 @@ export function PixelPanel({
                 </div>
               </div>
 
+              <div className="rounded-lg border border-line bg-app/50 p-3 text-[11px] text-muted space-y-2">
+                <p>
+                  Para testar eventos CAPI com código <code className="text-fg">TEST</code>{" "}
+                  sem alterar o pixel de produção, utilize{" "}
+                  <strong className="text-fg">Integrações &gt; Testes &gt; Testar eventos Meta — CAPI</strong>.
+                </p>
+                {editingCurrent?.pixel_credentials_meta && editingCurrent.pixel_credentials_meta.length > 0 && (
+                  <p className="text-positive">
+                    Credenciais individuais configuradas para:{" "}
+                    {editingCurrent.pixel_credentials_meta
+                      .map((c) => `${c.pixel_id} (${c.token_masked ?? "salvo"})`)
+                      .join(", ")}
+                  </p>
+                )}
+                {editingCurrent?.test_event_code && (
+                  <label className="flex cursor-pointer items-center gap-2 text-chart-amber">
+                    <input
+                      type="checkbox"
+                      checked={clearLegacyTestCode}
+                      onChange={(e) => setClearLegacyTestCode(e.target.checked)}
+                      className="size-3.5 accent-primary"
+                    />
+                    Limpar código TEST legado ({editingCurrent.test_event_code})
+                  </label>
+                )}
+                {editingCurrent && dashboardId && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+                    <span>
+                      Ambiente:{" "}
+                      <strong className="text-fg">
+                        {editingCurrent.is_dedicated_test ? "Pixel dedicado de TESTE" : "Produção"}
+                      </strong>
+                    </span>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={async () => {
+                        const nextVal = !editingCurrent.is_dedicated_test;
+                        const res = await fetch("/api/integrations", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            action: "set_dedicated_test",
+                            id: editingCurrent.id,
+                            dashboard_id: dashboardId,
+                            is_dedicated_test: nextVal,
+                            confirm: true,
+                          }),
+                        });
+                        if (res.ok) await onReload();
+                      }}
+                    >
+                      {editingCurrent.is_dedicated_test
+                        ? "Marcar como Produção"
+                        : "Marcar como Teste Dedicado"}
+                    </Button>
+                  </div>
+                )}
+              </div>
+
               {/* Regra de Lead */}
               <div className="space-y-2 border-t border-line pt-4">
                 <p className="text-sm font-semibold text-fg">Regra de Lead</p>
@@ -639,8 +875,36 @@ export function PixelPanel({
                   onChange={(e) => setLeadEnabled(e.target.value === "enabled")}
                 >
                   <option value="disabled">Desabilitado</option>
-                  <option value="enabled">Habilitado</option>
+                  <option value="enabled">Habilitado (apenas ações reais)</option>
                 </select>
+                {leadEnabled && (
+                  <div className="space-y-2 pt-1">
+                    <select
+                      className="input"
+                      value={leadRuleType}
+                      onChange={(e) => setLeadRuleType(e.target.value)}
+                    >
+                      <option value="form_submit">Submissão de formulário real</option>
+                      <option value="css_selector">Seletor CSS específico</option>
+                      <option value="url_contains">URL de clique contém</option>
+                      <option value="custom_event">Chamada explícita window.RRBFY.track</option>
+                    </select>
+                    {leadRuleType !== "custom_event" && (
+                      <input
+                        className="input font-mono text-xs"
+                        value={leadRuleValue}
+                        onChange={(e) => setLeadRuleValue(e.target.value)}
+                        placeholder={
+                          leadRuleType === "form_submit"
+                            ? "Opcional: ID ou seletor do formulário (padrão: forms com email/tel)"
+                            : leadRuleType === "css_selector"
+                              ? "Ex.: .btn-lead, #form-contato"
+                              : "Ex.: /obrigado-lead"
+                        }
+                      />
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Regra de Add To Cart */}
@@ -653,8 +917,36 @@ export function PixelPanel({
                   onChange={(e) => setAtcEnabled(e.target.value === "enabled")}
                 >
                   <option value="disabled">Desabilitado</option>
-                  <option value="enabled">Habilitado</option>
+                  <option value="enabled">Habilitado (apenas ações reais)</option>
                 </select>
+                {atcEnabled && (
+                  <div className="space-y-2 pt-1">
+                    <select
+                      className="input"
+                      value={atcRuleType}
+                      onChange={(e) => setAtcRuleType(e.target.value)}
+                    >
+                      <option value="css_selector">Seletor CSS específico</option>
+                      <option value="contains_text">Botão contém texto</option>
+                      <option value="url_contains">URL contém</option>
+                      <option value="custom_event">Chamada explícita window.RRBFY.track</option>
+                    </select>
+                    {atcRuleType !== "custom_event" && (
+                      <input
+                        className="input font-mono text-xs"
+                        value={atcRuleValue}
+                        onChange={(e) => setAtcRuleValue(e.target.value)}
+                        placeholder={
+                          atcRuleType === "css_selector"
+                            ? "Ex.: .add-to-cart, [data-add-cart]"
+                            : atcRuleType === "contains_text"
+                              ? "Ex.: ADICIONAR AO CARRINHO"
+                              : "Ex.: /carrinho"
+                        }
+                      />
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Regra de Initiate Checkout */}
@@ -682,6 +974,7 @@ export function PixelPanel({
                       >
                         <option value="contains_text">Contém texto</option>
                         <option value="url_contains">URL contém</option>
+                        <option value="css_selector">Seletor CSS</option>
                         <option value="s2s">S2S Postback</option>
                       </select>
                     </div>
@@ -770,7 +1063,7 @@ export function PixelPanel({
                     className="input"
                     value={productName}
                     onChange={(e) => setProductName(e.target.value)}
-                    placeholder="Qualquer (deixe vazio para todos)"
+                    placeholder="Qualquer (use para isolar múltiplos pixels)"
                   />
                 </div>
                 <div>
@@ -815,6 +1108,189 @@ export function PixelPanel({
         </div>
       )}
 
+      {/* Modal: Monitor e Diagnóstico Individual do Pixel (Etapa 8) */}
+      {monitorPixelId && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+        >
+          <div className="card flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden">
+            <div className="flex items-center justify-between border-b border-line px-5 py-4">
+              <div className="flex items-center gap-2 text-base font-semibold text-fg">
+                <Activity className="size-5 text-primary" />
+                Monitor de Eventos e Diagnóstico
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={monitorLoading}
+                  onClick={() => openMonitor(monitorPixelId)}
+                >
+                  <RefreshCw className={monitorLoading ? "animate-spin" : ""} /> Atualizar
+                </Button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMonitorPixelId(null);
+                    setMonitorData(null);
+                  }}
+                  className="grid size-8 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+              {monitorLoading && (
+                <div className="flex h-32 items-center justify-center">
+                  <Loader2 className="size-6 animate-spin text-primary" />
+                </div>
+              )}
+
+              {!monitorLoading && monitorData && !monitorData.ok && (
+                <p className="rounded-lg border border-negative/30 bg-negative/10 p-3 text-negative">
+                  {monitorData.error || "Não foi possível carregar o monitor."}
+                </p>
+              )}
+
+              {!monitorLoading && monitorData?.ok && monitorData.pixel && (
+                <>
+                  {monitorData.migrationPending && (
+                    <div className="rounded-lg border border-chart-amber/30 bg-chart-amber/10 p-3 text-chart-amber">
+                      Aplique a migration <code>013_universal_tracking_engine.sql</code> no Supabase para ativar o histórico persistente de eventos e os domínios autorizados.
+                    </div>
+                  )}
+
+                  <div className="grid gap-2.5 sm:grid-cols-3">
+                    <div className="rounded-lg border border-line bg-app p-3">
+                      <p className="text-muted">Pixel / Dashboard</p>
+                      <p className="mt-0.5 font-medium text-fg">
+                        {monitorData.pixel.name} ({monitorData.pixel.pixel_id})
+                      </p>
+                      <p className="text-[11px] text-muted">{monitorData.pixel.dashboard_name}</p>
+                    </div>
+                    <div className="rounded-lg border border-line bg-app p-3">
+                      <p className="text-muted">Estado / Modo</p>
+                      <p className="mt-0.5">
+                        <Badge tone={operationalTone(monitorData.pixel.connection_status)}>
+                          {CONNECTION_STATUS_LABELS[monitorData.pixel.connection_status]}
+                        </Badge>
+                      </p>
+                      <p className="mt-1 text-[11px] text-muted">
+                        {deliveryModeLabel(monitorData.pixel.delivery_method)}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-line bg-app p-3">
+                      <p className="text-muted">Resumo de eventos</p>
+                      <p className="mt-0.5 font-mono font-medium text-fg">
+                        {monitorData.counts?.accepted ?? 0} aceito(s) ·{" "}
+                        {monitorData.counts?.rejected ?? 0} rejeitado(s)
+                      </p>
+                      <p className="text-[11px] text-muted">
+                        {monitorData.counts?.dedupPairs ?? 0} par(es) Nav+Srv ·{" "}
+                        {monitorData.counts?.duplicates ?? 0} dup. bloqueada(s)
+                      </p>
+                    </div>
+                  </div>
+
+                  {monitorData.stages && (
+                    <div className="grid gap-2 sm:grid-cols-5">
+                      {[
+                        { label: "Script carregado", ok: monitorData.stages.scriptLoaded },
+                        { label: "Evento capturado", ok: monitorData.stages.eventCaptured },
+                        { label: "Entregue RRBFY", ok: monitorData.stages.deliveredToRrbfy },
+                        { label: "Aceito Meta CAPI", ok: monitorData.stages.acceptedByMeta },
+                        { label: "Desdup. verificada", ok: monitorData.stages.deduplicationVerified },
+                      ].map((st) => (
+                        <div
+                          key={st.label}
+                          className="rounded-lg border border-line bg-app px-2.5 py-2 text-center"
+                        >
+                          <p className={st.ok ? "font-semibold text-positive" : "text-muted"}>
+                            {st.ok ? "OK" : "Pendente"}
+                          </p>
+                          <p className="mt-0.5 text-[10px] text-muted">{st.label}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {(monitorData.events?.length ?? 0) === 0 ? (
+                    <div className="rounded-lg border border-dashed border-line bg-app/50 p-6 text-center text-muted">
+                      Nenhum evento registrado ainda para este Pixel.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded-lg border border-line bg-app">
+                      <table className="w-full text-left text-[11px]">
+                        <thead>
+                          <tr className="border-b border-line text-muted">
+                            <th className="px-3 py-2 font-medium">Evento / Data</th>
+                            <th className="px-3 py-2 font-medium">Canal</th>
+                            <th className="px-3 py-2 font-medium">Event ID</th>
+                            <th className="px-3 py-2 font-medium">Status</th>
+                            <th className="px-3 py-2 font-medium">HTTP / Aceitos</th>
+                            <th className="px-3 py-2 font-medium">Desdup.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-line">
+                          {monitorData.events!.map((ev) => (
+                            <tr key={ev.id}>
+                              <td className="px-3 py-2">
+                                <p className="font-medium text-fg">
+                                  {ev.event_name}
+                                  {ev.is_test ? " (TESTE)" : ""}
+                                </p>
+                                <p className="text-[10px] text-muted">
+                                  {new Date(ev.created_at).toLocaleString("pt-BR")}
+                                </p>
+                              </td>
+                              <td className="px-3 py-2 text-muted">
+                                {ev.channel === "server" ? "Servidor" : "Navegador"}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-muted">{ev.event_id}</td>
+                              <td className="px-3 py-2">
+                                <Badge
+                                  tone={
+                                    ev.delivery_status === "accepted"
+                                      ? "positive"
+                                      : ev.delivery_status === "rejected" || ev.delivery_status === "ambiguous_blocked"
+                                        ? "negative"
+                                        : "neutral"
+                                  }
+                                >
+                                  {eventStatusLabel(ev.delivery_status)}
+                                </Badge>
+                              </td>
+                              <td className="px-3 py-2 font-mono text-muted">
+                                {ev.http_status ?? "—"} / {ev.events_received ?? 0}
+                                {ev.meta_error_code ? ` (#${ev.meta_error_code})` : ""}
+                              </td>
+                              <td className="px-3 py-2">
+                                {ev.deduplicationPaired ? (
+                                  <Badge tone="positive">Par Nav+Srv</Badge>
+                                ) : ev.possibleDuplicate ? (
+                                  <Badge tone="warning">Duplicidade</Badge>
+                                ) : (
+                                  <span className="text-muted">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal: Pixel criado com sucesso + Código do Pixel */}
       {createdPixelId && (
         <div
@@ -826,7 +1302,7 @@ export function PixelPanel({
             <div className="flex items-center justify-between border-b border-line px-5 py-4">
               <div className="flex items-center gap-2 text-base font-semibold text-fg">
                 <CheckCircle2 className="size-5 text-positive" />
-                Pixel criado com sucesso!
+                Código do Pixel Universal
               </div>
               <button
                 type="button"
@@ -839,7 +1315,7 @@ export function PixelPanel({
 
             <div className="space-y-4 p-5 text-xs">
               <p className="text-muted">
-                Agora basta colocar o código abaixo no <code className="text-fg">&lt;head&gt;</code> da sua página de vendas:
+                Instale o código abaixo no <code className="text-fg">&lt;head&gt;</code> da sua página de vendas:
               </p>
               <div>
                 <p className="mb-1.5 font-medium text-fg">Código do Pixel</p>

@@ -16,7 +16,7 @@ export async function sendPurchaseOnce(
 
   // An ambiguous outcome is deliberately not retried automatically. A crash
   // or timeout may mean Meta accepted the event but we could not record it.
-  let result: PurchaseDeliveryResult = {
+  const result: PurchaseDeliveryResult = {
     status: "uncertain", http_status: null, events_received: null,
   };
   try {

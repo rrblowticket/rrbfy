@@ -1,4 +1,5 @@
 import { isIP } from "node:net";
+import { postMetaCapiEvents } from "@/lib/tracking/meta-capi-client";
 
 export const TEST_CONFIG_ID = "8acd0199-f4eb-46a2-91f9-1457c9de19bb";
 export const TEST_PIXEL_ID = "1074323015695100";
@@ -40,17 +41,23 @@ export async function sendWebTest(input: SendInput, transport: typeof fetch = fe
       user_data: {client_user_agent:input.userAgent.slice(0,512), client_ip_address:input.ip}
     }]
   };
-  try {
-    const r = await transport("https://graph.facebook.com/v21.0/" + TEST_PIXEL_ID + "/events", {
-      method:"POST", headers:{"Authorization":"Bearer "+input.token,"Content-Type":"application/json"},
-      body:JSON.stringify(payload), cache:"no-store", redirect:"error", signal:AbortSignal.timeout(12000)
-    });
-    const v = await r.json().catch(()=>null);
-    const received = typeof v?.events_received === "number" ? v.events_received : undefined;
-    return {status:r.ok && !v?.error && received === 1 ? "accepted" : "not_confirmed",
-      eventId:input.eventId,httpStatus:r.status,eventsReceived:received,
-      metaCode:typeof v?.error?.code === "number" ? v.error.code : undefined};
-  } catch { return {status:"unavailable",eventId:input.eventId}; }
+  const res = await postMetaCapiEvents({
+    pixelId: TEST_PIXEL_ID,
+    accessToken: input.token,
+    payload,
+    timeoutMs: 12000,
+    transport,
+  });
+  if (res.httpStatus === undefined && res.classification === "unavailable") {
+    return { status: "unavailable", eventId: input.eventId };
+  }
+  return {
+    status: res.ok && res.eventsReceived === 1 ? "accepted" : "not_confirmed",
+    eventId: input.eventId,
+    httpStatus: res.httpStatus,
+    eventsReceived: res.eventsReceived,
+    metaCode: res.metaErrorCode,
+  };
 }
 
 /** Isolated pilot: explicit opt-in on the neutral test page only.
