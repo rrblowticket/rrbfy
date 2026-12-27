@@ -139,7 +139,7 @@ export async function POST(request: Request) {
   // and NEVER saved back into pixels_config.
   const ephemeralCode =
     typeof body.testEventCode === "string" ? body.testEventCode.trim() : "";
-  const code = ephemeralCode || String(pixel.test_event_code ?? "").trim();
+  const code = ephemeralCode;
 
   const pixelIds = parsePixelIds(String(pixel.pixel_id ?? ""));
   const requestedTargetPid =
@@ -218,7 +218,7 @@ export async function POST(request: Request) {
       );
     }
     const isLocal = targetUrl.hostname === "localhost";
-    if (!isLocal && targetUrl.protocol !== "https:") {
+    if (targetUrl.username || targetUrl.password || (!isLocal && targetUrl.protocol !== "https:") || (isLocal && !["https:","http:"].includes(targetUrl.protocol))) {
       return reply(
         { ok: false, error: "A página de teste deve usar HTTPS." },
         400,
@@ -227,7 +227,7 @@ export async function POST(request: Request) {
 
     const { domains: allowedDomains } = parseAllowedDomains(pixel.allowed_domains);
     if (
-      allowedDomains.length > 0 &&
+      allowedDomains.length === 0 ||
       !isOriginAuthorizedForDomains(targetUrl.origin, allowedDomains)
     ) {
       return reply(

@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { acceptedDelivery } from "@/lib/tracking/test-receipts";
+import type { DiagnosticResult } from "@/lib/tracking/page-diagnostic";
 import type { PixelConfigItem } from "./pixel-panel";
 
 type CapiDiagnosticResult = {
@@ -105,20 +107,28 @@ function parsePixelIdList(raw: string): string[] {
 export function CapiEventsTestPanel({
   dashboardId,
   pixels,
+  purpose = "connection",
+  onReload,
+  initialPixelId,
 }: {
   dashboardId: string | null;
   pixels: PixelConfigItem[];
+  purpose?: "connection" | "page" | "advanced";
+  onReload?: () => Promise<void>;
+  initialPixelId?: string;
 }) {
   // Show exclusively pixels belonging to the active dashboard
   const dashboardPixels = pixels.filter(
-    (p) => !dashboardId || p.dashboard_id === dashboardId,
+    (p) => p.platform === "meta" && Boolean(dashboardId) && p.dashboard_id === dashboardId,
   );
 
-  const [selectedId, setSelectedId] = useState<string>(dashboardPixels[0]?.id ?? "");
+  const [selectedId, setSelectedId] = useState<string>(initialPixelId ?? dashboardPixels[0]?.id ?? "");
   const [selectedMetaPixelId, setSelectedMetaPixelId] = useState<string>("");
   const [testCode, setTestCode] = useState("");
-  const [testKind, setTestKind] = useState<"diagnostic" | "page_session" | "simulated_purchase">("diagnostic");
+  const [testKind, setTestKind] = useState<"diagnostic" | "page_session" | "simulated_purchase">(purpose === "page" ? "page_session" : purpose === "advanced" ? "simulated_purchase" : "diagnostic");
   const [pageUrl, setPageUrl] = useState("");
+  const [pageDiagnostic,setPageDiagnostic] = useState<DiagnosticResult|null>(null);
+  const [checkingPage,setCheckingPage] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [endingSession, setEndingSession] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -133,10 +143,24 @@ export function CapiEventsTestPanel({
       : dashboardPixels[0]?.id ?? "";
   const selectedPixel = dashboardPixels.find((p) => p.id === activePixelId) ?? null;
   const metaPixelOptions = selectedPixel ? parsePixelIdList(selectedPixel.pixel_id) : [];
+  const idPrefix = "capi-" + purpose;
   const activeMetaPixelId =
     selectedMetaPixelId && metaPixelOptions.includes(selectedMetaPixelId)
       ? selectedMetaPixelId
       : metaPixelOptions[0] ?? "";
+
+  async function checkPage() {
+    const url = pageUrl.trim() || (selectedPixel?.allowed_domains?.[0] ? `https://${selectedPixel.allowed_domains[0]}/` : "");
+    if (!dashboardId || !selectedPixel || !url) { setError("Informe a URL da página."); return; }
+    setCheckingPage(true); setError(null); setPageDiagnostic(null);
+    try {
+      const res = await fetch("/api/tests/page-diagnostic", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({dashboardId,pixelId:selectedPixel.id,url}),signal:AbortSignal.timeout(27000)});
+      const data = await res.json() as {ok?:boolean;result?:DiagnosticResult;error?:string};
+      if (!res.ok || !data.ok || !data.result) setError(data.error??"Falha ao consultar a página.");
+      else setPageDiagnostic(data.result);
+    } catch { setError("Falha de comunicação ao consultar a página."); }
+    finally {setCheckingPage(false);}
+  }
 
   async function runTest() {
     if (!dashboardId || !selectedPixel) {
@@ -197,6 +221,7 @@ export function CapiEventsTestPanel({
 
       if (testKind !== "page_session") {
         setDiagResult(json as unknown as CapiDiagnosticResult);
+        void onReload?.().catch(() => {});
       } else {
         setSessionResult(json as unknown as PageSessionResult);
       }
@@ -212,10 +237,12 @@ export function CapiEventsTestPanel({
     setEndingSession(true);
     setError(null);
     try {
-      await fetch(
+      const res = await fetch(
         `/api/integrations/pixel-capi-test?sessionId=${encodeURIComponent(sessionResult.sessionId)}&dashboardId=${encodeURIComponent(dashboardId)}`,
         { method: "DELETE" },
       );
+      const result = await res.json() as {ok?:boolean;ended?:boolean};
+      if (!res.ok || !result.ok || !result.ended) throw new Error("end_failed");
       setSessionResult(null);
       setSessionEvents([]);
     } catch {
@@ -239,8 +266,10 @@ export function CapiEventsTestPanel({
       };
       if (json.ok && Array.isArray(json.events)) {
         setSessionEvents(json.events);
-      }
-    } finally {
+        setError(null);
+        void onReload?.().catch(() => {});
+      } else setError("Não foi possível consultar os eventos da sessão.");
+    } catch { setError("Falha de rede ao consultar os eventos."); } finally {
       setLoadingEvents(false);
     }
   }
@@ -248,14 +277,14 @@ export function CapiEventsTestPanel({
   return (
     <Card>
       <CardHeader
-        title="Testar eventos Meta — CAPI"
-        description="Teste isolado da API de Conversões (CAPI) usando o token salvo no RRBFY. O código TEST informado é usado apenas neste teste e nunca é salvo na configuração permanente de produção."
+        title={purpose === "page" ? "3. Testar página de vendas" : purpose === "advanced" ? "Purchase simulado (pixel dedicado)" : "2. Testar conexão do Pixel Meta"}
+        description={purpose === "page" ? "Verifique a instalação e as UTMs; depois abra uma sessão temporária para confirmar os eventos reais da página." : "Confirme que a Meta aceita eventos com a credencial CAPI salva. Use o código TEST do Gerenciador de Eventos."}
       />
       <div className="space-y-4 p-5 text-xs">
         <div className="flex items-start gap-2.5 rounded-xl border border-primary/25 bg-primary/10 p-3.5 text-fg">
           <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" />
           <p className="leading-relaxed text-muted">
-            <strong className="text-fg">Isolamento de produção garantido:</strong>{" "}
+            <strong className="text-fg">Teste isolado:</strong>{" "}
             executar testes aqui não salva o código <code className="text-fg">TEST</code> no
             pixel, não bloqueia nem redireciona compras reais e não envia Purchase simulado
             para pixels de produção.
@@ -270,17 +299,20 @@ export function CapiEventsTestPanel({
         ) : (
           <div className="grid gap-3 md:grid-cols-2">
             <div>
-              <label htmlFor="capi-test-pixel" className="label">
-                1. Pixel deste dashboard
+              <label htmlFor={idPrefix + "-pixel"} className="label">
+                Pixel deste dashboard
               </label>
               <select
-                id="capi-test-pixel"
+                id={idPrefix + "-pixel"}
                 className="input"
                 value={activePixelId}
+                disabled={submitting || checkingPage || Boolean(sessionResult)}
                 onChange={(e) => {
                   setSelectedId(e.target.value);
                   setSelectedMetaPixelId("");
-                  setTestKind("diagnostic");
+                  setTestKind(purpose === "page" ? "page_session" : purpose === "advanced" ? "simulated_purchase" : "diagnostic");
+                  setPageDiagnostic(null);
+                  setPageUrl("");
                   setDiagResult(null);
                   setSessionResult(null);
                   setSessionEvents([]);
@@ -304,13 +336,14 @@ export function CapiEventsTestPanel({
 
             {metaPixelOptions.length > 1 && (
               <div>
-                <label htmlFor="capi-test-target-pixel" className="label">
-                  1b. Pixel Meta específico (múltiplos destinos)
+                <label htmlFor={idPrefix + "-target-pixel"} className="label">
+                  Pixel Meta específico (múltiplos destinos)
                 </label>
                 <select
-                  id="capi-test-target-pixel"
+                  id={idPrefix + "-target-pixel"}
                   className="input font-mono"
                   value={activeMetaPixelId}
+                  disabled={submitting || checkingPage || Boolean(sessionResult)}
                   onChange={(e) => {
                     setSelectedMetaPixelId(e.target.value);
                     setDiagResult(null);
@@ -329,56 +362,31 @@ export function CapiEventsTestPanel({
             )}
 
             <div>
-              <label htmlFor="capi-test-code" className="label">
-                2. Código de evento de teste da Meta (efêmero)
+              <label htmlFor={idPrefix + "-code"} className="label">
+                Código de evento de teste da Meta (efêmero)
               </label>
               <input
-                id="capi-test-code"
+                id={idPrefix + "-code"}
                 className="input font-mono"
                 value={testCode}
+                disabled={submitting || Boolean(sessionResult)}
                 onChange={(e) => setTestCode(e.target.value.toUpperCase())}
                 placeholder="Ex.: TEST3223"
                 autoComplete="off"
               />
             </div>
 
-            <div>
-              <label htmlFor="capi-test-kind" className="label">
-                3. Tipo de teste
-              </label>
-              <select
-                id="capi-test-kind"
-                className="input"
-                value={testKind}
-                onChange={(e) => {
-                  setTestKind(e.target.value as "diagnostic" | "page_session" | "simulated_purchase");
-                  setDiagResult(null);
-                  setSessionResult(null);
-                  setError(null);
-                }}
-              >
-                <option value="diagnostic">
-                  Teste de conexão CAPI (evento RRBFYDiagnostic)
-                </option>
-                <option value="page_session">
-                  Teste de rastreamento da página (PageView + InitiateCheckout reais)
-                </option>
-                {selectedPixel?.is_dedicated_test && (
-                  <option value="simulated_purchase">Purchase simulado (R$ 0,00 — somente teste dedicado)</option>
-                )}
-              </select>
-            </div>
-
             {testKind === "page_session" && (
               <div>
-                <label htmlFor="capi-test-page-url" className="label">
+                <label htmlFor={idPrefix + "-page-url"} className="label">
                   URL HTTPS da página de vendas
                 </label>
                 <input
-                  id="capi-test-page-url"
+                  id={idPrefix + "-page-url"}
                   className="input"
                   value={pageUrl}
-                  onChange={(e) => setPageUrl(e.target.value)}
+                  disabled={submitting || checkingPage || Boolean(sessionResult)}
+                  onChange={(e) => {setPageUrl(e.target.value);setPageDiagnostic(null);}}
                   placeholder={
                     selectedPixel?.allowed_domains?.[0]
                       ? `https://${selectedPixel.allowed_domains[0]}/`
@@ -418,6 +426,20 @@ export function CapiEventsTestPanel({
           </div>
         )}
 
+        {purpose === "connection" && selectedPixel?.capi_delivery && <div className="flex flex-wrap items-center gap-2">
+          <Badge tone={selectedPixel.capi_delivery.status==="accepted"?"positive":selectedPixel.capi_delivery.status==="rejected"?"negative":"neutral"}>{selectedPixel.capi_delivery.status==="accepted"?"CAPI conectado":selectedPixel.capi_delivery.status==="partial"?"CAPI parcialmente confirmado":selectedPixel.capi_delivery.status==="rejected"?"CAPI rejeitado":"CAPI não confirmado"}</Badge>
+          <span className="text-muted">{selectedPixel.capi_delivery.accepted}/{selectedPixel.capi_delivery.total} destinos confirmados{selectedPixel.capi_delivery.lastAcceptedAt?` · ${fmtDateTime(selectedPixel.capi_delivery.lastAcceptedAt)}`:""}</span>
+        </div>}
+        {purpose === "page" && selectedPixel && <>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="secondary" disabled={checkingPage || submitting || Boolean(sessionResult)} onClick={checkPage}>{checkingPage?"Verificando…":"Verificar scripts e UTMs"}</Button>
+            <span className="text-muted">HTML + simulação, sem disparar eventos.</span>
+          </div>
+          {pageDiagnostic && <div className="space-y-2 rounded-lg border border-line p-3">
+            <p className="break-all text-muted">{pageDiagnostic.page} · {fmtDateTime(pageDiagnostic.checkedAt)}</p>
+            {pageDiagnostic.findings.map(f=><div key={f.id} className="border-t border-line pt-2"><div className="flex items-center gap-2"><Badge tone={f.status==="pass"?"positive":f.status==="warning"?"warning":"neutral"}>{f.status==="pass"?"Verificado":f.status==="warning"?"Revisar":"Inconclusivo"}</Badge><strong className="text-fg">{f.title}</strong></div><p className="mt-1 text-muted">{f.detail}</p>{f.examples?.map((example,i)=><p key={i} className="break-all text-muted">{example}</p>)}</div>)}
+          </div>}
+        </>}
         {testKind === "diagnostic" ? (
           <p className="text-[11px] text-muted">
             <strong className="text-fg">Escopo deste teste:</strong> envia apenas o evento
@@ -451,7 +473,7 @@ export function CapiEventsTestPanel({
             type="button"
             onClick={runTest}
             disabled={
-              submitting ||
+              submitting || checkingPage || Boolean(sessionResult) ||
               !selectedPixel ||
               selectedPixel.status !== "active" ||
               selectedPixel.delivery_method === "browser" ||
@@ -468,7 +490,7 @@ export function CapiEventsTestPanel({
             {submitting
               ? "Processando..."
               : testKind === "diagnostic"
-                ? "Enviar evento de teste CAPI"
+                ? "Testar conexão CAPI"
                 : testKind === "simulated_purchase"
                   ? "Enviar Purchase simulado"
                   : "Iniciar sessão de teste da página"}
@@ -560,7 +582,7 @@ export function CapiEventsTestPanel({
               2. Confira o <code className="text-fg">PageView</code> e clique no botão de
               checkout para testar <code className="text-fg">InitiateCheckout</code>.{" "}
               3. Clique em <strong className="text-fg">Atualizar eventos capturados</strong>.{" "}
-              Válido até {fmtDateTime(sessionResult.expiresAt)}.
+              Não conclua pagamentos nesta sessão. Válido até {fmtDateTime(sessionResult.expiresAt)}.
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <a
@@ -576,7 +598,7 @@ export function CapiEventsTestPanel({
                 variant="secondary"
                 size="sm"
                 onClick={refreshSessionEvents}
-                disabled={loadingEvents}
+                disabled={loadingEvents || endingSession}
               >
                 {loadingEvents ? (
                   <Loader2 className="animate-spin" />
@@ -590,13 +612,18 @@ export function CapiEventsTestPanel({
                 variant="secondary"
                 size="sm"
                 onClick={endActiveSession}
-                disabled={endingSession}
+                disabled={endingSession || loadingEvents}
               >
                 {endingSession ? <Loader2 className="animate-spin" /> : <XCircle />}
                 Encerrar sessão
               </Button>
             </div>
 
+            <div className="flex flex-wrap gap-2">
+              <Badge tone={sessionEvents.some(e=>e.event_name==="ScriptLoaded")?"positive":"neutral"}>{sessionEvents.some(e=>e.event_name==="ScriptLoaded")?"Script executado":"Script aguardando"}</Badge>
+              {["PageView","InitiateCheckout"].map(name=><Badge key={name} tone={sessionEvents.some(e=>e.event_name===name&&acceptedDelivery(e))?"positive":sessionEvents.some(e=>e.event_name===name&&e.delivery_status==="rejected")?"negative":"neutral"}>{name}: {sessionEvents.some(e=>e.event_name===name&&acceptedDelivery(e))?"aceito pela Meta":sessionEvents.some(e=>e.event_name===name&&e.delivery_status==="rejected")?"rejeitado":"não confirmado"}</Badge>)}
+            </div>
+            <p className="text-muted">Par navegador + servidor indica Event ID em comum, não confirmação definitiva de desduplicação pela Meta.</p>
             {sessionEvents.length > 0 && (
               <div className="overflow-x-auto rounded-lg border border-line bg-card">
                 <table className="w-full text-left text-[11px]">

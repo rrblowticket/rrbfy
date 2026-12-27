@@ -9,6 +9,7 @@ export type PixelSecretRecord = {
   pixelConfigId: string;
   sharedAccessToken: string | null;
   pixelCredentials: PerPixelCredentialEntry[];
+  updatedAt?: string | null;
 };
 
 const PIXEL_ID_RE = /^\d{5,32}$/;
@@ -59,7 +60,7 @@ export async function loadPixelSecretsForConfigIds(
   try {
     let q = admin
       .from("pixel_secrets")
-      .select("pixel_config_id,shared_access_token,pixel_credentials")
+      .select("pixel_config_id,shared_access_token,pixel_credentials,updated_at")
       .in("pixel_config_id", configIds);
     if (expectedUserId) q = q.eq("user_id", expectedUserId);
     const { data, error } = await q;
@@ -82,6 +83,7 @@ export async function loadPixelSecretsForConfigIds(
               ? row.shared_access_token.trim()
               : null,
           pixelCredentials: normalizePerPixelCredentials(row.pixel_credentials),
+          updatedAt: typeof row.updated_at === "string" ? row.updated_at : null,
         });
       }
       // Once `pixel_secrets` exists, treat absent rows strictly as "no secret configured"
