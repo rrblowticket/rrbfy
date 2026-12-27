@@ -40,7 +40,6 @@ async function requestHtml(url: URL, ip: string, deadline: number): Promise<Resp
   return new Promise((resolve,reject) => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) { reject(new Error("Tempo limite ao consultar a página.")); return; }
-    let timer: ReturnType<typeof setTimeout>;
     // Connect to the previously validated address, but verify TLS for the original domain.
     const req = request({
       hostname: ip, port: 443, servername: url.hostname,
@@ -72,7 +71,7 @@ async function requestHtml(url: URL, ip: string, deadline: number): Promise<Resp
       res.on("end",() => {clearTimeout(timer); resolve({status,html:Buffer.concat(chunks).toString("utf8")});});
       res.on("aborted",() => {clearTimeout(timer); reject(new Error("A página interrompeu a resposta."));});
     });
-    timer = setTimeout(() => req.destroy(new Error("Tempo limite ao consultar a página.")), remaining);
+    const timer = setTimeout(() => req.destroy(new Error("Tempo limite ao consultar a página.")), remaining);
     req.on("error",e => { clearTimeout(timer); reject(e); });
     req.end();
   });

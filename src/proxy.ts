@@ -22,6 +22,24 @@ const PUBLIC_API_PREFIXES = [
 export async function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
 
+  // Public visitor simulation: only the exact preview host and isolated staging
+  // database may serve this test artifact. No dashboard/API auth is bypassed.
+  if (pathname === "/homologacao/index.html" || pathname === "/homologacao/") {
+    const stagingAllowed =
+      process.env.VERCEL_ENV === "preview" &&
+      SUPABASE_URL === "https://qtveanrrbjlyvmrpqveu.supabase.co" &&
+      request.nextUrl.hostname ===
+        "rrbfyutm-git-feat-universal-tracking-engine-rrblowticket.vercel.app" &&
+      (request.method === "GET" || request.method === "HEAD");
+    if (!stagingAllowed) {
+      return new NextResponse("Not found", { status: 404 });
+    }
+    const testPage = NextResponse.next();
+    testPage.headers.set("Cache-Control", "no-store");
+    testPage.headers.set("Referrer-Policy", "no-referrer");
+    return testPage;
+  }
+
   // External scripts (pixel.js, utm-script.js), webhooks, and OAuth callback
   // must work without a user session cookie.
   if (PUBLIC_API_PREFIXES.some((p) => pathname.startsWith(p))) {

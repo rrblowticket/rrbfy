@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { postMetaCapiEvents } from "@/lib/tracking/meta-capi-client";
 
 export const CAPI_TEST_EVENT = "RRBFYDiagnostic";
 export const CAPI_TEST_PURCHASE = "Purchase";
@@ -60,34 +61,29 @@ export async function sendCapiTest(input: TestInput, transport: typeof fetch = f
     }],
   };
 
-  try {
-    const response = await transport(`https://graph.facebook.com/v21.0/${pixelId}/events`, {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify(body),
-      cache: "no-store",
-      redirect: "error",
-      signal: AbortSignal.timeout(12000),
-    });
-    const payload: unknown = await response.json().catch(() => null);
-    const result = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
-    const error = result.error && typeof result.error === "object" ? result.error as Record<string, unknown> : {};
-    const details: CapiTestResult = {
-      status: "unavailable",
-      eventId,
-      httpStatus: response.status,
-      ...(typeof error.code === "number" ? { metaCode: error.code } : {}),
-      ...(typeof error.error_subcode === "number" ? { metaSubcode: error.error_subcode } : {}),
-      ...(typeof result.events_received === "number" ? { eventsReceived: result.events_received } : {}),
-      ...(typeof result.fbtrace_id === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(result.fbtrace_id) ? { traceId: result.fbtrace_id } : {}),
-    };
-    if (response.status >= 500 || response.status === 429) return details;
-    if (!response.ok || result.error) return { ...details, status: "rejected" };
-    if (result.events_received === 1) return { ...details, status: "accepted" };
-    // A 2xx is not proof of receipt without explicit acknowledgment.
-    return details;
-  } catch {
-    // No retry: an interrupted response may have already reached Meta.
-    return { status: "unavailable", eventId };
-  }
+  // No retry: an interrupted response may have already reached Meta.
+  const res = await postMetaCapiEvents({
+    pixelId,
+    accessToken: token,
+    payload: body,
+    timeoutMs: 12000,
+    transport,
+  });
+
+  const details: CapiTestResult = {
+    status:
+      res.classification === "accepted"
+        ? "accepted"
+        : res.classification === "auth_rejected" || res.classification === "validation_error"
+          ? "rejected"
+          : "unavailable",
+    eventId,
+    ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+    ...(res.metaErrorCode !== undefined ? { metaCode: res.metaErrorCode } : {}),
+    ...(res.metaErrorSubcode !== undefined ? { metaSubcode: res.metaErrorSubcode } : {}),
+    ...(res.eventsReceived !== undefined ? { eventsReceived: res.eventsReceived } : {}),
+    ...(res.fbtraceId !== undefined ? { traceId: res.fbtraceId } : {}),
+  };
+
+  return details;
 }

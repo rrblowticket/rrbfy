@@ -133,9 +133,37 @@ export function diagnosePage(input:{html:string; finalUrl:string; redirects:stri
   const rrPixels=sourceUrls.filter(u=>owns(u,"/api/pixel.js"));
   const selected=rrPixels.filter(u=>u.searchParams.get("id")===pixel.id);
   const incorrect=sourceUrls.filter(u=>u.pathname==="/api/pixel.js"&&(!owns(u,"/api/pixel.js")||u.searchParams.get("id")!==pixel.id));
-  const browserEnabled=pixel.status==="active"&&pixel.delivery_method!=="server";
-  add("pixel","Pixel RRBFY",!browserEnabled?"warning":selected.length===1&&!incorrect.length?"pass":selected.length>1||incorrect.length?"warning":"unknown",
-    !browserEnabled?"O Pixel selecionado está inativo ou configurado somente para servidor.":selected.length>1?"A referência ao Pixel selecionado está duplicada.":incorrect.length?"Há referência a outro Pixel ou origem RRBFY.":selected.length===1?"A referência que corresponde ao Pixel selecionado foi encontrada.":"Não encontrado no HTML inicial; um script dinâmico pode instalá-lo.");
+  const pixelActive=pixel.status==="active";
+  add("pixel","Pixel RRBFY",!pixelActive?"warning":selected.length===1&&!incorrect.length?"pass":selected.length>1||incorrect.length?"warning":"unknown",
+    !pixelActive?"O Pixel selecionado está inativo.":selected.length>1?"A referência ao Pixel selecionado está duplicada.":incorrect.length?"Há referência a outro Pixel ou origem RRBFY.":selected.length===1?(pixel.delivery_method==="server"?"A referência ao script coletor RRBFY (modo somente servidor) foi encontrada.":"A referência que corresponde ao Pixel selecionado foi encontrada."):"Não encontrado no HTML inicial; um script dinâmico pode instalá-lo.");
+  // Check that non-checkout external links are NOT decorated with UTMs/sck/xcod
+  const nonCheckoutExternal = snap.controls
+    .filter(e=>e.tag==="a")
+    .map(e=>({raw:e.attrs.href,url:absolute(e.attrs.href,base)}))
+    .filter(e=>e.url && !checkout(e.url) && e.url.origin !== final.origin)
+    .slice(0,10);
+  if (nonCheckoutExternal.length && utm.length===1 && !otherUtm.length && markersPresent) {
+    const simulatedExt = scriptSimulation(nonCheckoutExternal.map(e=>e.raw), finalUrl);
+    const leaked = nonCheckoutExternal.filter((e,i)=>{
+      const after=absolute(simulatedExt[i],base);
+      return Boolean(after && (after.searchParams.has("utm_source")||after.searchParams.has("sck")||after.searchParams.has("xcod")));
+    });
+    if (leaked.length) {
+      add("external-isolation","Isolamento de links externos","warning",leaked.length+" link(s) externo(s) fora do checkout receberam UTMs.",leaked.map(e=>displayUrl(e.url!)));
+    }
+  }
+  // Detect JS-driven checkout redirects (e.g., downsell modal calling location.assign/href)
+  const jsRedirectScripts = snap.scripts.filter(s => !s.attrs.src && /(?:location\.assign|location\.href\s*=|window\.open\s*\()/i.test(s.text) && /(?:pay\.hotmart\.com|pay\.kiwify\.com\.br|pay\.cakto\.com\.br|pay\.kirvano\.com|EXIT_CHECKOUT_URL)/i.test(s.text));
+  if (jsRedirectScripts.length) {
+    const usesHelper = jsRedirectScripts.some(s => /RRBFY\.(?:decorateUrl|openCheckout)/i.test(s.text));
+    const setsXcod = jsRedirectScripts.some(s => /searchParams\.set\s*\(\s*['"]xcod['"]/i.test(s.text));
+    add("js-redirect","Redirecionamento JavaScript (Downsell / Botões)",usesHelper?"pass":"warning",
+      usesHelper
+        ?"Redirecionamento JS usa a API oficial window.RRBFY para preservar UTMs, SCK e XCOD."
+        :setsXcod
+          ?"Redirecionamento JS para checkout detectado; recomenda-se usar window.RRBFY.decorateUrl(url) para herdar atribuição last-touch salva."
+          :"Redirecionamento JS para checkout detectado sem window.RRBFY.decorateUrl/xcod. Em visitas sem UTM na URL atual (ex.: retorno direto ou navegação SPA), parâmetros salvos podem se perder no downsell.");
+  }
   const thirdParty=sourceUrls.filter(u=>/^(?:connect\.facebook\.net|analytics\.tiktok\.com|www\.googletagmanager\.com|www\.google-analytics\.com)$/i.test(u.hostname));
   const inline=snap.scripts.filter(s=>!s.attrs.src&&/\b(?:fbq\s*\(\s*['"]init['"]|ttq\.(?:load|page)\s*\(|gtag\s*\(\s*['"]config['"])/i.test(s.text));
   const utmify=sourceUrls.filter(u=>/(^|\.)utmify\.com\.br$/i.test(u.hostname));
@@ -147,7 +175,7 @@ export function diagnosePage(input:{html:string; finalUrl:string; redirects:stri
     const href=absolute(e.attrs.href,base);const str=(href?.href??"").toLowerCase(),label=clean(e.text).toLowerCase();
     return checkout(href)||(ruleType==="url_contains"?rules.some(t=>str.includes(t)):rules.some(t=>label.includes(t))||(e.attrs.class??"").split(/\s+/).some(c=>c==="checkout"||c==="exit-buy"));
   });
-  const icReady=browserEnabled&&pixel.ic_enabled!==false&&ruleType!=="s2s";
+  const icReady=pixelActive&&pixel.ic_enabled!==false&&ruleType!=="s2s";
   add("ic","Regra de InitiateCheckout",!icReady?"warning":matches.length&&selected.length===1?"pass":"unknown",
     !icReady?"O disparo por botão não está habilitado para este Pixel.":matches.length?matches.length+" elemento(s) estático(s) compatíveis com a regra; nenhum clique executado.":"Nenhum botão compatível no HTML inicial; componentes dinâmicos podem não aparecer.",
     matches.slice(0,12).map(e=>clean(e.text)||displayUrl(absolute(e.attrs.href,base)??final)));

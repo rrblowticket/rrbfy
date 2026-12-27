@@ -42,10 +42,16 @@ test("a redirect that strips test parameters is a warning",()=>{
   assert.equal(r.redirect.status,"warning");
   assert.equal(r.links.status,"unknown");
 });
-test("server-only or disabled IC is not represented as active browser tracking",()=>{
-  const r=check(scripts+link,url,{delivery_method:"server"});
-  assert.equal(r.pixel.status,"warning");
-  assert.equal(r.ic.status,"warning");
+test("server-only active pixel uses universal collector while disabled IC or inactive pixel warns",()=>{
+  const srv=check(scripts+link,url,{delivery_method:"server"});
+  assert.equal(srv.pixel.status,"pass");
+  assert.match(srv.pixel.detail,/somente servidor/i);
+  assert.equal(srv.ic.status,"pass");
+  const off=check(scripts+link,url,{delivery_method:"server",ic_enabled:false});
+  assert.equal(off.ic.status,"warning");
+  const inactive=check(scripts+link,url,{status:"inactive"});
+  assert.equal(inactive.pixel.status,"warning");
+  assert.equal(inactive.ic.status,"warning");
 });
 test("deceptive checkout host is not treated as Hotmart",()=>{
   const r=check(scripts+'<a href="https://pay.hotmart.com.attacker.com/buy">Comprar</a>');

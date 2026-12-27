@@ -27,6 +27,10 @@ test("capture is authenticated, dedicated, opt-in and tied to exact dashboard an
  assert.match(capture,/request.headers.get\("user-agent"\)/);
  const webhook=fs.readFileSync("src/app/api/webhooks/[platform]/route.ts","utf8");
  assert.match(webhook,/\.eq\("details->>order_id",order.externalOrderId\)/);
- assert.match(webhook,/px.pixel_id.trim\(\) === TEST_PIXEL_ID && isFunnelTestOrder/);
+ assert.match(webhook,/verifiedCheckoutTestContext/);
+ assert.match(webhook,/selectAuthorizedPixelsForOrder/);
+ assert.doesNotMatch(webhook,/TEST_PIXEL_ID/);
  assert.match(webhook,/sendPurchaseOnce/);
+ const purchaseCapi=fs.readFileSync("src/lib/webhooks/purchase-capi.ts","utf8");
+ assert.match(purchaseCapi,/px\.is_dedicated_test/);
 });

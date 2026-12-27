@@ -57,7 +57,9 @@ import fs from "node:fs";
 test("simulated Purchase is confined to the dedicated pixel and requires explicit confirmation",()=>{
  const route=fs.readFileSync("src/app/api/integrations/pixel-capi-test/route.ts","utf8");
  assert.match(route,/body\.confirm !== true/);
- assert.match(route,/simulatedPurchase && \(id !== TEST_CONFIG_ID \|\| pixelId !== TEST_PIXEL_ID\)/);
+ assert.match(route,/simulatedPurchase && \(pixel\.is_dedicated_test !== true \|\| !validCapiTestCode\(ephemeralCode\)\)/);
+ assert.match(route,/const code = ephemeralCode;/);
+ assert.match(route,/pixelIds\.includes\(requestedTargetPid\)/);
  assert.match(route,/\.eq\("user_id", user\.id\)\.eq\("dashboard_id", dashboardId\)/);
  assert.doesNotMatch(route,/sales_orders|meta_purchase_dispatches/);
 });

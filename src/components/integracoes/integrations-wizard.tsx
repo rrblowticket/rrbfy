@@ -29,7 +29,8 @@ import { Card, CardHeader, Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { PixelPanel, type PixelConfigItem } from "./pixel-panel";
 import { TestsPanel } from "./tests-panel";
-import { PageDiagnosticPanel } from "./page-diagnostic-panel";
+import { WebhookTestPanel } from "./webhook-test-panel";
+import { CapiEventsTestPanel } from "./capi-events-test-panel";
 import { cn } from "@/lib/utils";
 import type { AdUtmAuditItem } from "@/lib/tracking/meta-ad-utm-audit";
 
@@ -164,6 +165,9 @@ function DashboardIntegrationsWizard() {
   const [saving, setSaving] = useState(false);
   const origin = useOrigin();
 
+  const [advancedTestsOpen,setAdvancedTestsOpen] = useState(false);
+  const [testWebhookId,setTestWebhookId] = useState("");
+  const [testPixelId,setTestPixelId] = useState("");
   const [hubTab, setHubTab] = useState<"wizard" | "utms" | "pixel" | "testes">("wizard");
   const [step, setStep] = useState(1);
   const [adPlatforms, setAdPlatforms] = useState<string[]>(["meta"]);
@@ -786,10 +790,25 @@ function DashboardIntegrationsWizard() {
           dashboardId={current?.id ?? null}
           origin={origin}
           onReload={loadAll}
+          metaAccounts={metaAccounts}
+          onTestCapi={id=>{setTestPixelId(id);setHubTab("testes");}}
         />
       )}
 
-      {hubTab === "testes" && <div className="space-y-4"><PageDiagnosticPanel key={current?.id ?? "none"} dashboardId={current?.id ?? null} pixels={pixels} /><TestsPanel dashboardId={current?.id ?? null} /></div>}
+      {hubTab === "testes" && (
+        <div className="space-y-4">
+          <WebhookTestPanel key={`webhook-${current?.id ?? "none"}`} dashboardId={current?.id ?? null} webhooks={webhooks} initialWebhookId={testWebhookId} />
+          <CapiEventsTestPanel key={`capi-${current?.id ?? "none"}`} dashboardId={current?.id ?? null} pixels={pixels} purpose="connection" onReload={loadAll} initialPixelId={testPixelId} />
+          <CapiEventsTestPanel key={`page-${current?.id ?? "none"}`} dashboardId={current?.id ?? null} pixels={pixels} purpose="page" onReload={loadAll} initialPixelId={testPixelId} />
+          <details open={advancedTestsOpen} onToggle={e=>setAdvancedTestsOpen(e.currentTarget.open)} className="rounded-xl border border-line p-3">
+            <summary className="cursor-pointer text-sm text-muted">Testes avançados e histórico de funil</summary>
+            {advancedTestsOpen && <div className="mt-3 space-y-3">
+              {pixels.some(p=>p.is_dedicated_test) && <CapiEventsTestPanel key={`advanced-${current?.id ?? "none"}`} dashboardId={current?.id ?? null} pixels={pixels.filter(p=>p.is_dedicated_test)} purpose="advanced" onReload={loadAll} />}
+              <TestsPanel dashboardId={current?.id ?? null} />
+            </div>}
+          </details>
+        </div>
+      )}
 
       {hubTab === "wizard" && (
       <>
@@ -1354,9 +1373,10 @@ function DashboardIntegrationsWizard() {
                           {w.name}
                         </span>
                         <Badge tone="primary">{w.platform.toUpperCase()}</Badge>
-                        <Badge tone="positive">Ativo</Badge>
+                        <Badge tone={w.status==="active"?"positive":"neutral"}>{w.status==="active"?"Ativo":"Inativo"}</Badge>
                       </div>
                       <div className="flex items-center gap-1.5">
+                        {w.platform==="hotmart" && <Button type="button" variant="secondary" size="sm" onClick={()=>{setTestWebhookId(w.id);setHubTab("testes");}}>Testar webhook</Button>}
                         <Button
                           type="button"
                           variant="secondary"
@@ -1737,13 +1757,15 @@ function DashboardIntegrationsWizard() {
             dashboardId={current?.id ?? null}
             origin={origin}
             onReload={loadAll}
+            metaAccounts={metaAccounts}
+          onTestCapi={id=>{setTestPixelId(id);setHubTab("testes");}}
           />
           <div className="card flex items-center justify-between p-4">
             <Button variant="secondary" onClick={() => goToStep(7)}>
               <ArrowLeft /> Voltar
             </Button>
             <Button onClick={() => setHubTab("testes")}>
-              <FlaskConical /> Ir para Testes de Funil
+              <FlaskConical /> Ir para os testes de integração
             </Button>
           </div>
         </div>
