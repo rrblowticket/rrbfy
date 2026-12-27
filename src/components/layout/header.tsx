@@ -1,9 +1,11 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Clock, Languages, Menu, RefreshCw, Trophy } from "lucide-react";
+import Link from "next/link";
+import { Bell, Clock, Languages, Menu, RefreshCw, Trophy } from "lucide-react";
 import { useDashboards, useNow } from "@/components/providers/dashboard-provider";
 import { useUiPreferences } from "@/lib/ui-preferences";
+import { LogoMark } from "@/components/brand/logo";
 import { DashboardSwitcher } from "./dashboard-switcher";
 import { HeaderControls } from "./header-controls";
 import { ExportImportMenu } from "./export-import-menu";
@@ -85,12 +87,20 @@ export function Header({
           <Menu className="size-5" />
         </button>
 
+        <Link
+          href="/resumo"
+          aria-label="RRBfy — Resumo"
+          className="shrink-0 lg:hidden"
+        >
+          <LogoMark className="size-7" />
+        </Link>
+
         <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
           <DashboardSwitcher />
           <HeaderControls />
         </div>
 
-        <div className="ml-auto flex items-center gap-2 sm:gap-3">
+        <div className="ml-auto flex items-center gap-1.5 sm:gap-3">
           <span
             className="hidden h-7 items-center gap-1.5 rounded-md border border-line px-2 text-[11px] font-semibold tracking-wide text-muted lg:inline-flex"
             title="Idioma"
@@ -102,6 +112,15 @@ export function Header({
           <PrizeProgress value={prizeValue} valuesHidden={valuesHidden} />
 
           <div className="hidden h-8 w-px bg-line xl:block" />
+
+          <Link
+            href="/notificacoes"
+            aria-label="Notificações"
+            title="Notificações"
+            className="grid size-9 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-elevated hover:text-fg"
+          >
+            <Bell className="size-[18px]" />
+          </Link>
 
           {userSlot}
 
@@ -120,6 +139,7 @@ export function Header({
             onClick={refresh}
             disabled={refreshing}
             title={relativeTime(lastUpdated, now)}
+            aria-label="Atualizar dados"
             className="px-2.5 sm:px-3.5"
           >
             <RefreshCw className={cn(refreshing && "animate-spin")} />
