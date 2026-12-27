@@ -19,19 +19,26 @@ function mapRowLevel(level: MetaLevel): MetaObjectLevel | null {
   return null;
 }
 
+const blockedSimulationRequest: typeof fetch = async () => { throw new Error("Transporte simulado ausente"); };
+
 export function MetaBudgetSheet({
   row,
   level,
   dashboardId,
+  managementRequest,
+  simulated = false,
   onClose,
   onConfirmed,
 }: {
   row: MetaTableRow | null;
   level: MetaLevel;
   dashboardId: string;
+  managementRequest?: typeof fetch;
+  simulated?: boolean;
   onClose: () => void;
   onConfirmed: () => void;
 }) {
+  const request = managementRequest ?? (simulated ? blockedSimulationRequest : fetch);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [mustRefresh, setMustRefresh] = useState(false);
@@ -58,7 +65,7 @@ export function MetaBudgetSheet({
       qs.set("accountId", row.externalAccountId);
     }
 
-    fetch(`/api/meta/manage?${qs.toString()}`, { cache: "no-store" })
+    request(`/api/meta/manage?${qs.toString()}`, { cache: "no-store" })
       .then(async (res) => {
         const json = (await res.json().catch(() => null)) as
           | { ok?: boolean; inspection?: MetaBudgetInspection; error?: string }
@@ -83,7 +90,7 @@ export function MetaBudgetSheet({
     return () => {
       cancelled = true;
     };
-  }, [row, level, dashboardId]);
+  }, [row, level, dashboardId, request]);
 
   useEffect(() => {
     if (!row) return;
@@ -126,7 +133,7 @@ export function MetaBudgetSheet({
     setError(null);
     setSuccessText(null);
     try {
-      const res = await fetch("/api/meta/manage", {
+      const res = await request("/api/meta/manage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -188,7 +195,7 @@ export function MetaBudgetSheet({
       const confirmedMajor = json.inspection.currentBudgetMajor;
       const auditSuffix = json.auditWarning ? ` (Aviso de auditoria: ${json.auditWarning})` : "";
       setSuccessText(
-        `Orçamento confirmado pela Meta: ${formatMoneyForCurrency(confirmedMajor, json.inspection.currency)}${auditSuffix}`,
+        `${simulated ? "Orçamento simulado confirmado" : "Orçamento confirmado pela Meta"}: ${formatMoneyForCurrency(confirmedMajor, json.inspection.currency)}${auditSuffix}`,
       );
       onConfirmed();
     } catch {
@@ -229,6 +236,7 @@ export function MetaBudgetSheet({
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-fg">Alterar orçamento</h2>
             <p className="truncate text-[11px] text-muted">{row.name}</p>
+            {simulated && <p className="text-[11px] text-chart-amber">SIMULAÇÃO · nenhum envio à Meta</p>}
           </div>
           <button
             type="button"
@@ -245,7 +253,7 @@ export function MetaBudgetSheet({
           {loading && (
             <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted">
               <Loader2 className="size-4 animate-spin text-primary" />
-              Consultando orçamento oficial na Meta…
+              {simulated ? "Consultando orçamento fictício…" : "Consultando orçamento oficial na Meta…"}
             </div>
           )}
 

@@ -4,19 +4,26 @@ import { useEffect, useState } from "react";
 import { EyeOff, ImageOff, Loader2 } from "lucide-react";
 import type { MetaCreativeSummary } from "@/lib/meta/management";
 
+const blockedSimulationRequest: typeof fetch = async () => { throw new Error("Transporte simulado ausente"); };
+
 export function MetaCreativePanel({
   adId,
   accountRecordId,
   externalAccountId,
   dashboardId,
+  managementRequest,
+  simulated = false,
   onHide,
 }: {
   adId: string;
   accountRecordId: string;
   externalAccountId?: string;
   dashboardId: string;
+  managementRequest?: typeof fetch;
+  simulated?: boolean;
   onHide: () => void;
 }) {
+  const request = managementRequest ?? (simulated ? blockedSimulationRequest : fetch);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creative, setCreative] = useState<MetaCreativeSummary | null>(null);
@@ -34,7 +41,7 @@ export function MetaCreativePanel({
       qs.set("accountId", externalAccountId);
     }
 
-    fetch(`/api/meta/manage?${qs.toString()}`, { cache: "no-store" })
+    request(`/api/meta/manage?${qs.toString()}`, { cache: "no-store" })
       .then(async (res) => {
         const json = (await res.json().catch(() => null)) as
           | { ok?: boolean; creative?: MetaCreativeSummary; error?: string }
@@ -56,13 +63,13 @@ export function MetaCreativePanel({
     return () => {
       cancelled = true;
     };
-  }, [adId, accountRecordId, externalAccountId, dashboardId]);
+  }, [adId, accountRecordId, externalAccountId, dashboardId, request]);
 
   return (
     <div className="mt-2.5 space-y-2.5 rounded-xl border border-line bg-app/70 p-3">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-semibold tracking-wide text-muted uppercase">
-          Criativo do anúncio
+          {simulated ? "Criativo fictício" : "Criativo do anúncio"}
         </span>
         <button
           type="button"

@@ -170,8 +170,12 @@ export function MetaMobileView({
   onSaveColumns,
   onRefresh,
   onStatusConfirmed,
+  managementRequest,
+  simulated = false,
 }: {
   dashboardId: string;
+  managementRequest?: typeof fetch;
+  simulated?: boolean;
   tab: MetaLevel;
   rows: MetaTableRow[];
   allRowsByLevel: Record<MetaLevel, MetaTableRow[]>;
@@ -248,7 +252,7 @@ export function MetaMobileView({
   };
 
   return (
-    <div className="min-w-0 space-y-3 lg:hidden">
+    <div className={cn("min-w-0 space-y-3", !simulated && "lg:hidden")}>
       {/* Level tabs */}
       <div className="grid grid-cols-4 gap-1 rounded-xl border border-line bg-surface p-1">
         {LEVEL_TABS.map(({ id, label, Icon }) => {
@@ -643,6 +647,8 @@ export function MetaMobileView({
                     accountRecordId={row.accountId}
                     externalAccountId={row.externalAccountId}
                     dashboardId={dashboardId}
+                    managementRequest={managementRequest}
+                    simulated={simulated}
                     onHide={() => {
                       setCreativeOverrides((prev) => ({ ...prev, [row.id]: false }));
                     }}
@@ -673,6 +679,8 @@ export function MetaMobileView({
         row={budgetRow}
         level={tab}
         dashboardId={dashboardId}
+        managementRequest={managementRequest}
+        simulated={simulated}
         onClose={() => setBudgetRow(null)}
         onConfirmed={() => onRefresh()}
       />
@@ -682,6 +690,8 @@ export function MetaMobileView({
         target={statusTarget}
         level={tab}
         dashboardId={dashboardId}
+        managementRequest={managementRequest}
+        simulated={simulated}
         onClose={() => setStatusTarget(null)}
         onConfirmed={(rowId, nextStatus) => {
           onStatusConfirmed(rowId, nextStatus);

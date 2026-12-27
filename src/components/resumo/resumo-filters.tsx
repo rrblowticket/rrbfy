@@ -36,6 +36,7 @@ function relativeTime(from: number | null, now: number | null) {
 
 function FilterSelect({
   id,
+  className,
   label,
   tooltip,
   value,
@@ -44,6 +45,7 @@ function FilterSelect({
   options,
 }: {
   id: string;
+  className?: string;
   label: string;
   tooltip?: string;
   value: string;
@@ -52,7 +54,7 @@ function FilterSelect({
   options: { value: string; label: string }[];
 }) {
   return (
-    <div className="min-w-0">
+    <div className={cn("min-w-0", className)}>
       <div className="mb-1 flex items-center gap-1">
         <label htmlFor={id} className="truncate text-[11px] font-medium text-muted">
           {label}
@@ -242,8 +244,10 @@ export function ResumoFilterBar({
     filters.produto !== "all" ||
     filters.periodo !== "today";
 
+  const hiddenActiveFilters = [effectiveBm, filters.fonte, filters.plataforma, filters.produto].filter((value) => value !== "all").length;
+
   return (
-    <div className="card mb-5 p-4 sm:p-5">
+    <div className="card mb-3 p-3 sm:mb-5 sm:p-5">
       {/* Cabeçalho do Resumo + Atualização */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-base font-semibold text-fg">Resumo</h1>
@@ -254,7 +258,7 @@ export function ResumoFilterBar({
           </span>
           <Link
             href="/diagnostico"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-elevated px-3.5 text-xs font-medium text-fg transition-colors hover:border-primary/40 hover:bg-surface"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-elevated px-2.5 text-xs font-medium text-fg transition-colors hover:border-primary/40 hover:bg-surface lg:px-3.5"
           >
             Ver Diagnóstico
           </Link>
@@ -262,7 +266,7 @@ export function ResumoFilterBar({
             type="button"
             onClick={refresh}
             disabled={refreshing || switchingAccount}
-            className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-4 text-xs font-semibold text-white transition-colors hover:bg-primary-hover disabled:opacity-60"
+            className="hidden h-9 items-center gap-2 rounded-lg bg-primary px-4 text-xs font-semibold text-white transition-colors hover:bg-primary-hover disabled:opacity-60 lg:inline-flex"
           >
             {(refreshing || switchingAccount) && (
               <RefreshCw className="size-3.5 animate-spin" />
@@ -273,7 +277,7 @@ export function ResumoFilterBar({
       </div>
 
       {/* Linha dos 6 seletores: Período, Portfólio (BM), Conta de Anúncio, Fonte, Plataforma, Produto */}
-      <div className="mt-4 grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-3 xl:grid-cols-6">
+      <div className="mt-3 grid grid-cols-2 gap-2.5 sm:gap-3 lg:mt-4 lg:grid-cols-3 xl:grid-cols-6">
         <FilterSelect
           id="filter-periodo"
           label="Período de Visualização"
@@ -285,6 +289,7 @@ export function ResumoFilterBar({
 
         <FilterSelect
           id="filter-bm"
+          className={showMore ? "" : "hidden lg:block"}
           label="Portfólio (BM)"
           tooltip="Escolha o Portfólio Empresarial para filtrar as contas de anúncios disponíveis"
           value={effectiveBm}
@@ -321,6 +326,7 @@ export function ResumoFilterBar({
 
         <FilterSelect
           id="filter-fonte"
+          className={showMore ? "" : "hidden lg:block"}
           label="Fonte de Tráfego"
           value={filters.fonte}
           onChange={(v) => update({ fonte: v })}
@@ -340,6 +346,7 @@ export function ResumoFilterBar({
 
         <FilterSelect
           id="filter-plataforma"
+          className={showMore ? "" : "hidden lg:block"}
           label="Plataforma"
           value={filters.plataforma}
           onChange={(v) => update({ plataforma: v })}
@@ -354,6 +361,7 @@ export function ResumoFilterBar({
 
         <FilterSelect
           id="filter-produto"
+          className={showMore ? "" : "hidden lg:block"}
           label="Produto"
           value={filters.produto}
           onChange={(v) => update({ produto: v })}
@@ -407,9 +415,10 @@ export function ResumoFilterBar({
         <button
           type="button"
           onClick={() => setShowMore((v) => !v)}
+          aria-expanded={showMore}
           className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-muted transition-colors hover:text-fg"
         >
-          <span>Mais filtros</span>
+          <span>{showMore ? "Menos filtros" : "Mais filtros"}{hiddenActiveFilters > 0 && <span className="ml-1 text-primary lg:hidden">({hiddenActiveFilters} ativos)</span>}</span>
           <ChevronDown
             className={cn(
               "size-3.5 transition-transform",

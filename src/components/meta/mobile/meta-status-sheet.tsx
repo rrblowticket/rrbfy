@@ -19,19 +19,26 @@ function levelLabelPt(level: MetaObjectLevel): string {
   return "anúncio";
 }
 
+const blockedSimulationRequest: typeof fetch = async () => { throw new Error("Transporte simulado ausente"); };
+
 export function MetaStatusSheet({
   target,
   level,
   dashboardId,
+  managementRequest,
+  simulated = false,
   onClose,
   onConfirmed,
 }: {
   target: { row: MetaTableRow; nextStatus: "ACTIVE" | "PAUSED" } | null;
   level: MetaLevel;
   dashboardId: string;
+  managementRequest?: typeof fetch;
+  simulated?: boolean;
   onClose: () => void;
   onConfirmed: (rowId: string, nextStatus: "active" | "paused") => void;
 }) {
+  const request = managementRequest ?? (simulated ? blockedSimulationRequest : fetch);
   const [saving, setSaving] = useState(false);
   const [mustRefresh, setMustRefresh] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -66,7 +73,7 @@ export function MetaStatusSheet({
     setError(null);
     setAuditWarning(null);
     try {
-      const res = await fetch("/api/meta/manage", {
+      const res = await request("/api/meta/manage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -161,6 +168,7 @@ export function MetaStatusSheet({
         </div>
 
         <div className="space-y-3 px-4 py-4 text-xs">
+          {simulated && <p className="text-chart-amber">SIMULAÇÃO · nenhum envio à Meta</p>}
           <div className="rounded-xl border border-line bg-app/60 p-3">
             <p className="font-semibold text-fg">{target.row.name}</p>
             <p className="mt-1 text-[11px] text-muted">
@@ -193,7 +201,7 @@ export function MetaStatusSheet({
             <div className="flex items-start gap-2 rounded-xl border border-positive/40 bg-positive/10 p-3 text-positive-bright">
               <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
               <span>
-                Status atualizado e confirmado pela Meta para{" "}
+                {simulated ? "Status simulado confirmado para" : "Status atualizado e confirmado pela Meta para"}{" "}
                 {isPausing ? "PAUSADO" : "ATIVO"}.
               </span>
             </div>

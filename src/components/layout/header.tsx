@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { Bell, Clock, Languages, RefreshCw, Trophy } from "lucide-react";
 import { useDashboards, useNow } from "@/components/providers/dashboard-provider";
 import { useUiPreferences } from "@/lib/ui-preferences";
@@ -68,8 +69,24 @@ export function Header({
   const { lastUpdated, refresh, refreshing } = useDashboards();
   const { valuesHidden } = useUiPreferences();
   const now = useNow();
+  const pathname = usePathname();
   // Etapa 2: replace with the dashboard's accumulated approved revenue.
   const prizeValue = 0;
+
+  // The demo has its own local state. Do not expose the global account switcher,
+  // refresh or import actions here, which belong to the connected dashboard.
+  if (pathname === "/meta/homologacao") {
+    return (
+      <header className="fixed inset-x-0 top-0 z-30 flex h-16 items-center gap-3 border-b border-line bg-app/85 px-3 backdrop-blur-xl lg:left-64 lg:px-6">
+        <LogoMark className="size-7 shrink-0" />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-semibold text-fg">RRBfy Mobile</p>
+          <p className="truncate text-[11px] text-chart-amber">Simulação local · sem conexão Meta</p>
+        </div>
+        <Link href="/meta" className="inline-flex min-h-11 shrink-0 items-center rounded-lg border border-line bg-surface px-3 text-xs font-semibold text-fg">Sair do teste</Link>
+      </header>
+    );
+  }
 
   return (
     <header className="fixed inset-x-0 top-0 z-30 h-16 border-b border-line bg-app/85 backdrop-blur-xl lg:left-64">
