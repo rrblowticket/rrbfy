@@ -56,6 +56,7 @@ export type PixelConfigItem = {
   }>;
   ad_account_id?: string | null;
   connection_status?: OperationalPixelStatus;
+  capi_delivery?: {status:string; accepted:number; total:number; lastAcceptedAt:string|null} | null;
   is_dedicated_test?: boolean;
   last_validated_at?: string | null;
   last_activity_at?: string | null;
@@ -192,7 +193,7 @@ function PixelConnectionCheck({ id }: { id: string }) {
     <div className="mt-3 space-y-2 border-t border-line pt-3">
       <Button type="button" variant="secondary" size="sm" disabled={loading} onClick={run}>
         {loading ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
-        {loading ? "Verificando..." : "Testar conexão Meta"}
+        {loading ? "Verificando..." : "Testar permissão de leitura"}
       </Button>
       <div aria-live="polite" className="space-y-2 text-xs">
         {error && <p className="text-negative">{error}</p>}
@@ -215,7 +216,7 @@ function PixelConnectionCheck({ id }: { id: string }) {
             )}
             <p className="text-muted">
               Diagnóstico de leitura. Para enviar eventos de teste CAPI ou testar a página
-              real, use <strong>Integrações &gt; Testes &gt; Testar eventos Meta — CAPI</strong>.
+              real, use <strong>Integrações &gt; Testes &gt; 2. Testar conexão do Pixel Meta</strong>.
             </p>
           </div>
         )}
@@ -249,11 +250,13 @@ export function PixelPanel({
   origin,
   onReload,
   metaAccounts = [],
+  onTestCapi,
 }: {
   pixels: PixelConfigItem[];
   dashboardId: string | null;
   origin: string;
   onReload: () => Promise<void>;
+  onTestCapi?: (id:string) => void;
   metaAccounts?: Array<{
     id: string;
     account_id: string;
@@ -572,12 +575,16 @@ export function PixelPanel({
                         <div className="flex flex-wrap items-center gap-2">
                           <p className="text-sm font-semibold text-fg">{p.name}</p>
                           <Badge tone={operationalTone(opStatus)}>
-                            {CONNECTION_STATUS_LABELS[opStatus] ?? opStatus}
+                            {opStatus === "pending" ? "Leitura não confirmada" : opStatus === "invalid_token" ? "Falha na leitura do token" : CONNECTION_STATUS_LABELS[opStatus] ?? opStatus}
                           </Badge>
+                          {p.status === "active" && p.delivery_method !== "browser" && <Badge tone={p.capi_delivery?.status==="accepted"?"positive":p.capi_delivery?.status==="rejected"?"negative":"warning"}>
+                            {p.capi_delivery?.status==="accepted"?"CAPI conectado":p.capi_delivery?.status==="partial"?"CAPI parcialmente confirmado":p.capi_delivery?.status==="rejected"?"CAPI rejeitado":"CAPI não confirmado"}
+                          </Badge>}
                           {p.is_dedicated_test && (
                             <Badge tone="primary">Ambiente de testes</Badge>
                           )}
                         </div>
+                        {p.capi_delivery?.lastAcceptedAt && <p className="text-[11px] text-muted">Última aceitação CAPI dos destinos confirmados: {new Date(p.capi_delivery.lastAcceptedAt).toLocaleString("pt-BR")} · {p.capi_delivery.accepted}/{p.capi_delivery.total} destinos. A permissão de leitura é independente do envio.</p>}
                         <p className="metric text-xs text-muted">
                           ID Meta: {p.pixel_id} · Modo: {deliveryModeLabel(p.delivery_method)} ·
                           Produto: {p.product_name || "Qualquer (padrão)"} · CAPI:{" "}
@@ -629,6 +636,7 @@ export function PixelPanel({
                         </Button>
                       </div>
                     </div>
+                    {onTestCapi && p.status==="active" && p.delivery_method!=="browser" && <Button type="button" variant="secondary" size="sm" onClick={()=>onTestCapi(p.id)}><CheckCircle2/>Testar conexão CAPI</Button>}
                     <PixelConnectionCheck
                       key={`${p.id}:${p.pixel_id}:${p.access_token_masked}:${p.status}`}
                       id={p.id}
@@ -808,7 +816,7 @@ export function PixelPanel({
                 <p>
                   Para testar eventos CAPI com código <code className="text-fg">TEST</code>{" "}
                   sem alterar o pixel de produção, utilize{" "}
-                  <strong className="text-fg">Integrações &gt; Testes &gt; Testar eventos Meta — CAPI</strong>.
+                  <strong className="text-fg">Integrações &gt; Testes &gt; 2. Testar conexão do Pixel Meta</strong>.
                 </p>
                 {editingCurrent?.pixel_credentials_meta && editingCurrent.pixel_credentials_meta.length > 0 && (
                   <p className="text-positive">

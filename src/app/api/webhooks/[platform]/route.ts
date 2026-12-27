@@ -1,3 +1,5 @@
+import { WEBHOOK_TEST_MESSAGE } from "@/lib/tracking/test-receipts";
+import { stampWebhookTest } from "@/lib/tracking/webhook-test-proof";
 import { NextResponse } from "next/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
 import {
@@ -486,16 +488,19 @@ export async function POST(
   }
 
   if (isPlatformWebhookSmokeTestPayload(platform, body)) {
-    await admin.from("webhook_events").insert({
+    const eventType = String(body.event ?? body.order_status ?? "webhook_test");
+    const receipt = stampWebhookTest(body, config.id, eventType);
+    if (!receipt) return NextResponse.json({ok:false,error:"Confirmação de teste indisponível."},{status:503});
+    const { error: receiptError } = await admin.from("webhook_events").insert({
       user_id: config.user_id,
       dashboard_id: config.dashboard_id ?? null,
       platform,
-      event_type: String(body.event ?? body.order_status ?? "webhook_test"),
+      event_type: eventType,
       status: "ignored",
-      error_message:
-        "Teste de configuração do webhook recebido com sucesso (ignorado nas métricas de vendas).",
-      payload: body,
+      error_message: WEBHOOK_TEST_MESSAGE,
+      payload: receipt,
     });
+    if (receiptError) return NextResponse.json({ ok: false, error: "Não foi possível registrar o recibo de teste." }, { status: 503 });
     return NextResponse.json({ ok: true, status: "webhook_test_ignored" });
   }
 

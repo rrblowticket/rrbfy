@@ -1,3 +1,4 @@
+import { summarizeDelivery, type DeliveryEvidence } from "@/lib/tracking/test-receipts";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
@@ -165,6 +166,21 @@ export async function GET(request: Request) {
     user.id,
   );
 
+  const evidenceByConfig = new Map<string, DeliveryEvidence[]>();
+  if (isAdminConfigured && pixelsData.length) {
+    const admin = createAdminClient();
+    await Promise.all(pixelsData.filter(p => p.platform === "meta" && p.status === "active").map(async p => {
+      const configId = String(p.id);
+      const updatedAt = secretsMap.get(configId)?.updatedAt;
+      if (!updatedAt) return;
+      const { data, error } = await admin.from("pixel_event_logs")
+        .select("pixel_id,channel,delivery_status,http_status,events_received,created_at")
+        .eq("user_id",user.id).eq("dashboard_id",dashboardId).eq("pixel_config_id",configId)
+        .eq("channel","server").in("delivery_status",["accepted","rejected"]).gte("created_at",updatedAt)
+        .order("created_at",{ascending:false}).limit(100);
+      if (!error) evidenceByConfig.set(configId,(data??[]) as DeliveryEvidence[]);
+    }));
+  }
   const pixels = pixelsData.map((p) => {
     const pid = String(p.id);
     const secretRec = secretsMap.get(pid);
@@ -222,6 +238,9 @@ export async function GET(request: Request) {
       allowed_domains: allowedDomains,
       ad_account_id: (p.ad_account_id as string | null) ?? null,
       connection_status: connectionStatus,
+      capi_delivery: status === "active" && deliveryMethod !== "browser" && hasToken && evidenceByConfig.has(pid)
+        ? summarizeDelivery(String(p.pixel_id).split(/[\s,;]+/).filter(id=>/^\d{5,32}$/.test(id)),evidenceByConfig.get(pid)??[],secretRec?.updatedAt)
+        : null,
       is_dedicated_test: Boolean(p.is_dedicated_test),
       last_validated_at: (p.last_validated_at as string | null) ?? null,
       last_activity_at: (p.last_activity_at as string | null) ?? null,
