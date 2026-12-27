@@ -55,6 +55,7 @@ import {
 } from "./meta-columns-config";
 import { MetaColumnsModal } from "./meta-columns-modal";
 import { MetaAdvancedModal } from "./meta-advanced-modal";
+import { MetaMobileView } from "./mobile/meta-mobile-view";
 
 const TABS: {
   id: MetaLevel;
@@ -212,10 +213,44 @@ export function MetaView({ data }: { data: MetaPageData }) {
   const [localColsByLevel, setLocalColsByLevel] = useState<
     Partial<Record<MetaLevel, MetaColumnId[]>>
   >({});
+  const [savingPrefs, setSavingPrefs] = useState(false);
   const visibleColumns = useMemo(
     () => localColsByLevel[tab] ?? parseStoredMetaColumns(storedColsRaw, tab),
     [localColsByLevel, storedColsRaw, tab],
   );
+
+  // Sync per-level column preferences from database (cross-device persistence)
+  useEffect(() => {
+    const dashId = current?.id;
+    if (!dashId) return;
+    let cancelled = false;
+    fetch(`/api/meta/preferences?dashboardId=${encodeURIComponent(dashId)}`, {
+      cache: "no-store",
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          json: {
+            ok?: boolean;
+            preferences?: Partial<Record<MetaLevel, MetaColumnId[]>>;
+          } | null,
+        ) => {
+          if (cancelled || !json?.ok || !json.preferences) return;
+          const entries = Object.entries(json.preferences);
+          if (entries.length === 0) return;
+          setLocalColsByLevel((prev) => ({
+            ...prev,
+            ...json.preferences,
+          }));
+        },
+      )
+      .catch(() => {
+        /* localStorage fallback remains active */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [current?.id]);
 
   // Close toolbar dropdown on outside click
   useEffect(() => {
@@ -707,6 +742,24 @@ export function MetaView({ data }: { data: MetaPageData }) {
     } catch {
       /* ignore storage errors */
     }
+    const dashId = current?.id;
+    if (!dashId) return;
+    setSavingPrefs(true);
+    fetch("/api/meta/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboardId: dashId,
+        level: tab,
+        visibleColumns: next,
+      }),
+    })
+      .catch(() => {
+        /* localStorage fallback remains active */
+      })
+      .finally(() => {
+        setSavingPrefs(false);
+      });
   }
 
   function handleSaveAdvanced(next: MetaAdvancedSettings) {
@@ -1052,6 +1105,28 @@ export function MetaView({ data }: { data: MetaPageData }) {
 
   return (
     <div className="space-y-3">
+      {/* Mobile-first Meta Ads experience (< md) */}
+      <MetaMobileView
+        dashboardId={current?.id ?? ""}
+        tab={tab}
+        rows={displayedRows}
+        allRowsByLevel={data.rowsByLevel}
+        visibleColumns={visibleColumns}
+        search={search}
+        statusFilter={effectiveStatusFilter}
+        savingPrefs={savingPrefs}
+        onTabChange={(nextTab) => updateParams({ tab: nextTab })}
+        onSearchChange={(q) => setSearch(q)}
+        onStatusFilterChange={(next) => updateParams({ status: next })}
+        onSaveColumns={handleSaveColumns}
+        onRefresh={refresh}
+        onStatusConfirmed={(rowId, nextStatus) =>
+          setStatusOverrides((prev) => ({ ...prev, [rowId]: nextStatus }))
+        }
+      />
+
+      {/* Desktop UTMfy view (md+) — preserved intact */}
+      <div className="hidden space-y-3 md:block">
       {/* 1. Folder Tabs (flush at top matching UTMfy Anexos 4–6) */}
       <div
         role="tablist"
@@ -1727,6 +1802,7 @@ export function MetaView({ data }: { data: MetaPageData }) {
             )}
           </table>
         </div>
+      </div>
       </div>
 
       {/* Modals */}
