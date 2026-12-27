@@ -72,19 +72,40 @@ export function MetaStatusSheet({
           dashboardId,
           objectType,
           objectId: target.row.externalId || target.row.id,
-          accountId: target.row.accountId,
-          nextStatus: target.nextStatus,
+          accountRecordId: target.row.accountId,
+          ...(target.row.externalAccountId ? { accountId: target.row.externalAccountId } : {}),
+          status: target.nextStatus,
         }),
       });
       const json = (await res.json().catch(() => null)) as
-        | { ok?: boolean; error?: string }
+        | {
+            ok?: boolean;
+            outcome?: string;
+            confirmedFromMeta?: boolean;
+            configuredStatus?: string;
+            effectiveStatus?: string;
+            error?: string;
+            auditWarning?: string | null;
+          }
         | null;
+
+      if (json?.outcome === "indeterminate" || json?.confirmedFromMeta === false) {
+        setError(
+          json.error ||
+            "Não foi possível confirmar o novo status na Meta. Consulte novamente antes de repetir.",
+        );
+        return;
+      }
+
       if (!res.ok || !json?.ok) {
         setError(json?.error || "A Meta recusou a alteração de status.");
         return;
       }
       setDone(true);
-      onConfirmed(target.row.id, target.nextStatus === "ACTIVE" ? "active" : "paused");
+      onConfirmed(
+        target.row.id,
+        (json.configuredStatus ?? target.nextStatus) === "ACTIVE" ? "active" : "paused",
+      );
     } catch {
       setError("Falha de conexão ao comunicar com a API da Meta.");
     } finally {

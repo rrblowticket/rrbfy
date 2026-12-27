@@ -6,12 +6,14 @@ import type { MetaCreativeSummary } from "@/lib/meta/management";
 
 export function MetaCreativePanel({
   adId,
-  accountId,
+  accountRecordId,
+  externalAccountId,
   dashboardId,
   onHide,
 }: {
   adId: string;
-  accountId: string;
+  accountRecordId: string;
+  externalAccountId?: string;
   dashboardId: string;
   onHide: () => void;
 }) {
@@ -26,8 +28,11 @@ export function MetaCreativePanel({
       action: "creative",
       dashboardId,
       adId,
-      accountId,
+      accountRecordId,
     });
+    if (externalAccountId) {
+      qs.set("accountId", externalAccountId);
+    }
 
     fetch(`/api/meta/manage?${qs.toString()}`, { cache: "no-store" })
       .then(async (res) => {
@@ -51,7 +56,7 @@ export function MetaCreativePanel({
     return () => {
       cancelled = true;
     };
-  }, [adId, accountId, dashboardId]);
+  }, [adId, accountRecordId, externalAccountId, dashboardId]);
 
   return (
     <div className="mt-2.5 space-y-2.5 rounded-xl border border-line bg-app/70 p-3">

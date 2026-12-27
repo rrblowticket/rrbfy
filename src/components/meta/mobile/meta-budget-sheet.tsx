@@ -51,8 +51,11 @@ export function MetaBudgetSheet({
       dashboardId,
       objectType,
       objectId: row.externalId || row.id,
-      accountId: row.accountId,
+      accountRecordId: row.accountId,
     });
+    if (row.externalAccountId) {
+      qs.set("accountId", row.externalAccountId);
+    }
 
     fetch(`/api/meta/manage?${qs.toString()}`, { cache: "no-store" })
       .then(async (res) => {
@@ -131,24 +134,54 @@ export function MetaBudgetSheet({
           dashboardId,
           objectType: inspection.objectType,
           objectId: inspection.objectId,
-          accountId: inspection.accountId,
+          accountRecordId: row.accountId,
+          accountId: row.externalAccountId || inspection.accountId,
           expectedStrategy: inspection.strategy,
           expectedPeriod: inspection.budgetPeriod,
           expectedCurrency: inspection.currency,
+          expectedPreviousBudgetMajor: inspection.currentBudgetMajor,
           newBudgetMajor: parsedNext,
         }),
       });
       const json = (await res.json().catch(() => null)) as
-        | { ok?: boolean; inspection?: MetaBudgetInspection; error?: string }
+        | {
+            ok?: boolean;
+            outcome?: string;
+            code?: string;
+            confirmedFromMeta?: boolean;
+            inspection?: MetaBudgetInspection;
+            error?: string;
+            auditWarning?: string | null;
+          }
         | null;
+
+      if (json?.code === "state_changed" && json.inspection) {
+        setInspection(json.inspection);
+        if (json.inspection.currentBudgetMajor !== null) {
+          setInputValue(json.inspection.currentBudgetMajor.toFixed(2).replace(".", ","));
+        }
+        setError(json.error || "O orçamento mudou na Meta. Revise os valores e confirme novamente.");
+        return;
+      }
+
+      if (json?.outcome === "indeterminate" || json?.confirmedFromMeta === false) {
+        setError(
+          json.error ||
+            "Não foi possível confirmar o novo valor na Meta. Atualize antes de tentar novamente.",
+        );
+        return;
+      }
+
       if (!res.ok || !json?.ok || !json.inspection) {
         setError(json?.error || "A Meta recusou a alteração de orçamento.");
         return;
       }
+
       setInspection(json.inspection);
       const confirmedMajor = json.inspection.currentBudgetMajor;
+      const auditSuffix = json.auditWarning ? ` (${json.auditWarning})` : "";
       setSuccessText(
-        `Orçamento confirmado pela Meta: ${formatMoneyForCurrency(confirmedMajor, json.inspection.currency)}`,
+        `Orçamento confirmado pela Meta: ${formatMoneyForCurrency(confirmedMajor, json.inspection.currency)}${auditSuffix}`,
       );
       onConfirmed();
     } catch {

@@ -208,18 +208,30 @@ export function MetaView({ data }: { data: MetaPageData }) {
     [localAdvanced, storedAdvancedRaw],
   );
 
-  const storedColsKey = `${META_COLUMNS_STORAGE_KEY}:${tab}`;
+  const activeDashboardKey = current?.id ?? "default";
+  const storedColsKey = `${META_COLUMNS_STORAGE_KEY}:${activeDashboardKey}:${tab}`;
   const storedColsRaw = useLocalStorageSnapshot(storedColsKey);
-  const [localColsByLevel, setLocalColsByLevel] = useState<
-    Partial<Record<MetaLevel, MetaColumnId[]>>
+  const [colsByDashboard, setColsByDashboard] = useState<
+    Record<string, Partial<Record<MetaLevel, MetaColumnId[]>>>
+  >({});
+  const [showCreativesByDashboard, setShowCreativesByDashboard] = useState<
+    Record<string, boolean>
   >({});
   const [savingPrefs, setSavingPrefs] = useState(false);
-  const visibleColumns = useMemo(
-    () => localColsByLevel[tab] ?? parseStoredMetaColumns(storedColsRaw, tab),
-    [localColsByLevel, storedColsRaw, tab],
-  );
+  const [prefsNotice, setPrefsNotice] = useState<{
+    tone: "ok" | "warn" | "error";
+    text: string;
+  } | null>(null);
 
-  // Sync per-level column preferences from database (cross-device persistence)
+  const visibleColumns = useMemo(
+    () =>
+      colsByDashboard[activeDashboardKey]?.[tab] ??
+      parseStoredMetaColumns(storedColsRaw, tab),
+    [colsByDashboard, activeDashboardKey, storedColsRaw, tab],
+  );
+  const showCreatives = showCreativesByDashboard[activeDashboardKey] ?? false;
+
+  // Sync per-level column preferences & showCreatives from database (strictly per dashboard)
   useEffect(() => {
     const dashId = current?.id;
     if (!dashId) return;
@@ -233,19 +245,27 @@ export function MetaView({ data }: { data: MetaPageData }) {
           json: {
             ok?: boolean;
             preferences?: Partial<Record<MetaLevel, MetaColumnId[]>>;
+            showCreatives?: boolean;
+            migrationPending?: boolean;
           } | null,
         ) => {
-          if (cancelled || !json?.ok || !json.preferences) return;
-          const entries = Object.entries(json.preferences);
-          if (entries.length === 0) return;
-          setLocalColsByLevel((prev) => ({
-            ...prev,
-            ...json.preferences,
-          }));
+          if (cancelled || !json?.ok) return;
+          if (json.preferences && Object.keys(json.preferences).length > 0) {
+            setColsByDashboard((prev) => ({
+              ...prev,
+              [dashId]: { ...json.preferences },
+            }));
+          }
+          if (typeof json.showCreatives === "boolean") {
+            setShowCreativesByDashboard((prev) => ({
+              ...prev,
+              [dashId]: json.showCreatives as boolean,
+            }));
+          }
         },
       )
       .catch(() => {
-        /* localStorage fallback remains active */
+        /* localStorage fallback scoped to this dashboard remains active */
       });
     return () => {
       cancelled = true;
@@ -736,7 +756,13 @@ export function MetaView({ data }: { data: MetaPageData }) {
   }
 
   function handleSaveColumns(next: MetaColumnId[]) {
-    setLocalColsByLevel((prev) => ({ ...prev, [tab]: next }));
+    setColsByDashboard((prev) => ({
+      ...prev,
+      [activeDashboardKey]: {
+        ...(prev[activeDashboardKey] ?? {}),
+        [tab]: next,
+      },
+    }));
     try {
       localStorage.setItem(storedColsKey, JSON.stringify(next));
     } catch {
@@ -745,6 +771,7 @@ export function MetaView({ data }: { data: MetaPageData }) {
     const dashId = current?.id;
     if (!dashId) return;
     setSavingPrefs(true);
+    setPrefsNotice(null);
     fetch("/api/meta/preferences", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -754,11 +781,75 @@ export function MetaView({ data }: { data: MetaPageData }) {
         visibleColumns: next,
       }),
     })
+      .then(async (res) => {
+        const json = (await res.json().catch(() => null)) as
+          | { ok?: boolean; persistedToServer?: boolean; migrationPending?: boolean; error?: string }
+          | null;
+        if (!res.ok || !json?.ok) {
+          setPrefsNotice({
+            tone: "error",
+            text: json?.error || "Falha ao salvar métricas no servidor (mantido apenas neste navegador).",
+          });
+          return;
+        }
+        if (json.migrationPending || json.persistedToServer === false) {
+          setPrefsNotice({
+            tone: "warn",
+            text: "Preferências salvas localmente (aguardando migration 017 no banco).",
+          });
+          return;
+        }
+        setPrefsNotice({
+          tone: "ok",
+          text: "Preferências de métricas salvas na sua conta.",
+        });
+      })
       .catch(() => {
-        /* localStorage fallback remains active */
+        setPrefsNotice({
+          tone: "error",
+          text: "Sem conexão para salvar no servidor (mantido apenas neste navegador).",
+        });
       })
       .finally(() => {
         setSavingPrefs(false);
+      });
+  }
+
+  function handleToggleShowCreatives(next: boolean) {
+    setShowCreativesByDashboard((prev) => ({ ...prev, [activeDashboardKey]: next }));
+    const dashId = current?.id;
+    if (!dashId) return;
+    setPrefsNotice(null);
+    fetch("/api/meta/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboardId: dashId,
+        level: "ads",
+        showCreatives: next,
+      }),
+    })
+      .then(async (res) => {
+        const json = (await res.json().catch(() => null)) as
+          | { ok?: boolean; persistedToServer?: boolean; migrationPending?: boolean }
+          | null;
+        if (!res.ok || !json?.ok) {
+          setPrefsNotice({
+            tone: "error",
+            text: "Não foi possível salvar a preferência de criativos no servidor.",
+          });
+        } else if (json.migrationPending || json.persistedToServer === false) {
+          setPrefsNotice({
+            tone: "warn",
+            text: "Preferência de criativos aplicada apenas nesta sessão (aguardando migration 017).",
+          });
+        }
+      })
+      .catch(() => {
+        setPrefsNotice({
+          tone: "error",
+          text: "Falha de conexão ao salvar preferência de criativos.",
+        });
       });
   }
 
@@ -1107,6 +1198,7 @@ export function MetaView({ data }: { data: MetaPageData }) {
     <div className="space-y-3">
       {/* Mobile-first Meta Ads experience (< md) */}
       <MetaMobileView
+        key={activeDashboardKey}
         dashboardId={current?.id ?? ""}
         tab={tab}
         rows={displayedRows}
@@ -1115,6 +1207,9 @@ export function MetaView({ data }: { data: MetaPageData }) {
         search={search}
         statusFilter={effectiveStatusFilter}
         savingPrefs={savingPrefs}
+        showCreatives={showCreatives}
+        prefsNotice={prefsNotice}
+        onToggleShowCreatives={handleToggleShowCreatives}
         onTabChange={(nextTab) => updateParams({ tab: nextTab })}
         onSearchChange={(q) => setSearch(q)}
         onStatusFilterChange={(next) => updateParams({ status: next })}

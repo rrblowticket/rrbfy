@@ -51,6 +51,7 @@ export type MetaTableRow = {
   effectiveStatus: string;
   statusLabelPtBr: string;
   accountId: string;
+  externalAccountId?: string;
   accountName: string;
   campaignId: string | null;
   adsetId: string | null;
@@ -263,6 +264,7 @@ type Accumulator = {
   statusLabelPtBr: string;
   latestDate: string;
   accountId: string;
+  externalAccountId?: string;
   accountName: string;
   campaignId: string | null;
   adsetId: string | null;
@@ -307,6 +309,7 @@ function finalizeRow(
     effectiveStatus: acc.effectiveStatus,
     statusLabelPtBr: acc.statusLabelPtBr,
     accountId: acc.accountId,
+    externalAccountId: acc.externalAccountId,
     accountName: acc.accountName,
     campaignId: acc.campaignId,
     adsetId: acc.adsetId,
@@ -607,6 +610,7 @@ export async function getMetaPageData(
       statusLabelPtBr: accStatusInfo.label,
       latestDate: "",
       accountId: a.id,
+      externalAccountId: a.account_id,
       accountName: liveAcc?.name || a.name,
       campaignId: null,
       adsetId: null,
@@ -657,6 +661,7 @@ export async function getMetaPageData(
             statusLabelPtBr: cls.labelPtBr,
             latestDate: "",
             accountId: a.id,
+            externalAccountId: a.account_id,
             accountName: accDisplayName,
             campaignId: c.id,
             adsetId: null,
@@ -705,6 +710,7 @@ export async function getMetaPageData(
             statusLabelPtBr: cls.labelPtBr,
             latestDate: "",
             accountId: a.id,
+            externalAccountId: a.account_id,
             accountName: accDisplayName,
             campaignId: adset.campaign_id,
             adsetId: adset.id,
@@ -749,6 +755,7 @@ export async function getMetaPageData(
           statusLabelPtBr: cls.labelPtBr,
           latestDate: "",
           accountId: a.id,
+          externalAccountId: a.account_id,
           accountName: accDisplayName,
           campaignId: adMeta.campaign_id,
           adsetId: adMeta.adset_id,
@@ -825,6 +832,7 @@ export async function getMetaPageData(
         statusLabelPtBr: cls.labelPtBr,
         latestDate: m.date,
         accountId: m.ad_account_id,
+        externalAccountId: accInfo?.account_id,
         accountName: accInfo?.name ?? "Conta Meta",
         campaignId: extra.campaignId,
         adsetId: extra.adsetId,

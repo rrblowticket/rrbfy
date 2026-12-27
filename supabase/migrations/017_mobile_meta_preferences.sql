@@ -1,6 +1,9 @@
 -- =============================================================================
--- Migration 013 (branch feat/rrbfy-mobile):
+-- Migration 017 (branch feat/rrbfy-mobile):
 -- Preferências mobile/desktop de métricas Meta + auditoria de alterações reais
+--
+-- Renumerada para 017 após merge com main (013..016 pertencem ao motor
+-- universal de rastreamento).
 --
 -- SEGURA E REVERSÍVEL: não altera nenhuma tabela existente de produção,
 -- não toca no motor de rastreamento, pixels, CAPI, UTMs ou webhooks.
@@ -37,18 +40,21 @@ create index if not exists user_meta_ui_preferences_lookup_idx
 
 -- 2. Log de auditoria para alterações de orçamento e pausa/reativação na Meta.
 --    Nunca armazena tokens, credenciais ou dados pessoais.
+--    ESCRITA EXCLUSIVA PELO BACKEND (service_role): clientes autenticados não
+--    podem fabricar ou alterar registros de auditoria.
 create table if not exists public.meta_management_audit_logs (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
   dashboard_id uuid references public.dashboards(id) on delete set null,
   ad_account_id text not null,
+  ad_account_record_id uuid references public.ad_accounts(id) on delete set null,
   object_type text not null check (object_type in ('campaign', 'adset', 'ad')),
   object_id text not null,
   object_name text,
   action text not null check (action in ('update_budget', 'update_status')),
   previous_state jsonb not null default '{}'::jsonb,
   new_state jsonb not null default '{}'::jsonb,
-  result_status text not null check (result_status in ('success', 'rejected', 'error')),
+  result_status text not null check (result_status in ('success', 'rejected', 'error', 'indeterminate')),
   error_code text,
   created_at timestamptz not null default now()
 );
@@ -63,13 +69,9 @@ create policy meta_management_audit_logs_select_own
   using (auth.uid() = user_id);
 
 drop policy if exists meta_management_audit_logs_insert_own on public.meta_management_audit_logs;
-create policy meta_management_audit_logs_insert_own
-  on public.meta_management_audit_logs
-  for insert
-  to authenticated
-  with check (auth.uid() = user_id);
 
-grant select, insert on public.meta_management_audit_logs to authenticated;
+revoke all on public.meta_management_audit_logs from anon, authenticated;
+grant select on public.meta_management_audit_logs to authenticated;
 grant select, insert, update, delete on public.meta_management_audit_logs to service_role;
 
 create index if not exists meta_management_audit_logs_lookup_idx

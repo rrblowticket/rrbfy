@@ -161,6 +161,9 @@ export function MetaMobileView({
   search,
   statusFilter,
   savingPrefs,
+  showCreatives,
+  prefsNotice,
+  onToggleShowCreatives,
   onTabChange,
   onSearchChange,
   onStatusFilterChange,
@@ -176,6 +179,9 @@ export function MetaMobileView({
   search: string;
   statusFilter: "all" | MetaRowStatus;
   savingPrefs?: boolean;
+  showCreatives: boolean;
+  prefsNotice?: { tone: "ok" | "warn" | "error"; text: string } | null;
+  onToggleShowCreatives: (next: boolean) => void;
   onTabChange: (nextTab: MetaLevel) => void;
   onSearchChange: (q: string) => void;
   onStatusFilterChange: (next: "all" | MetaRowStatus) => void;
@@ -193,9 +199,9 @@ export function MetaMobileView({
     nextStatus: "ACTIVE" | "PAUSED";
   } | null>(null);
 
-  // Creatives hidden by default to save mobile bandwidth & keep screen clean
-  const [showAllCreatives, setShowAllCreatives] = useState(false);
-  const [expandedCreatives, setExpandedCreatives] = useState<Record<string, boolean>>({});
+  // Per-ad override works cleanly whether global showCreatives is true or false
+  const [creativeOverrides, setCreativeOverrides] = useState<Record<string, boolean>>({});
+  const [expandedMetricsCards, setExpandedMetricsCards] = useState<Record<string, boolean>>({});
 
   const effectiveRows = useMemo(() => {
     let list = rows;
@@ -221,16 +227,24 @@ export function MetaMobileView({
     return list;
   }, [rows, tab, drillCampaign, drillAdset, allRowsByLevel, statusFilter, search]);
 
+  // Preserve ALL user-selected metrics in the exact configured order (never truncate silently)
   const cardMetricColumns = useMemo(
-    () =>
-      visibleColumns
-        .filter((id) => id !== "budget" && id !== "lastUpdatedAt")
-        .slice(0, 9),
+    () => visibleColumns.filter((id) => id !== "budget" && id !== "lastUpdatedAt"),
     [visibleColumns],
   );
 
+  const isCreativeVisible = (id: string) =>
+    Object.prototype.hasOwnProperty.call(creativeOverrides, id)
+      ? Boolean(creativeOverrides[id])
+      : showCreatives;
+
   const toggleCreative = (id: string) => {
-    setExpandedCreatives((prev) => ({ ...prev, [id]: !prev[id] }));
+    setCreativeOverrides((prev) => {
+      const current = Object.prototype.hasOwnProperty.call(prev, id)
+        ? Boolean(prev[id])
+        : showCreatives;
+      return { ...prev, [id]: !current };
+    });
   };
 
   return (
@@ -341,10 +355,13 @@ export function MetaMobileView({
         {tab === "ads" && (
           <button
             type="button"
-            onClick={() => setShowAllCreatives((prev) => !prev)}
+            onClick={() => {
+              setCreativeOverrides({});
+              onToggleShowCreatives(!showCreatives);
+            }}
             className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-full border border-line bg-surface px-2.5 text-[11px] font-medium text-muted hover:text-fg"
           >
-            {showAllCreatives ? (
+            {showCreatives ? (
               <>
                 <EyeOff className="size-3.5" />
                 Ocultar
@@ -358,6 +375,22 @@ export function MetaMobileView({
           </button>
         )}
       </div>
+
+      {prefsNotice && (
+        <div
+          role="status"
+          className={cn(
+            "rounded-xl border px-3 py-2 text-[11px]",
+            prefsNotice.tone === "ok"
+              ? "border-positive/35 bg-positive/10 text-positive-bright"
+              : prefsNotice.tone === "warn"
+                ? "border-chart-amber/35 bg-chart-amber/10 text-chart-amber"
+                : "border-negative/35 bg-negative/10 text-negative",
+          )}
+        >
+          {prefsNotice.text}
+        </div>
+      )}
 
       {/* Cards list */}
       {effectiveRows.length === 0 ? (
@@ -374,8 +407,7 @@ export function MetaMobileView({
         <ul className="space-y-3">
           {effectiveRows.map((row) => {
             const isActive = row.status === "active";
-            const isCreativeOpen =
-              tab === "ads" && (showAllCreatives || Boolean(expandedCreatives[row.id]));
+            const isCreativeOpen = tab === "ads" && isCreativeVisible(row.id);
             const canEditBudget =
               tab === "campaigns"
                 ? row.budgetType === "CBO" && row.budget !== null
@@ -460,52 +492,76 @@ export function MetaMobileView({
                   </div>
                 )}
 
-                {/* Customizable 2/3-col metric grid */}
-                {cardMetricColumns.length > 0 && (
-                  <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                    {cardMetricColumns.map((colId) => {
-                      const def = META_COLUMNS_MAP.get(colId);
-                      if (!def) return null;
-                      const isRrbfy = RRBFY_SOURCE_METRICS.has(colId);
-                      const valueStr = formatMetricValue(colId, row);
-                      const profitClass =
-                        colId === "profit"
-                          ? row.profit > 0
-                            ? "text-positive-bright"
-                            : row.profit < 0
-                              ? "text-negative"
-                              : "text-fg"
-                          : colId === "roas" && row.roas !== null
-                            ? row.roas >= 2
-                              ? "text-positive-bright"
-                              : row.roas < 1
-                                ? "text-negative"
-                                : "text-fg"
-                            : "text-fg";
-                      return (
-                        <div
-                          key={colId}
-                          className="rounded-xl border border-line/60 bg-elevated/35 px-2.5 py-2"
+                {/* Customizable 2/3-col metric grid — NEVER drops metrics silently */}
+                {cardMetricColumns.length > 0 && (() => {
+                  const isExpanded = Boolean(expandedMetricsCards[row.id]);
+                  const hasMore = cardMetricColumns.length > 6;
+                  const displayedMetrics =
+                    hasMore && !isExpanded ? cardMetricColumns.slice(0, 6) : cardMetricColumns;
+                  return (
+                    <div className="mt-3 space-y-2">
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                        {displayedMetrics.map((colId) => {
+                          const def = META_COLUMNS_MAP.get(colId);
+                          if (!def) return null;
+                          const isRrbfy = RRBFY_SOURCE_METRICS.has(colId);
+                          const valueStr = formatMetricValue(colId, row);
+                          const profitClass =
+                            colId === "profit"
+                              ? row.profit > 0
+                                ? "text-positive-bright"
+                                : row.profit < 0
+                                  ? "text-negative"
+                                  : "text-fg"
+                              : colId === "roas" && row.roas !== null
+                                ? row.roas >= 2
+                                  ? "text-positive-bright"
+                                  : row.roas < 1
+                                    ? "text-negative"
+                                    : "text-fg"
+                                : "text-fg";
+                          return (
+                            <div
+                              key={colId}
+                              className="rounded-xl border border-line/60 bg-elevated/35 px-2.5 py-2"
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="truncate text-[10px] font-medium text-muted uppercase">
+                                  {def.header}
+                                </span>
+                                {isRrbfy && (
+                                  <span
+                                    title="Confirmado via RRBfy/Checkout"
+                                    className="size-1.5 shrink-0 rounded-full bg-primary"
+                                  />
+                                )}
+                              </div>
+                              <p className={cn("metric mt-0.5 text-xs font-semibold", profitClass)}>
+                                {valueStr}
+                              </p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {hasMore && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedMetricsCards((prev) => ({
+                              ...prev,
+                              [row.id]: !isExpanded,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-line/70 bg-app/50 py-1.5 text-[11px] font-medium text-muted hover:text-fg"
                         >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="truncate text-[10px] font-medium text-muted uppercase">
-                              {def.header}
-                            </span>
-                            {isRrbfy && (
-                              <span
-                                title="Confirmado via RRBfy/Checkout"
-                                className="size-1.5 shrink-0 rounded-full bg-primary"
-                              />
-                            )}
-                          </div>
-                          <p className={cn("metric mt-0.5 text-xs font-semibold", profitClass)}>
-                            {valueStr}
-                          </p>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                          {isExpanded
+                            ? "Recolher métricas"
+                            : `Ver todas as métricas (${cardMetricColumns.length})`}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Actions footer */}
                 {tab !== "accounts" && (
@@ -584,11 +640,11 @@ export function MetaMobileView({
                   <MetaCreativePanel
                     key={row.externalId || row.id}
                     adId={row.externalId || row.id}
-                    accountId={row.accountId}
+                    accountRecordId={row.accountId}
+                    externalAccountId={row.externalAccountId}
                     dashboardId={dashboardId}
                     onHide={() => {
-                      if (showAllCreatives) setShowAllCreatives(false);
-                      setExpandedCreatives((prev) => ({ ...prev, [row.id]: false }));
+                      setCreativeOverrides((prev) => ({ ...prev, [row.id]: false }));
                     }}
                   />
                 )}
