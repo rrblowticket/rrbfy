@@ -34,6 +34,7 @@ export function MetaBudgetSheet({
 }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [mustRefresh, setMustRefresh] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successText, setSuccessText] = useState<string | null>(null);
   const [inspection, setInspection] = useState<MetaBudgetInspection | null>(null);
@@ -149,6 +150,7 @@ export function MetaBudgetSheet({
             outcome?: string;
             code?: string;
             confirmedFromMeta?: boolean;
+            requireRefresh?: boolean;
             inspection?: MetaBudgetInspection;
             error?: string;
             auditWarning?: string | null;
@@ -164,10 +166,15 @@ export function MetaBudgetSheet({
         return;
       }
 
-      if (json?.outcome === "indeterminate" || json?.confirmedFromMeta === false) {
+      if (
+        json?.outcome === "indeterminate" ||
+        json?.confirmedFromMeta === false ||
+        json?.requireRefresh === true
+      ) {
+        setMustRefresh(true);
         setError(
           json.error ||
-            "Não foi possível confirmar o novo valor na Meta. Atualize antes de tentar novamente.",
+            "Não foi possível confirmar o novo valor na Meta. Faça uma nova consulta antes de tentar novamente.",
         );
         return;
       }
@@ -179,13 +186,16 @@ export function MetaBudgetSheet({
 
       setInspection(json.inspection);
       const confirmedMajor = json.inspection.currentBudgetMajor;
-      const auditSuffix = json.auditWarning ? ` (${json.auditWarning})` : "";
+      const auditSuffix = json.auditWarning ? ` (Aviso de auditoria: ${json.auditWarning})` : "";
       setSuccessText(
         `Orçamento confirmado pela Meta: ${formatMoneyForCurrency(confirmedMajor, json.inspection.currency)}${auditSuffix}`,
       );
       onConfirmed();
     } catch {
-      setError("Falha de conexão ao enviar alteração de orçamento.");
+      setMustRefresh(true);
+      setError(
+        "Falha de conexão durante o envio à Meta. Não é possível saber se o orçamento foi alterado — faça uma nova consulta antes de tentar novamente.",
+      );
     } finally {
       setSaving(false);
     }
@@ -375,9 +385,9 @@ export function MetaBudgetSheet({
             onClick={onClose}
             className="min-h-11 flex-1"
           >
-            {successText ? "Fechar" : "Cancelar"}
+            {successText || mustRefresh ? "Fechar" : "Cancelar"}
           </Button>
-          {inspection?.editable && !successText && (
+          {inspection?.editable && !successText && !mustRefresh && (
             <Button
               type="button"
               onClick={handleConfirm}

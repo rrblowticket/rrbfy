@@ -515,4 +515,113 @@ describe("migration numbering and audit log security", () => {
     assert.doesNotMatch(src, /\.slice\(0,\s*9\)/);
     assert.match(src, /Ver todas as métricas/);
   });
+
+  it("rejects update_budget with 400 when confirmation context fields are missing before calling Meta", async () => {
+    let fetchCalls = 0;
+    const { deps } = makeDeps(async () => {
+      fetchCalls += 1;
+      return jsonResp({});
+    });
+    const res = await handleMetaManagePost(
+      {
+        action: "update_budget",
+        confirm: true,
+        dashboardId: DASH_ID,
+        objectType: "campaign",
+        objectId: CAMP_ID,
+        accountRecordId: ACC_RECORD_ID,
+        newBudgetMajor: 200,
+      },
+      deps,
+    );
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, "missing_confirmation_context");
+    assert.equal(fetchCalls, 0);
+  });
+
+  it("treats update_budget POST timeout/network failure as indeterminate with audit log and requireRefresh", async () => {
+    const { deps, audits } = makeDeps(async (url, init) => {
+      const s = String(url);
+      if (init?.method === "POST") {
+        throw new Error("AbortError: timeout");
+      }
+      if (s.includes(`act_${ACC_EXT_ID}`)) return jsonResp({ currency: "BRL" });
+      return jsonResp({
+        id: CAMP_ID,
+        name: "Camp CBO",
+        account_id: ACC_EXT_ID,
+        status: "ACTIVE",
+        effective_status: "ACTIVE",
+        daily_budget: "10000",
+      });
+    });
+
+    const res = await handleMetaManagePost(
+      {
+        action: "update_budget",
+        confirm: true,
+        dashboardId: DASH_ID,
+        objectType: "campaign",
+        objectId: CAMP_ID,
+        accountRecordId: ACC_RECORD_ID,
+        expectedStrategy: "CBO",
+        expectedPeriod: "daily",
+        expectedCurrency: "BRL",
+        expectedPreviousBudgetMajor: 100,
+        newBudgetMajor: 150,
+      },
+      deps,
+    );
+    assert.equal(res.status, 202);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.outcome, "indeterminate");
+    assert.equal(res.body.requireRefresh, true);
+    assert.equal(res.body.code, "network_or_timeout");
+    assert.equal(audits[0].result_status, "indeterminate");
+    assert.equal(audits[0].error_code, "network_or_timeout");
+  });
+
+  it("treats update_status POST timeout/network failure as indeterminate with audit log and requireRefresh", async () => {
+    const { deps, audits } = makeDeps(async (_url, init) => {
+      if (init?.method === "POST") {
+        throw new Error("TypeError: fetch failed");
+      }
+      return jsonResp({
+        id: CAMP_ID,
+        name: "Camp",
+        account_id: ACC_EXT_ID,
+        status: "ACTIVE",
+        effective_status: "ACTIVE",
+      });
+    });
+
+    const res = await handleMetaManagePost(
+      {
+        action: "update_status",
+        confirm: true,
+        dashboardId: DASH_ID,
+        objectType: "campaign",
+        objectId: CAMP_ID,
+        accountRecordId: ACC_RECORD_ID,
+        status: "PAUSED",
+      },
+      deps,
+    );
+    assert.equal(res.status, 202);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.outcome, "indeterminate");
+    assert.equal(res.body.requireRefresh, true);
+    assert.equal(res.body.code, "network_or_timeout");
+    assert.equal(audits[0].result_status, "indeterminate");
+  });
+
+  it("surfaces auditWarning and locks retry in MetaStatusSheet", () => {
+    const src = fs.readFileSync(
+      path.join(ROOT, "src/components/meta/mobile/meta-status-sheet.tsx"),
+      "utf8",
+    );
+    assert.match(src, /auditWarning/);
+    assert.match(src, /mustRefresh/);
+    assert.match(src, /Aviso de auditoria/);
+  });
 });

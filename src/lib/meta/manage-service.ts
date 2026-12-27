@@ -400,6 +400,38 @@ export async function handleMetaManagePost(
       return { status: 400, body: { ok: false, error: "Informe um valor de orçamento válido." } };
     }
 
+    const expectedStrategy =
+      raw.expectedStrategy === "CBO" || raw.expectedStrategy === "ABO"
+        ? raw.expectedStrategy
+        : null;
+    const expectedPeriod =
+      raw.expectedPeriod === "daily" || raw.expectedPeriod === "lifetime"
+        ? raw.expectedPeriod
+        : null;
+    const expectedCurrency =
+      typeof raw.expectedCurrency === "string" && /^[A-Z]{3}$/i.test(raw.expectedCurrency.trim())
+        ? raw.expectedCurrency.trim().toUpperCase()
+        : null;
+    const expectedPrev = Number(raw.expectedPreviousBudgetMajor);
+    const hasValidExpectedPrev =
+      raw.expectedPreviousBudgetMajor !== undefined &&
+      raw.expectedPreviousBudgetMajor !== null &&
+      raw.expectedPreviousBudgetMajor !== "" &&
+      Number.isFinite(expectedPrev) &&
+      expectedPrev > 0;
+
+    if (!expectedStrategy || !expectedPeriod || !expectedCurrency || !hasValidExpectedPrev) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          code: "missing_confirmation_context",
+          error:
+            "Confirmação incompleta: estratégia (CBO/ABO), período (diário/vitalício), moeda e orçamento anterior são obrigatórios. Consulte o objeto novamente.",
+        },
+      };
+    }
+
     const currency = await fetchOfficialAccountCurrency(
       fetchFn,
       scoped.externalAccountId,
@@ -493,23 +525,12 @@ export async function handleMetaManagePost(
     }
 
     // Strict drift validation against what the user reviewed before confirming!
-    const expectedStrategy = typeof raw.expectedStrategy === "string" ? raw.expectedStrategy : null;
-    const expectedPeriod = typeof raw.expectedPeriod === "string" ? raw.expectedPeriod : null;
-    const expectedCurrency =
-      typeof raw.expectedCurrency === "string" ? raw.expectedCurrency.trim().toUpperCase() : null;
-    const expectedPrev =
-      raw.expectedPreviousBudgetMajor !== undefined && raw.expectedPreviousBudgetMajor !== null
-        ? Number(raw.expectedPreviousBudgetMajor)
-        : null;
-
     if (
-      (expectedStrategy && expectedStrategy !== inspection.strategy) ||
-      (expectedPeriod && expectedPeriod !== inspection.budgetPeriod) ||
-      (expectedCurrency && expectedCurrency !== inspection.currency) ||
-      (expectedPrev !== null &&
-        Number.isFinite(expectedPrev) &&
-        inspection.currentBudgetMajor !== null &&
-        Math.abs(expectedPrev - inspection.currentBudgetMajor) > 0.009)
+      expectedStrategy !== inspection.strategy ||
+      expectedPeriod !== inspection.budgetPeriod ||
+      expectedCurrency !== inspection.currency ||
+      inspection.currentBudgetMajor === null ||
+      Math.abs(expectedPrev - inspection.currentBudgetMajor) > 0.009
     ) {
       return {
         status: 409,
@@ -530,15 +551,52 @@ export async function handleMetaManagePost(
     }
 
     const updateBody = new URLSearchParams({ [fieldKey]: String(newMinor) });
-    const updateRes = await fetchFn(`https://graph.facebook.com/${GRAPH_VERSION}/${objectId}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${scoped.accessToken}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: updateBody.toString(),
-      signal: AbortSignal.timeout(10000),
-    });
+    let updateRes: Response;
+    try {
+      updateRes = await fetchFn(`https://graph.facebook.com/${GRAPH_VERSION}/${objectId}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${scoped.accessToken}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: updateBody.toString(),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch {
+      const audit = await deps.writeAuditLog({
+        user_id: deps.userId,
+        dashboard_id: dashboardId,
+        ad_account_id: scoped.externalAccountId,
+        ad_account_record_id: scoped.recordId,
+        object_type: objectType,
+        object_id: objectId,
+        object_name: inspection.objectName,
+        action: "update_budget",
+        previous_state: {
+          strategy: inspection.strategy,
+          budgetPeriod: inspection.budgetPeriod,
+          budgetMajor: inspection.currentBudgetMajor,
+          currency,
+        },
+        new_state: { requestedBudgetMajor: newBudgetMajor, currency },
+        result_status: "indeterminate",
+        error_code: "network_or_timeout",
+      });
+      return {
+        status: 202,
+        body: {
+          ok: false,
+          outcome: "indeterminate",
+          confirmedFromMeta: false,
+          requireRefresh: true,
+          code: "network_or_timeout",
+          error:
+            "Timeout ou falha de conexão durante o envio à Meta. Não é possível saber se o orçamento foi alterado. Faça uma nova consulta antes de tentar novamente.",
+          auditLogged: audit.ok,
+          auditWarning: audit.ok ? null : audit.error,
+        },
+      };
+    }
     const updateJson = (await updateRes.json().catch(() => ({}))) as Record<string, unknown>;
 
     if (!updateRes.ok || updateJson.success === false) {
@@ -708,15 +766,47 @@ export async function handleMetaManagePost(
     const objectName = String(liveRes.json.name ?? objectId);
 
     const updateBody = new URLSearchParams({ status: requestedStatus });
-    const updateRes = await fetchFn(`https://graph.facebook.com/${GRAPH_VERSION}/${objectId}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${scoped.accessToken}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: updateBody.toString(),
-      signal: AbortSignal.timeout(10000),
-    });
+    let updateRes: Response;
+    try {
+      updateRes = await fetchFn(`https://graph.facebook.com/${GRAPH_VERSION}/${objectId}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${scoped.accessToken}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: updateBody.toString(),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch {
+      const audit = await deps.writeAuditLog({
+        user_id: deps.userId,
+        dashboard_id: dashboardId,
+        ad_account_id: scoped.externalAccountId,
+        ad_account_record_id: scoped.recordId,
+        object_type: objectType,
+        object_id: objectId,
+        object_name: objectName,
+        action: "update_status",
+        previous_state: { status: prevStatus, effectiveStatus: prevEffective },
+        new_state: { requestedStatus },
+        result_status: "indeterminate",
+        error_code: "network_or_timeout",
+      });
+      return {
+        status: 202,
+        body: {
+          ok: false,
+          outcome: "indeterminate",
+          confirmedFromMeta: false,
+          requireRefresh: true,
+          code: "network_or_timeout",
+          error:
+            "Timeout ou falha de conexão durante o envio à Meta. Não é possível saber se o status foi alterado. Faça uma nova consulta antes de tentar novamente.",
+          auditLogged: audit.ok,
+          auditWarning: audit.ok ? null : audit.error,
+        },
+      };
+    }
     const updateJson = (await updateRes.json().catch(() => ({}))) as Record<string, unknown>;
 
     if (!updateRes.ok || updateJson.success === false) {

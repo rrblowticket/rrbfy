@@ -869,14 +869,25 @@ test("12. Garantia read-only na Meta e compatibilidade contínua dos filtros/Res
   ];
   const violations: string[] = [];
 
+  const ALLOWED_EXPLICIT_WRITE_MODULES = new Set([
+    "src/lib/meta/manage-service.ts",
+  ]);
+
   for (const relDir of scanDirs) {
     const absDir = path.join(root, relDir);
     if (!fs.existsSync(absDir)) continue;
     for (const entry of fs.readdirSync(absDir)) {
       if (!entry.endsWith(".ts") && !entry.endsWith(".tsx")) continue;
+      const relPath = `${relDir}/${entry}`;
       const content = fs.readFileSync(path.join(absDir, entry), "utf8");
       if (/graph\.facebook\.com[\s\S]{0,240}method:\s*["'](POST|PUT|PATCH|DELETE)["']/i.test(content)) {
-        violations.push(`${relDir}/${entry}`);
+        if (ALLOWED_EXPLICIT_WRITE_MODULES.has(relPath)) {
+          assert.match(content, /raw\.confirm\s*!==\s*true/, `${relPath} must require confirm === true`);
+          assert.match(content, /verifyOwnerAccountMatches/, `${relPath} must verify account ownership`);
+          assert.match(content, /writeAuditLog/, `${relPath} must record audit logs`);
+        } else {
+          violations.push(relPath);
+        }
       }
     }
   }

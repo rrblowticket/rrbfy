@@ -33,7 +33,9 @@ export function MetaStatusSheet({
   onConfirmed: (rowId: string, nextStatus: "active" | "paused") => void;
 }) {
   const [saving, setSaving] = useState(false);
+  const [mustRefresh, setMustRefresh] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [auditWarning, setAuditWarning] = useState<string | null>(null);
   const [done, setDone] = useState(false);
 
   useEffect(() => {
@@ -59,9 +61,10 @@ export function MetaStatusSheet({
   const noun = levelLabelPt(objectType);
 
   const handleConfirm = async () => {
-    if (saving) return;
+    if (saving || mustRefresh) return;
     setSaving(true);
     setError(null);
+    setAuditWarning(null);
     try {
       const res = await fetch("/api/meta/manage", {
         method: "POST",
@@ -82,6 +85,7 @@ export function MetaStatusSheet({
             ok?: boolean;
             outcome?: string;
             confirmedFromMeta?: boolean;
+            requireRefresh?: boolean;
             configuredStatus?: string;
             effectiveStatus?: string;
             error?: string;
@@ -89,10 +93,19 @@ export function MetaStatusSheet({
           }
         | null;
 
-      if (json?.outcome === "indeterminate" || json?.confirmedFromMeta === false) {
+      if (json?.auditWarning) {
+        setAuditWarning(json.auditWarning);
+      }
+
+      if (
+        json?.outcome === "indeterminate" ||
+        json?.confirmedFromMeta === false ||
+        json?.requireRefresh === true
+      ) {
+        setMustRefresh(true);
         setError(
           json.error ||
-            "Não foi possível confirmar o novo status na Meta. Consulte novamente antes de repetir.",
+            "Não foi possível confirmar o novo status na Meta. Faça uma nova consulta antes de tentar novamente.",
         );
         return;
       }
@@ -107,7 +120,10 @@ export function MetaStatusSheet({
         (json.configuredStatus ?? target.nextStatus) === "ACTIVE" ? "active" : "paused",
       );
     } catch {
-      setError("Falha de conexão ao comunicar com a API da Meta.");
+      setMustRefresh(true);
+      setError(
+        "Falha de conexão durante o envio à Meta. Não é possível saber se o status foi alterado — faça uma nova consulta antes de tentar novamente.",
+      );
     } finally {
       setSaving(false);
     }
@@ -182,6 +198,13 @@ export function MetaStatusSheet({
               </span>
             </div>
           )}
+
+          {auditWarning && (
+            <div className="flex items-start gap-2 rounded-xl border border-chart-amber/40 bg-chart-amber/10 p-3 text-chart-amber">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <span>Aviso de auditoria: {auditWarning}</span>
+            </div>
+          )}
         </div>
 
         <div
@@ -195,9 +218,9 @@ export function MetaStatusSheet({
             onClick={onClose}
             className="min-h-11 flex-1"
           >
-            {done ? "Fechar" : "Cancelar"}
+            {done || mustRefresh ? "Fechar" : "Cancelar"}
           </Button>
-          {!done && (
+          {!done && !mustRefresh && (
             <Button
               type="button"
               onClick={handleConfirm}
