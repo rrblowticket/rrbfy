@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { Bell, Clock, Languages, Menu, RefreshCw, Trophy } from "lucide-react";
+import { Bell, Clock, Languages, RefreshCw, Trophy } from "lucide-react";
 import { useDashboards, useNow } from "@/components/providers/dashboard-provider";
 import { useUiPreferences } from "@/lib/ui-preferences";
 import { LogoMark } from "@/components/brand/logo";
@@ -61,10 +61,8 @@ function PrizeProgress({ value, valuesHidden }: { value: number; valuesHidden: b
 }
 
 export function Header({
-  onOpenSidebar,
   userSlot,
 }: {
-  onOpenSidebar: () => void;
   userSlot: ReactNode;
 }) {
   const { lastUpdated, refresh, refreshing } = useDashboards();
@@ -75,18 +73,7 @@ export function Header({
 
   return (
     <header className="fixed inset-x-0 top-0 z-30 h-16 border-b border-line bg-app/85 backdrop-blur-xl lg:left-64">
-      <div className="flex h-full items-center gap-2 px-3 sm:gap-3 sm:px-6">
-        <button
-          type="button"
-          id="sidebar-open"
-          onClick={onOpenSidebar}
-          aria-label="Abrir menu"
-          aria-controls="app-sidebar"
-          className="grid size-9 shrink-0 place-items-center rounded-lg text-muted hover:bg-elevated hover:text-fg lg:hidden"
-        >
-          <Menu className="size-5" />
-        </button>
-
+      <div className="flex h-full items-center gap-1.5 px-3 lg:gap-3 lg:px-6">
         <Link
           href="/resumo"
           aria-label="RRBfy — Resumo"
@@ -95,12 +82,12 @@ export function Header({
           <LogoMark className="size-7" />
         </Link>
 
-        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1 lg:flex-initial lg:gap-2">
           <DashboardSwitcher />
           <HeaderControls />
         </div>
 
-        <div className="ml-auto flex items-center gap-1.5 sm:gap-3">
+        <div className="ml-auto flex shrink-0 items-center gap-1 lg:gap-3">
           <span
             className="hidden h-7 items-center gap-1.5 rounded-md border border-line px-2 text-[11px] font-semibold tracking-wide text-muted lg:inline-flex"
             title="Idioma"
@@ -117,7 +104,7 @@ export function Header({
             href="/notificacoes"
             aria-label="Notificações"
             title="Notificações"
-            className="grid size-9 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-elevated hover:text-fg"
+            className="hidden size-9 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-elevated hover:text-fg lg:grid"
           >
             <Bell className="size-[18px]" />
           </Link>
@@ -132,7 +119,7 @@ export function Header({
             {relativeTime(lastUpdated, now)}
           </span>
 
-          <ExportImportMenu />
+          <div className="hidden lg:block"><ExportImportMenu /></div>
 
           <Button
             id="refresh-data"
@@ -140,10 +127,10 @@ export function Header({
             disabled={refreshing}
             title={relativeTime(lastUpdated, now)}
             aria-label="Atualizar dados"
-            className="px-2.5 sm:px-3.5"
+            className="size-11 px-0 lg:h-9 lg:w-auto lg:px-3.5"
           >
             <RefreshCw className={cn(refreshing && "animate-spin")} />
-            <span className="hidden sm:inline">Atualizar</span>
+            <span className="hidden lg:inline">Atualizar</span>
           </Button>
         </div>
       </div>

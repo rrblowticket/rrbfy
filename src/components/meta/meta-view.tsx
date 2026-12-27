@@ -1196,7 +1196,7 @@ export function MetaView({ data }: { data: MetaPageData }) {
 
   return (
     <div className="space-y-3">
-      {/* Mobile-first Meta Ads experience (< md) */}
+      {/* Mobile-first Meta Ads experience (< lg) */}
       <MetaMobileView
         key={activeDashboardKey}
         dashboardId={current?.id ?? ""}
@@ -1220,8 +1220,8 @@ export function MetaView({ data }: { data: MetaPageData }) {
         }
       />
 
-      {/* Desktop UTMfy view (md+) — preserved intact */}
-      <div className="hidden space-y-3 md:block">
+      {/* Desktop UTMfy view (lg+) — preserved intact */}
+      <div className="hidden space-y-3 lg:block">
       {/* 1. Folder Tabs (flush at top matching UTMfy Anexos 4–6) */}
       <div
         role="tablist"

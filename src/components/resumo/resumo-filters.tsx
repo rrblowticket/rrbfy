@@ -273,7 +273,7 @@ export function ResumoFilterBar({
       </div>
 
       {/* Linha dos 6 seletores: Período, Portfólio (BM), Conta de Anúncio, Fonte, Plataforma, Produto */}
-      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+      <div className="mt-4 grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-3 xl:grid-cols-6">
         <FilterSelect
           id="filter-periodo"
           label="Período de Visualização"

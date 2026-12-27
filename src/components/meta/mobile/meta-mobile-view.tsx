@@ -248,7 +248,7 @@ export function MetaMobileView({
   };
 
   return (
-    <div className="space-y-3 md:hidden">
+    <div className="min-w-0 space-y-3 lg:hidden">
       {/* Level tabs */}
       <div className="grid grid-cols-4 gap-1 rounded-xl border border-line bg-surface p-1">
         {LEVEL_TABS.map(({ id, label, Icon }) => {
@@ -267,14 +267,14 @@ export function MetaMobileView({
                 onTabChange(id);
               }}
               className={cn(
-                "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-lg px-1 text-[11px] font-medium transition-colors",
+                "flex min-h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-lg px-1 text-[11px] font-medium transition-colors",
                 active
                   ? "bg-primary text-white shadow-xs"
                   : "text-muted hover:bg-elevated hover:text-fg",
               )}
             >
               <Icon className="size-3.5 shrink-0" />
-              <span className="truncate">{label}</span>
+              <span className="max-w-full truncate">{label}</span>
             </button>
           );
         })}
@@ -331,7 +331,7 @@ export function MetaMobileView({
 
       {/* Quick status filter pills + Global creatives toggle */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
           {STATUS_PILLS.map((pill) => {
             const active = statusFilter === pill.value;
             return (
@@ -418,7 +418,7 @@ export function MetaMobileView({
             return (
               <li
                 key={row.id}
-                className="rounded-2xl border border-line bg-surface p-3.5 shadow-sm"
+                className="min-w-0 rounded-2xl border border-line bg-surface p-3 shadow-sm sm:p-3.5"
               >
                 {/* Header */}
                 <div className="flex items-start justify-between gap-2">
@@ -536,7 +536,7 @@ export function MetaMobileView({
                                   />
                                 )}
                               </div>
-                              <p className={cn("metric mt-0.5 text-xs font-semibold", profitClass)}>
+                              <p className={cn("metric mt-0.5 break-words text-xs font-semibold", profitClass)}>
                                 {valueStr}
                               </p>
                             </div>

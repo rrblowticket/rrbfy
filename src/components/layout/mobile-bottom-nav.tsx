@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { NAV_SECTIONS } from "@/config/navigation";
 import { cn } from "@/lib/utils";
+import { HeaderControls } from "./header-controls";
+import { ExportImportMenu } from "./export-import-menu";
 
 const PRIMARY_TABS = [
   { label: "Resumo", href: "/resumo", icon: LayoutDashboard },
@@ -23,7 +25,7 @@ const PRIMARY_TABS = [
 
 const PRIMARY_HREFS = new Set<string>(PRIMARY_TABS.map((t) => t.href));
 
-export function MobileBottomNav() {
+export function MobileBottomNav({ onOpenSidebar }: { onOpenSidebar: () => void }) {
   const pathname = usePathname();
   const [moreOpen, setMoreOpen] = useState(false);
 
@@ -86,6 +88,12 @@ export function MobileBottomNav() {
               className="flex-1 space-y-4 overflow-y-auto px-3 py-4"
               style={{ paddingBottom: "max(1.5rem, env(safe-area-inset-bottom))" }}
             >
+              <section className="space-y-2">
+                <p className="px-2 text-[10px] font-semibold uppercase tracking-wide text-muted">Preferências do painel</p>
+                <HeaderControls mobile onEditStart={() => { setMoreOpen(false); onOpenSidebar(); }} />
+                <ExportImportMenu mobile />
+                <button type="button" className="min-h-11 w-full rounded-lg border border-line px-3 text-left text-xs text-muted" onClick={() => { setMoreOpen(false); onOpenSidebar(); }}>Abrir painel lateral</button>
+              </section>
               {NAV_SECTIONS.map((section, idx) => {
                 const items = section.items.filter((item) => !PRIMARY_HREFS.has(item.href));
                 if (items.length === 0) return null;

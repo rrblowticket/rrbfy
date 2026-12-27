@@ -51,7 +51,7 @@ const ACCENT_OPTIONS: { id: AccentColor; label: string; hex: string }[] = [
   { id: "cyan", label: "Ciano", hex: "#06B6D4" },
 ];
 
-export function HeaderControls() {
+export function HeaderControls({ mobile = false, onEditStart }: { mobile?: boolean; onEditStart?: () => void } = {}) {
   const pathname = usePathname();
   const router = useRouter();
   const { current } = useDashboards();
@@ -67,19 +67,21 @@ export function HeaderControls() {
     if (pathname !== "/resumo") {
       startEditing(dashboardId);
       router.push("/resumo");
+      onEditStart?.();
       return;
     }
     if (isEditing) {
       cancelEditing();
     } else {
       startEditing(dashboardId);
+      onEditStart?.();
     }
   }
 
   return (
-    <div className="flex shrink-0 items-center gap-1">
+    <div className={mobile ? "flex flex-col gap-2" : "flex shrink-0 items-center gap-1"}>
       {/* Ocultar / mostrar valores */}
-      <button
+      {!mobile && <button
         type="button"
         id="toggle-values-visibility"
         onClick={toggleValuesHidden}
@@ -87,36 +89,37 @@ export function HeaderControls() {
         aria-pressed={valuesHidden}
         title={valuesHidden ? "Mostrar valores" : "Ocultar valores"}
         className={cn(
-          "grid size-8 place-items-center rounded-lg border transition-colors",
+          "grid size-11 place-items-center rounded-lg border transition-colors lg:size-8",
           valuesHidden
             ? "border-primary/40 bg-primary/15 text-primary"
             : "border-transparent text-muted hover:bg-elevated hover:text-fg",
         )}
       >
         {valuesHidden ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-      </button>
+      </button>}
 
       {/* Paleta de cores / tema */}
-      <div ref={ref} className="relative">
+      <div ref={ref} className={mobile ? "relative" : "relative hidden lg:block"}>
         <button
           type="button"
-          id="theme-palette-trigger"
+          id={mobile ? "theme-palette-trigger-mobile" : "theme-palette-trigger"}
           onClick={() => setOpen((v) => !v)}
           aria-label="Aparência e paleta de cores"
           aria-expanded={open}
           title="Paleta de cores e tema"
           className={cn(
-            "grid size-8 place-items-center rounded-lg border transition-colors",
+            mobile ? "flex min-h-11 w-full items-center gap-2 rounded-lg border border-line px-3 text-xs" : "grid size-8 place-items-center rounded-lg border transition-colors",
             open
               ? "border-primary/40 bg-primary/15 text-primary"
               : "border-transparent text-muted hover:bg-elevated hover:text-fg",
           )}
         >
           <Palette className="size-4" />
+          {mobile && <span>Aparência e cores</span>}
         </button>
 
         {open && (
-          <div className="absolute left-0 top-10 z-50 w-72 animate-pop-in rounded-xl border border-line bg-surface p-3.5 shadow-2xl shadow-black/50 sm:left-auto sm:right-0">
+          <div className={cn("animate-pop-in rounded-xl border border-line bg-surface p-3.5", mobile ? "mt-2 w-full" : "absolute left-0 top-10 z-50 w-72 shadow-2xl shadow-black/50 sm:left-auto sm:right-0")}>
             <p className="text-xs font-semibold text-fg">Aparência e Cores</p>
             <p className="mt-0.5 text-[11px] text-muted">
               Escolha o tema do painel e a cor de destaque
@@ -193,19 +196,20 @@ export function HeaderControls() {
       {/* Lápis para editar layout do dashboard */}
       <button
         type="button"
-        id="edit-dashboard-layout"
+        id={mobile ? "edit-dashboard-layout-mobile" : "edit-dashboard-layout"}
         onClick={handleEditToggle}
         aria-label={editingResumo ? "Sair da edição do dashboard" : "Editar layout do dashboard"}
         aria-pressed={editingResumo}
         title={editingResumo ? "Cancelar edição do dashboard" : "Editar layout do dashboard"}
         className={cn(
-          "grid size-8 place-items-center rounded-lg border transition-colors",
+          mobile ? "flex min-h-11 w-full items-center gap-2 rounded-lg border border-line px-3 text-xs" : "hidden size-8 place-items-center rounded-lg border transition-colors lg:grid",
           editingResumo
             ? "border-primary bg-primary text-white"
             : "border-transparent text-muted hover:bg-elevated hover:text-fg",
         )}
       >
         <SquarePen className="size-4" />
+        {mobile && <span>{editingResumo ? "Cancelar edição do Resumo" : "Editar métricas do Resumo"}</span>}
       </button>
     </div>
   );

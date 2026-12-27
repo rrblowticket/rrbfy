@@ -27,13 +27,13 @@ export function AppShell({
   return (
     <DashboardProvider>
       <Sidebar mobileOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
-      <Header onOpenSidebar={() => setSidebarOpen(true)} userSlot={userSlot} />
-      <main className="min-h-dvh pt-16 pb-24 lg:pb-0 lg:pl-64">
+      <Header userSlot={userSlot} />
+      <main className="min-h-dvh min-w-0 pt-16 pb-[calc(5.5rem+env(safe-area-inset-bottom))] lg:pb-0 lg:pl-64">
         <div className="mx-auto w-full max-w-[1600px] px-3 py-4 sm:px-6 sm:py-6 lg:py-8">
           {children}
         </div>
       </main>
-      <MobileBottomNav />
+      <MobileBottomNav onOpenSidebar={() => setSidebarOpen(true)} />
     </DashboardProvider>
   );
 }
