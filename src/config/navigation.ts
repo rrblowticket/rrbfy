@@ -1,6 +1,7 @@
 import {
   Activity,
   Bell,
+  BrainCircuit,
   CircleUser,
   Clapperboard,
   CreditCard,
@@ -38,6 +39,7 @@ export const NAV_SECTIONS: NavSection[] = [
     items: [
       { label: "Resumo", href: "/resumo", icon: LayoutDashboard },
       { label: "Diagnóstico", href: "/diagnostico", icon: Stethoscope },
+      { label: "Inteligência de Campanhas", href: "/inteligencia", icon: BrainCircuit },
     ],
   },
   {
