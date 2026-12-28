@@ -1,0 +1,424 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { evaluateDiagnosticReport } from "@/lib/diagnostico/engine";
+import { loadDecisionLiveContextReadOnly } from "@/lib/diagnostico/decision/live-budget";
+import { DEFAULT_FINANCIAL_PROFILE } from "@/lib/diagnostico/profiles";
+import { DEFAULT_LOW_TICKET } from "@/lib/diagnostico/low-ticket";
+import { defaultDecisionSettings } from "@/lib/diagnostico/decision/decision-config";
+import type {
+  DiagnosticRawMetaRow,
+  DiagnosticRawOrder,
+  HotmartChannelHealthSummary,
+  ProductFinancialProfileInput,
+} from "@/lib/diagnostico/types";
+
+const CAMP_ID = "12000000000100";
+const ADSET_A = "12000000000101";
+const ADSET_B = "12000000000102";
+const AD_A = "12000000000201";
+const AD_B = "12000000000202";
+const ACC_EXT = "9876543210999";
+
+const HEALTHY_HOTMART: HotmartChannelHealthSummary = {
+  api: { status: "connected", message: "OK", lastSuccessAt: "2026-12-20T12:00:00Z" },
+  webhook: { configured: true, status: "healthy", message: "OK", lastEventAt: "2026-12-20T12:00:00Z" },
+};
+
+function makeProfile(): ProductFinancialProfileInput {
+  return {
+    ...DEFAULT_FINANCIAL_PROFILE,
+    id: "prof-final",
+    productKey: `campaign:${CAMP_ID}`,
+    productName: "Oferta Final",
+    netRevenuePerOrder: 22,
+    additionalVariableCost: 1,
+    targetMarginPct: 20,
+    benchmarks: {
+      ...DEFAULT_FINANCIAL_PROFILE.benchmarks,
+      lowTicket: {
+        ...DEFAULT_LOW_TICKET,
+        price: 27.9,
+        rates: { ...DEFAULT_LOW_TICKET.rates },
+        decision: defaultDecisionSettings({ noSaleSpendLimit: 100 }),
+      },
+    },
+  };
+}
+
+function makeAdRow(params: {
+  date: string;
+  adsetId: string;
+  adsetName: string;
+  adId: string;
+  spend: number;
+  currency?: string;
+}): DiagnosticRawMetaRow {
+  return {
+    adAccountId: "acc-uuid-1",
+    currency: params.currency ?? "BRL",
+    date: params.date,
+    campaignId: CAMP_ID,
+    campaignName: "Campanha Teste",
+    adsetId: params.adsetId,
+    adsetName: params.adsetName,
+    adId: params.adId,
+    adName: `Criativo ${params.adId}`,
+    spend: params.spend,
+    impressions: 2000,
+    reach: 1500,
+    linkClicks: 120,
+    outboundClicks: 115,
+    landingPageViews: 105,
+    lpvMeasured: true,
+    addToCart: 0,
+    initiateCheckout: 25,
+    icMeasured: true,
+    icValueAvailable: true,
+    creativeFormat: "video",
+    video3sViews: 600,
+    thruplays: 150,
+    videoPlays: 800,
+    videoP100: 80,
+  };
+}
+
+function makeMockSupabase(opts: {
+  accountRow: Record<string, unknown> | null;
+  auditRows?: Array<{ created_at: string; result_status: string }>;
+  onAuditFilter?: (filters: Record<string, unknown>) => void;
+}): SupabaseClient {
+  const filters: Record<string, unknown> = {};
+  const builder = (table: string) => {
+    const chain: Record<string, unknown> = {
+      select() { return chain; },
+      eq(col: string, val: unknown) {
+        if (table === "meta_management_audit_logs") filters[col] = val;
+        return chain;
+      },
+      in() { return chain; },
+      order() { return chain; },
+      limit() {
+        if (table === "meta_management_audit_logs") {
+          opts.onAuditFilter?.({ ...filters });
+          return Promise.resolve({ data: opts.auditRows ?? [], error: null });
+        }
+        return chain;
+      },
+      maybeSingle() {
+        return Promise.resolve({ data: opts.accountRow, error: null });
+      },
+    };
+    return chain;
+  };
+  return { from: builder } as unknown as SupabaseClient;
+}
+
+describe("final integration fixes (CBO/ABO isolation, 'all', attributed history, live-budget)", () => {
+  it("isolates Conjunto A (R$ 15) from Conjunto B (R$ 150) — NEVER mixes R$ 165 into Conjunto A", () => {
+    const rows = [
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 5 }),
+      makeAdRow({ date: "2026-12-19", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 5 }),
+      makeAdRow({ date: "2026-12-20", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 5 }),
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_B, adsetName: "Conjunto B", adId: AD_B, spend: 50 }),
+      makeAdRow({ date: "2026-12-19", adsetId: ADSET_B, adsetName: "Conjunto B", adId: AD_B, spend: 50 }),
+      makeAdRow({ date: "2026-12-20", adsetId: ADSET_B, adsetName: "Conjunto B", adId: AD_B, spend: 50 }),
+    ];
+
+    const reportA = evaluateDiagnosticReport({
+      since: "2026-12-18",
+      until: "2026-12-20",
+      preset: "last_7_delivery_days",
+      dashboardId: "d1",
+      dashboardName: "Dash 1",
+      attributionView: "exact_utm",
+      profile: makeProfile(),
+      metaRows: rows,
+      orders: [],
+      hotmartHealth: HEALTHY_HOTMART,
+      activeAdAccountsCount: 1,
+      icTrackingConfigured: true,
+      commercialIntegrationHealthy: true,
+      selectedCampaignId: CAMP_ID,
+      selectedAdsetId: ADSET_A,
+      isPartialDay: false,
+      decisionBudget: {
+        objectType: "adset",
+        objectId: ADSET_A,
+        objectName: "Conjunto A",
+        accountId: ACC_EXT,
+        currency: "BRL",
+        configuredStatus: "ACTIVE",
+        effectiveStatus: "ACTIVE",
+        dailyBudgetMinor: "5000",
+      },
+    });
+
+    assert.ok(reportA.decision);
+    assert.equal(reportA.decision.level, "adset");
+    assert.equal(reportA.decision.analyzedObjectId, ADSET_A);
+    assert.equal(reportA.decision.analyzedObjectName, "Conjunto A");
+    assert.equal(reportA.decision.snapshot.spend, 15);
+    assert.notEqual(reportA.decision.decision, "CONSIDERAR PAUSA"); // R$ 15 < R$ 100 limit!
+  });
+
+  it("blocks applying adset metrics to a CBO campaign budget", () => {
+    const rows = [
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 10 }),
+      makeAdRow({ date: "2026-12-19", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 10 }),
+      makeAdRow({ date: "2026-12-20", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 10 }),
+    ];
+
+    const report = evaluateDiagnosticReport({
+      since: "2026-12-18",
+      until: "2026-12-20",
+      preset: "last_7_delivery_days",
+      dashboardId: "d1",
+      dashboardName: "Dash 1",
+      attributionView: "exact_utm",
+      profile: makeProfile(),
+      metaRows: rows,
+      orders: [],
+      hotmartHealth: HEALTHY_HOTMART,
+      activeAdAccountsCount: 1,
+      icTrackingConfigured: true,
+      commercialIntegrationHealthy: true,
+      selectedCampaignId: CAMP_ID,
+      selectedAdsetId: ADSET_A,
+      isPartialDay: false,
+      decisionBudget: {
+        objectType: "campaign", // CBO campaign passed while viewing adset
+        objectId: CAMP_ID,
+        objectName: "Campanha CBO",
+        accountId: ACC_EXT,
+        currency: "BRL",
+        configuredStatus: "ACTIVE",
+        effectiveStatus: "ACTIVE",
+        dailyBudgetMinor: "10000",
+      },
+    });
+
+    assert.ok(report.decision);
+    assert.equal(report.decision.budgetSuggestion.available, false);
+  });
+
+  it("normalizes selectedAdsetId = 'all' to campaign level", () => {
+    const rows = [
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 50 }),
+      makeAdRow({ date: "2026-12-19", adsetId: ADSET_B, adsetName: "Conjunto B", adId: AD_B, spend: 60 }),
+    ];
+
+    const report = evaluateDiagnosticReport({
+      since: "2026-12-18",
+      until: "2026-12-19",
+      preset: "last_7_delivery_days",
+      dashboardId: "d1",
+      dashboardName: "Dash 1",
+      attributionView: "exact_utm",
+      profile: makeProfile(),
+      metaRows: rows,
+      orders: [],
+      hotmartHealth: HEALTHY_HOTMART,
+      activeAdAccountsCount: 1,
+      icTrackingConfigured: true,
+      commercialIntegrationHealthy: true,
+      selectedCampaignId: CAMP_ID,
+      selectedAdsetId: "all",
+      isPartialDay: false,
+    });
+
+    assert.ok(report.decision);
+    assert.equal(report.decision.level, "campaign");
+    assert.equal(report.decision.analyzedObjectId, CAMP_ID);
+    assert.equal(report.decision.snapshot.spend, 110);
+  });
+
+  it("excludes other-offer orders and consolidates order bumps in previousPeriodOrders", () => {
+    const curRows = [
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_A, adsetName: "A", adId: AD_A, spend: 20 }),
+      makeAdRow({ date: "2026-12-19", adsetId: ADSET_A, adsetName: "A", adId: AD_A, spend: 20 }),
+      makeAdRow({ date: "2026-12-20", adsetId: ADSET_A, adsetName: "A", adId: AD_A, spend: 20 }),
+    ];
+    const prevRows = [
+      makeAdRow({ date: "2026-12-15", adsetId: ADSET_A, adsetName: "A", adId: AD_A, spend: 20 }),
+      makeAdRow({ date: "2026-12-16", adsetId: ADSET_A, adsetName: "A", adId: AD_A, spend: 20 }),
+      makeAdRow({ date: "2026-12-17", adsetId: ADSET_A, adsetName: "A", adId: AD_A, spend: 20 }),
+    ];
+
+    const prevOrders: DiagnosticRawOrder[] = [
+      // Main order + bump in SAME campaign (must count as 1 checkout!)
+      {
+        id: "o1",
+        externalOrderId: "HP100001C1",
+        platform: "hotmart",
+        productName: "Oferta Final",
+        status: "approved",
+        paymentMethod: "pix",
+        grossAmount: 27.9,
+        netAmount: 22,
+        createdAt: "2026-12-16T10:00:00Z",
+        utmCampaign: `camp|${CAMP_ID}`,
+        utmContent: `ad|${AD_A}`,
+      } as DiagnosticRawOrder,
+      {
+        id: "o2",
+        externalOrderId: "HP100001C2",
+        platform: "hotmart",
+        productName: "Order Bump",
+        status: "approved",
+        paymentMethod: "pix",
+        grossAmount: 19.9,
+        netAmount: 16,
+        createdAt: "2026-12-16T10:00:01Z",
+        utmCampaign: `camp|${CAMP_ID}`,
+        utmContent: `ad|${AD_A}`,
+      } as DiagnosticRawOrder,
+      // Sale from ANOTHER campaign (MUST be excluded!)
+      {
+        id: "o3",
+        externalOrderId: "HP200002C1",
+        platform: "hotmart",
+        productName: "Outra Oferta",
+        status: "approved",
+        paymentMethod: "pix",
+        grossAmount: 97,
+        netAmount: 80,
+        createdAt: "2026-12-16T11:00:00Z",
+        utmCampaign: "other|99999999999999",
+        utmContent: null,
+      } as DiagnosticRawOrder,
+    ];
+
+    const report = evaluateDiagnosticReport({
+      since: "2026-12-18",
+      until: "2026-12-20",
+      preset: "last_7_delivery_days",
+      dashboardId: "d1",
+      dashboardName: "Dash 1",
+      attributionView: "exact_utm",
+      profile: makeProfile(),
+      metaRows: curRows,
+      orders: [],
+      previousPeriodMetaRows: prevRows,
+      previousPeriodOrders: prevOrders,
+      hotmartHealth: HEALTHY_HOTMART,
+      activeAdAccountsCount: 1,
+      icTrackingConfigured: true,
+      commercialIntegrationHealthy: true,
+      selectedCampaignId: CAMP_ID,
+      isPartialDay: false,
+    });
+
+    assert.ok(report.decision);
+    assert.equal(report.decision.temporalComparison.comparable, true);
+    const purchasesDelta = report.decision.temporalComparison.deltas.find(
+      (d) => d.metric === "Compras aprovadas",
+    );
+    // Only 1 consolidated checkout from this campaign (bump grouped + other campaign excluded!)
+    assert.equal(purchasesDelta?.previous, 1);
+  });
+
+  it("tests live-budget.ts CBO audit lookup on parent campaign, parent account mismatch, and empty audit log honesty", async () => {
+    let auditedObjectId: unknown = null;
+    const supabase = makeMockSupabase({
+      accountRow: {
+        id: "acc-uuid-1",
+        account_id: ACC_EXT,
+        name: "Conta Teste",
+        access_token: "tok",
+        status: "active",
+      },
+      auditRows: [],
+      onAuditFilter(f) {
+        auditedObjectId = f.object_id;
+      },
+    });
+
+    // 1. CBO adset -> must check audit log on parent campaign ID & return cooldownHistoryConfirmed=false when log empty
+    const okRes = await loadDecisionLiveContextReadOnly({
+      supabase,
+      userId: "u1",
+      dashboardId: "d1",
+      adAccountRecordId: "acc-uuid-1",
+      objectType: "adset",
+      objectId: ADSET_A,
+      expectedParentCampaignId: CAMP_ID,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes(`act_${ACC_EXT}`)) {
+          return new Response(JSON.stringify({ currency: "BRL" }), { status: 200 });
+        }
+        if (s.includes(ADSET_A)) {
+          return new Response(
+            JSON.stringify({
+              id: ADSET_A,
+              name: "Conjunto A",
+              account_id: ACC_EXT,
+              status: "ACTIVE",
+              effective_status: "ACTIVE",
+              campaign_id: CAMP_ID,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: CAMP_ID,
+            name: "Campanha CBO",
+            account_id: ACC_EXT,
+            daily_budget: "10000",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    assert.equal(okRes.budget?.currency, "BRL");
+    assert.equal(okRes.budgetOwnerObjectId, CAMP_ID);
+    assert.equal(auditedObjectId, CAMP_ID); // CBO owner checked!
+    assert.equal(okRes.cooldownHistoryConfirmed, false); // Empty internal log NEVER proves no Meta UI edit!
+    assert.match(okRes.externalHistoryNote, /Gerenciador de Anúncios/i);
+
+    // 2. Parent campaign belongs to a DIFFERENT account -> MUST fail closed!
+    const mismatchRes = await loadDecisionLiveContextReadOnly({
+      supabase,
+      userId: "u1",
+      dashboardId: "d1",
+      adAccountRecordId: "acc-uuid-1",
+      objectType: "adset",
+      objectId: ADSET_A,
+      expectedParentCampaignId: CAMP_ID,
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes(`act_${ACC_EXT}`)) {
+          return new Response(JSON.stringify({ currency: "BRL" }), { status: 200 });
+        }
+        if (s.includes(ADSET_A)) {
+          return new Response(
+            JSON.stringify({
+              id: ADSET_A,
+              name: "Conjunto A",
+              account_id: ACC_EXT,
+              status: "ACTIVE",
+              effective_status: "ACTIVE",
+              campaign_id: CAMP_ID,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: CAMP_ID,
+            name: "Foreign Camp",
+            account_id: "11111111111111", // mismatch!
+            daily_budget: "10000",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    assert.equal(mismatchRes.budget, null);
+    assert.match(mismatchRes.warning ?? "", /mesma conta/i);
+  });
+});

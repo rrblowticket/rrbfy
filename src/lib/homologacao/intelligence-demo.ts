@@ -362,14 +362,17 @@ export function demoIntelligence(
     partialDay,
     periodKey: partialDay ? "today" : "last_3d",
     periodLabel: partialDay ? "Hoje (parcial)" : `Últimos ${rows.length} dias`,
+    cooldownHistoryConfirmed: scenario === "healthy" || scenario === "cbo_vs_abo",
     budget,
     previousSnapshot:
-      scenario === "healthy" || scenario === "hold"
+      scenario === "healthy" || scenario === "hold" || scenario === "cbo_vs_abo"
         ? {
             label: "3 dias anteriores",
             days: rows.length,
             isComplete: true,
             timezone: "America/Sao_Paulo",
+            objectId: level === "adset" ? ids.adsetId : ids.campaignId,
+            currency: "BRL",
             spend: Math.round(summary.spend * 0.9),
             purchases: Math.max(1, n - 2),
             cpa: Math.round(((summary.spend * 0.9) / Math.max(1, n - 2)) * 100) / 100,

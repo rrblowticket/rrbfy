@@ -2122,9 +2122,34 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
       })
     : null;
 
+  const normalizedSelectedAdsetId =
+    input.selectedAdsetId &&
+    input.selectedAdsetId.trim() !== "" &&
+    input.selectedAdsetId.trim().toLowerCase() !== "all"
+      ? input.selectedAdsetId.trim()
+      : null;
+
   const decision = campaignScope
     ? (() => {
-        const deliveryRowsForDecision = input.metaRows.filter(
+        const isAdsetScope = Boolean(normalizedSelectedAdsetId);
+        const decisionLevel: "campaign" | "adset" = isAdsetScope ? "adset" : "campaign";
+        const decisionRows = isAdsetScope
+          ? input.metaRows.filter(
+              (r) => r.campaignId === campaignScope && r.adsetId === normalizedSelectedAdsetId,
+            )
+          : input.metaRows;
+        const decisionCheckouts = isAdsetScope
+          ? exactAllPeriodCheckouts.filter(
+              (c) =>
+                c.matchedCampaignId === campaignScope &&
+                c.matchedAdsetId === normalizedSelectedAdsetId,
+            )
+          : periodCheckouts;
+        const decisionExactCheckouts = decisionCheckouts.filter(
+          (c) => c.attributionState === "matched_entity",
+        );
+
+        const deliveryRowsForDecision = decisionRows.filter(
           (r) =>
             r.impressions > 0 ||
             r.spend > 0 ||
@@ -2132,6 +2157,7 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
             r.landingPageViews > 0 ||
             (r.initiateCheckout ?? 0) > 0,
         );
+        const deliveryDatesDecision = new Set(deliveryRowsForDecision.map((r) => r.date));
         const granularMap = new Map<string, Set<"detail" | "aggregate">>();
         for (const r of deliveryRowsForDecision) {
           const key = `${r.adAccountId}:${r.campaignId}:${r.date}`;
@@ -2144,67 +2170,174 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
           .map((r) => r.currency)
           .filter((c): c is string => typeof c === "string" && c.trim().length > 0);
 
+        const decisionSummary = isAdsetScope
+          ? computeAggregatedMetrics({
+              rows: decisionRows,
+              exactCheckouts: decisionExactCheckouts,
+              unattributedCheckouts: [],
+            })
+          : summary;
+
+        const decisionObservedGross =
+          decisionSummary.exactCheckoutsApproved > 0
+            ? decisionSummary.exactGrossRevenue / decisionSummary.exactCheckoutsApproved
+            : null;
+        const decisionObservedNet =
+          decisionSummary.exactCheckoutsApproved > 0
+            ? decisionSummary.exactNetRevenue / decisionSummary.exactCheckoutsApproved
+            : null;
+
+        const decisionEconomics = isAdsetScope
+          ? computeProductEconomics(
+              profile,
+              decisionSummary.spend,
+              decisionSummary.exactNetRevenue,
+              decisionSummary.exactCheckoutsApproved,
+              decisionObservedGross,
+              decisionObservedNet,
+            )
+          : economics;
+
+        const decisionIntelligence =
+          isAdsetScope && decisionRows.length > 0
+            ? evaluateCampaignIntelligence({
+                summary: decisionSummary,
+                rows: decisionRows,
+                checkouts: decisionExactCheckouts,
+                profile,
+                economics: decisionEconomics,
+                commercialConfirmed: commercialIntegrationHealthy,
+                icTrackingConfigured: input.icTrackingConfigured === true,
+                historicalGap: !!historicalGapWarning,
+                deliveryDays: deliveryDatesDecision.size,
+                partialDay: input.isPartialDay === true,
+              })
+            : isAdsetScope
+              ? null
+              : intelligence;
+
+        const decisionObjectId = isAdsetScope ? normalizedSelectedAdsetId : campaignScope;
+        const decisionObjectName = isAdsetScope
+          ? (decisionRows[0]?.adsetName ?? normalizedSelectedAdsetId)
+          : (decisionRows[0]?.campaignName ?? campaignScope);
+
         const tz = input.timezone || "America/Sao_Paulo";
+        const currentCalendarDays = calendarDates.length;
+
+        // Full real attribution pipeline for previous equivalent period (never mixes other offers!)
         let previousSnapshot: import("./decision/temporal-comparison").PeriodMetricsSnapshot | null = null;
         if (input.previousPeriodMetaRows && input.previousPeriodMetaRows.length > 0) {
-          const prevRows = input.previousPeriodMetaRows.filter(
-            (r) => r.campaignId === campaignScope,
+          const prevRowsScoped = input.previousPeriodMetaRows.filter(
+            (r) =>
+              r.campaignId === campaignScope &&
+              (!isAdsetScope || r.adsetId === normalizedSelectedAdsetId),
           );
-          if (prevRows.length > 0) {
-            const prevDates = new Set(prevRows.map((r) => r.date));
-            const prevSpend = prevRows.reduce((acc, r) => acc + r.spend, 0);
+          if (prevRowsScoped.length > 0) {
+            const prevRowDates = prevRowsScoped.map((r) => r.date).sort();
+            const prevMinDate = prevRowDates[0];
+            const prevMaxDate = prevRowDates[prevRowDates.length - 1];
+            const prevCalendarDays = buildCalendarDates(prevMinDate, prevMaxDate).length;
+
+            const prevReconciled = reconcileOrders(input.previousPeriodOrders ?? []);
+            const prevConsolidated = consolidateAndMatchCheckouts(
+              prevReconciled,
+              prevRowsScoped,
+              7,
+              input.organizationId ?? "org",
+            );
+            const prevMatchedCheckouts = prevConsolidated.filter(
+              (c) =>
+                c.date >= prevMinDate &&
+                c.date <= prevMaxDate &&
+                c.attributionState === "matched_entity" &&
+                c.matchedCampaignId === campaignScope &&
+                (!isAdsetScope || c.matchedAdsetId === normalizedSelectedAdsetId),
+            );
+            const prevSummary = computeAggregatedMetrics({
+              rows: prevRowsScoped,
+              exactCheckouts: prevMatchedCheckouts,
+              unattributedCheckouts: [],
+            });
+            const prevObsGross =
+              prevSummary.exactCheckoutsApproved > 0
+                ? prevSummary.exactGrossRevenue / prevSummary.exactCheckoutsApproved
+                : null;
+            const prevObsNet =
+              prevSummary.exactCheckoutsApproved > 0
+                ? prevSummary.exactNetRevenue / prevSummary.exactCheckoutsApproved
+                : null;
+            const prevEconomics = computeProductEconomics(
+              profile,
+              prevSummary.spend,
+              prevSummary.exactNetRevenue,
+              prevSummary.exactCheckoutsApproved,
+              prevObsGross,
+              prevObsNet,
+            );
             const prevCurrencies = Array.from(
               new Set(
-                prevRows
+                prevRowsScoped
                   .map((r) => r.currency)
                   .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
                   .map((c) => c.trim().toUpperCase()),
               ),
             );
-            const prevOrdersList = (input.previousPeriodOrders ?? []).filter(
-              (o) => o.status === "approved",
-            );
-            const prevPurchases = prevOrdersList.length;
-            const prevNet = prevOrdersList.reduce((acc, o) => acc + (o.netAmount ?? 0), 0);
+
             previousSnapshot = {
-              label: `Período anterior (${prevDates.size}d)`,
-              days: prevDates.size,
+              label: `${prevMinDate} a ${prevMaxDate}`,
+              days: prevCalendarDays,
               isComplete: true,
               timezone: tz,
-              objectId: campaignScope,
+              objectId: decisionObjectId,
               currency: prevCurrencies.length === 1 ? prevCurrencies[0] : null,
-              spend: prevSpend,
-              purchases: prevPurchases,
-              cpa: prevPurchases > 0 ? prevSpend / prevPurchases : null,
-              roas: prevSpend > 0 ? prevNet / prevSpend : null,
-              profit: prevPurchases > 0 ? prevNet - prevSpend : null,
+              spend: prevSummary.spend,
+              purchases: prevSummary.exactCheckoutsApproved,
+              cpa:
+                prevSummary.exactCheckoutsApproved > 0
+                  ? prevSummary.spend / prevSummary.exactCheckoutsApproved
+                  : null,
+              roas:
+                prevSummary.spend > 0
+                  ? prevSummary.exactNetRevenue / prevSummary.spend
+                  : null,
+              profit: prevEconomics.contributionResult,
             };
           }
         }
 
+        // Never apply an adset's metrics to a CBO campaign budget (or vice-versa).
+        const budgetForScope =
+          isAdsetScope && input.decisionBudget?.objectType === "campaign"
+            ? null
+            : (input.decisionBudget ?? null);
+
         return evaluateCampaignDecision({
-          campaignLinkedToOffer: Boolean(profile.id || profile.benchmarks.lowTicket),
-          level: input.selectedAdsetId ? "adset" : "campaign",
-          objectId: input.selectedAdsetId ?? campaignScope,
-          analysis: intelligence,
-          summary,
+          campaignLinkedToOffer: Boolean(
+            (profile.id || profile.benchmarks.lowTicket) &&
+              (!isAdsetScope || decisionRows.length > 0),
+          ),
+          level: decisionLevel,
+          objectId: decisionObjectId,
+          objectName: decisionObjectName,
+          analysis: decisionIntelligence,
+          summary: decisionSummary,
           profile,
-          economics,
+          economics: decisionEconomics,
           commercialConfirmed: commercialIntegrationHealthy,
           historicalGap: !!historicalGapWarning,
           duplicateLevel,
           mediaCurrencies,
-          deliveryDays: deliveryDatesSet.size,
+          deliveryDays: isAdsetScope ? deliveryDatesDecision.size : deliveryDatesSet.size,
           partialDay: input.isPartialDay === true,
-          periodLabel: `${input.since} a ${input.until}`,
+          periodLabel: `${input.since} a ${input.until} (${currentCalendarDays}d)`,
           timezone: tz,
           nowIso: input.nowIso ?? null,
-          budget: input.decisionBudget ?? null,
+          budget: budgetForScope,
           lastBudgetChangeAt: input.lastBudgetChangeAt ?? null,
           cooldownHistoryConfirmed: input.cooldownHistoryConfirmed ?? false,
           previousSnapshot,
-          refundsCount: periodCheckouts.filter((c) => c.status === "refunded").length,
-          chargebacksCount: periodCheckouts.filter((c) => c.status === "chargeback").length,
+          refundsCount: decisionExactCheckouts.filter((c) => c.status === "refunded").length,
+          chargebacksCount: decisionExactCheckouts.filter((c) => c.status === "chargeback").length,
         });
       })()
     : null;

@@ -44,8 +44,15 @@ export function DiagnosticoIntelligence({analysis, decision, campaignName, offer
 }){
   const [showAll,setShowAll]=useState(false);
   const [showWarnings,setShowWarnings]=useState(false);
+  const decisionTitle = decision?.analyzedObjectName || campaignName || offerName;
+  const decisionLevelLabel =
+    decision?.level === "adset"
+      ? "Conjunto"
+      : decision?.level === "campaign"
+        ? "Campanha"
+        : undefined;
   if(!analysis) return <div className="space-y-3">
-    {decision && <DiagnosticoDecisionCard decision={decision} campaignName={campaignName??offerName} offerName={offerName}/>}
+    {decision && <DiagnosticoDecisionCard decision={decision} campaignName={decisionTitle} offerName={offerName} levelLabel={decisionLevelLabel}/>}
     <Card className="p-3">
       <div className="flex items-start gap-2"><Activity className="mt-0.5 size-4 shrink-0 text-primary"/><div>
         <h2 className="text-sm font-semibold text-fg">Inteligência de campanhas</h2>
@@ -55,7 +62,7 @@ export function DiagnosticoIntelligence({analysis, decision, campaignName, offer
   </div>;
   const counts=analysis.metrics.reduce((a,m)=>({...a,[m.status]:(a[m.status]??0)+1}),{} as Partial<Record<MetricStatus,number>>);
   return <div className="space-y-3">
-    {decision && <DiagnosticoDecisionCard decision={decision} campaignName={campaignName??offerName} offerName={offerName}/>}
+    {decision && <DiagnosticoDecisionCard decision={decision} campaignName={decisionTitle} offerName={offerName} levelLabel={decisionLevelLabel}/>}
     <Card className="space-y-3 p-3 sm:p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">

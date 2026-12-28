@@ -8,15 +8,25 @@ const NUMERIC_ID_RE = /^\d{5,32}$/;
 
 export type LiveDecisionContext = {
   budget: DecisionBudgetInput | null;
+  budgetOwnerObjectId: string | null;
   lastBudgetChangeAt: string | null;
+  /**
+   * Always false when no authoritative external Meta change-history log exists:
+   * the internal RRBfy audit table cannot disprove changes made directly in Meta Ads Manager.
+   */
   cooldownHistoryConfirmed: boolean;
+  externalHistoryNote: string;
   warning: string | null;
 };
+
+function cleanAcc(raw: unknown): string {
+  return String(raw ?? "").trim().replace(/^act_/, "");
+}
 
 /**
  * Strictly READ-ONLY loader reusing existing `ad_accounts` scoping and
  * `meta_management_audit_logs` (if migration 017 is applied) to inspect
- * real CBO/ABO budget ownership, official currency, and cooldown history.
+ * real CBO/ABO budget ownership, official currency, and internal audit history.
  * NEVER executes any write to Meta Graph API.
  */
 export async function loadDecisionLiveContextReadOnly(params: {
@@ -26,16 +36,24 @@ export async function loadDecisionLiveContextReadOnly(params: {
   adAccountRecordId?: string | null;
   objectType: "campaign" | "adset";
   objectId: string;
+  expectedParentCampaignId?: string | null;
   fetchImpl?: typeof fetch;
 }): Promise<LiveDecisionContext> {
   const fetchFn = params.fetchImpl ?? fetch;
+  const externalHistoryNote =
+    "O log interno da RRBfy não detecta alterações feitas diretamente no Gerenciador de Anúncios da Meta.";
+
+  const fail = (warning: string): LiveDecisionContext => ({
+    budget: null,
+    budgetOwnerObjectId: null,
+    lastBudgetChangeAt: null,
+    cooldownHistoryConfirmed: false,
+    externalHistoryNote,
+    warning,
+  });
+
   if (!NUMERIC_ID_RE.test(params.objectId)) {
-    return {
-      budget: null,
-      lastBudgetChangeAt: null,
-      cooldownHistoryConfirmed: false,
-      warning: "ID de objeto Meta inválido para leitura de orçamento.",
-    };
+    return fail("ID de objeto Meta inválido para leitura de orçamento.");
   }
 
   let accQuery = params.supabase
@@ -51,50 +69,13 @@ export async function loadDecisionLiveContextReadOnly(params: {
 
   const { data: acc } = await accQuery.limit(1).maybeSingle();
   if (!acc || acc.status === "inactive" || !acc.access_token) {
-    return {
-      budget: null,
-      lastBudgetChangeAt: null,
-      cooldownHistoryConfirmed: false,
-      warning: "Conta Meta conectada não encontrada para leitura ao vivo de orçamento.",
-    };
+    return fail("Conta Meta conectada não encontrada para leitura ao vivo de orçamento.");
   }
 
-  const externalAccountId = String(acc.account_id ?? "").trim().replace(/^act_/, "");
+  const externalAccountId = cleanAcc(acc.account_id);
   const token = String(acc.access_token);
-
-  // Cooldown lookup (read-only) from meta_management_audit_logs when available
-  let lastBudgetChangeAt: string | null = null;
-  let cooldownHistoryConfirmed = false;
-  try {
-    const { data: auditRows, error: auditErr } = await params.supabase
-      .from("meta_management_audit_logs")
-      .select("created_at,result_status")
-      .eq("user_id", params.userId)
-      .eq("dashboard_id", params.dashboardId)
-      .eq("ad_account_id", externalAccountId)
-      .eq("object_id", params.objectId)
-      .eq("action", "update_budget")
-      .in("result_status", ["success", "indeterminate"])
-      .order("created_at", { ascending: false })
-      .limit(1);
-
-    if (!auditErr) {
-      cooldownHistoryConfirmed = true;
-      if (auditRows && auditRows.length > 0 && auditRows[0]?.created_at) {
-        lastBudgetChangeAt = String(auditRows[0].created_at);
-      }
-    }
-  } catch {
-    cooldownHistoryConfirmed = false;
-  }
-
   if (!NUMERIC_ID_RE.test(externalAccountId)) {
-    return {
-      budget: null,
-      lastBudgetChangeAt,
-      cooldownHistoryConfirmed,
-      warning: "ID externo numérico da conta Meta inválido.",
-    };
+    return fail("ID externo numérico da conta Meta inválido.");
   }
 
   try {
@@ -117,12 +98,7 @@ export async function loadDecisionLiveContextReadOnly(params: {
       : null;
 
     if (!officialCurrency) {
-      return {
-        budget: null,
-        lastBudgetChangeAt,
-        cooldownHistoryConfirmed,
-        warning: "Moeda oficial da conta indisponível na Meta.",
-      };
+      return fail("Moeda oficial da conta indisponível na Meta.");
     }
 
     const fields =
@@ -133,55 +109,93 @@ export async function loadDecisionLiveContextReadOnly(params: {
     objUrl.searchParams.set("fields", fields);
     const objRes = await getJson(objUrl);
     if (!objRes.ok) {
-      return {
-        budget: null,
-        lastBudgetChangeAt,
-        cooldownHistoryConfirmed,
-        warning: "Não foi possível consultar o orçamento atual na Meta.",
-      };
+      return fail("Não foi possível consultar o orçamento atual na Meta.");
     }
 
-    const returnedAcc = String(objRes.json.account_id ?? "").trim().replace(/^act_/, "");
+    const returnedObjId = String(objRes.json.id ?? "").trim();
+    if (!returnedObjId || returnedObjId !== params.objectId) {
+      return fail("ID do objeto retornado pela Meta diverge do solicitado.");
+    }
+
+    const returnedAcc = cleanAcc(objRes.json.account_id);
     if (!returnedAcc || returnedAcc !== externalAccountId) {
-      return {
-        budget: null,
-        lastBudgetChangeAt,
-        cooldownHistoryConfirmed,
-        warning: "O objeto retornado pela Meta não corresponde à conta selecionada.",
-      };
+      return fail("O objeto retornado pela Meta não corresponde à conta selecionada.");
     }
 
     let parentCampaign: DecisionBudgetInput["parentCampaign"] = null;
-    if (
-      params.objectType === "adset" &&
-      typeof objRes.json.campaign_id === "string" &&
-      NUMERIC_ID_RE.test(objRes.json.campaign_id)
-    ) {
-      const cUrl = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/${objRes.json.campaign_id}`);
-      cUrl.searchParams.set("fields", "id,name,daily_budget,lifetime_budget");
-      const cRes = await getJson(cUrl);
-      if (cRes.ok) {
-        parentCampaign = {
-          id: String(cRes.json.id ?? objRes.json.campaign_id),
-          name: String(cRes.json.name ?? ""),
-          dailyBudgetMinor: (cRes.json.daily_budget as string | number | undefined) ?? null,
-          lifetimeBudgetMinor: (cRes.json.lifetime_budget as string | number | undefined) ?? null,
-        };
-      } else {
-        return {
-          budget: null,
-          lastBudgetChangeAt,
-          cooldownHistoryConfirmed,
-          warning: "Falha ao consultar a campanha superior para confirmar CBO/ABO.",
-        };
+    let budgetOwnerObjectId = params.objectId;
+
+    if (params.objectType === "adset") {
+      const parentId = typeof objRes.json.campaign_id === "string" ? objRes.json.campaign_id.trim() : "";
+      if (!NUMERIC_ID_RE.test(parentId)) {
+        return fail("Campanha superior ausente ou inválida para confirmar CBO/ABO.");
       }
+      if (
+        params.expectedParentCampaignId &&
+        parentId !== params.expectedParentCampaignId.trim()
+      ) {
+        return fail("O conjunto selecionado não pertence à campanha filtrada.");
+      }
+
+      const cUrl = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/${parentId}`);
+      cUrl.searchParams.set("fields", "id,name,account_id,daily_budget,lifetime_budget");
+      const cRes = await getJson(cUrl);
+      if (!cRes.ok) {
+        return fail("Falha ao consultar a campanha superior para confirmar CBO/ABO.");
+      }
+
+      const returnedParentId = String(cRes.json.id ?? "").trim();
+      const returnedParentAcc = cleanAcc(cRes.json.account_id);
+      if (!returnedParentId || returnedParentId !== parentId) {
+        return fail("ID da campanha superior retornado pela Meta diverge do esperado.");
+      }
+      if (!returnedParentAcc || returnedParentAcc !== externalAccountId) {
+        return fail("A campanha superior não pertence à mesma conta selecionada.");
+      }
+
+      parentCampaign = {
+        id: returnedParentId,
+        name: String(cRes.json.name ?? ""),
+        dailyBudgetMinor: (cRes.json.daily_budget as string | number | undefined) ?? null,
+        lifetimeBudgetMinor: (cRes.json.lifetime_budget as string | number | undefined) ?? null,
+      };
+
+      const parentHasBudget =
+        Number(parentCampaign.dailyBudgetMinor ?? 0) > 0 ||
+        Number(parentCampaign.lifetimeBudgetMinor ?? 0) > 0;
+      if (parentHasBudget) {
+        budgetOwnerObjectId = returnedParentId; // CBO: check audit log for campaign!
+      }
+    }
+
+    // Look up internal RRBfy audit log for the ACTUAL budget owner object (campaign for CBO, adset for ABO).
+    // IMPORTANT: Absence of rows NEVER proves no change occurred in Meta Ads Manager!
+    let lastBudgetChangeAt: string | null = null;
+    try {
+      const { data: auditRows, error: auditErr } = await params.supabase
+        .from("meta_management_audit_logs")
+        .select("created_at,result_status")
+        .eq("user_id", params.userId)
+        .eq("dashboard_id", params.dashboardId)
+        .eq("ad_account_id", externalAccountId)
+        .eq("object_id", budgetOwnerObjectId)
+        .eq("action", "update_budget")
+        .in("result_status", ["success", "indeterminate"])
+        .order("created_at", { ascending: false })
+        .limit(1);
+
+      if (!auditErr && auditRows && auditRows.length > 0 && auditRows[0]?.created_at) {
+        lastBudgetChangeAt = String(auditRows[0].created_at);
+      }
+    } catch {
+      lastBudgetChangeAt = null;
     }
 
     return {
       budget: {
         objectType: params.objectType,
-        objectId: String(objRes.json.id ?? params.objectId),
-        objectName: String(objRes.json.name ?? params.objectId),
+        objectId: returnedObjId,
+        objectName: String(objRes.json.name ?? returnedObjId),
         accountId: externalAccountId,
         currency: officialCurrency,
         configuredStatus: String(objRes.json.status ?? ""),
@@ -190,16 +204,15 @@ export async function loadDecisionLiveContextReadOnly(params: {
         lifetimeBudgetMinor: (objRes.json.lifetime_budget as string | number | undefined) ?? null,
         parentCampaign,
       },
+      budgetOwnerObjectId,
       lastBudgetChangeAt,
-      cooldownHistoryConfirmed,
+      // Only treat cooldown as confirmed-active when an internal record exists;
+      // absence of internal records never proves Meta Ads Manager had no edits.
+      cooldownHistoryConfirmed: Boolean(lastBudgetChangeAt),
+      externalHistoryNote,
       warning: null,
     };
   } catch {
-    return {
-      budget: null,
-      lastBudgetChangeAt,
-      cooldownHistoryConfirmed,
-      warning: "Timeout ou erro de rede ao consultar orçamento na Meta.",
-    };
+    return fail("Timeout ou erro de rede ao consultar orçamento na Meta.");
   }
 }

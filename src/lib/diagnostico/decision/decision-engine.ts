@@ -40,6 +40,9 @@ export type DecisionMetricEvidence = {
 
 export type DecisionResult = {
   decision: DecisionCode;
+  level?: "campaign" | "adset" | "ad";
+  analyzedObjectId?: string | null;
+  analyzedObjectName?: string | null;
   confidence: DecisionConfidence;
   confidenceReason: string;
   priorityRule: string;
@@ -144,6 +147,7 @@ export function evaluateCampaignDecision(input: {
   campaignLinkedToOffer: boolean;
   level: "campaign" | "adset" | "ad";
   objectId?: string | null;
+  objectName?: string | null;
   analysis: CampaignIntelligence | null;
   summary: AggregatedMetrics;
   profile: ProductFinancialProfileInput;
@@ -339,6 +343,9 @@ export function evaluateCampaignDecision(input: {
     budgetPct = 0,
   ): DecisionResult => ({
     decision,
+    level: input.level,
+    analyzedObjectId: input.objectId ?? input.budget?.objectId ?? null,
+    analyzedObjectName: input.objectName ?? input.budget?.objectName ?? null,
     confidence,
     confidenceReason,
     priorityRule,
@@ -638,14 +645,35 @@ export function evaluateCampaignDecision(input: {
       );
     }
 
+    if (!temporalComparison.comparable || cooldown.status === "unknown") {
+      const missingChecks: string[] = [];
+      if (!temporalComparison.comparable) {
+        missingChecks.push(
+          temporalComparison.reasonIfUnavailable ||
+            "comparação temporal com período anterior equivalente",
+        );
+      }
+      if (cooldown.status === "unknown") {
+        missingChecks.push(
+          "confirmação de que não houve alteração de orçamento no Gerenciador de Anúncios da Meta dentro do intervalo mínimo",
+        );
+      }
+      return makeResult(
+        "MANTER",
+        "media",
+        "Indicadores atuais estão saudáveis, mas faltam verificações históricas para recomendar escala com segurança.",
+        "5. Postura conservadora antes de escalar",
+        `Os resultados estão dentro das metas financeiras, porém mantemos recomendação conservadora (MANTER) até confirmar: ${missingChecks.join("; ")}.`,
+        "Mantenha o orçamento atual e confirme manualmente os itens pendentes antes de escalar.",
+        missingChecks,
+        "hold",
+      );
+    }
+
     return makeResult(
       "ESCALAR",
-      temporalComparison.comparable && cooldown.status === "satisfied" ? "alta" : "media",
-      `Amostra atingida (${purchases} vendas em ${input.deliveryDays} dias), CPA (${fmtBrl(cpa)}) dentro da meta (${fmtBrl(effectiveMaxCpa)}), ROAS líquido (${fmtMult(roasNet)}) ≥ ${fmtMult(settings.minRoas)} e margem (${fmtPct(marginPct)}) ≥ ${fmtPct(settings.minProfitMarginPct)}.${
-        cooldown.status === "unknown"
-          ? " Confiança limitada: histórico de alterações de orçamento não confirmado."
-          : ""
-      }`,
+      "alta",
+      `Amostra atingida (${purchases} vendas em ${input.deliveryDays} dias), CPA (${fmtBrl(cpa)}) dentro da meta (${fmtBrl(effectiveMaxCpa)}), ROAS líquido (${fmtMult(roasNet)}) ≥ ${fmtMult(settings.minRoas)} e margem (${fmtPct(marginPct)}) ≥ ${fmtPct(settings.minProfitMarginPct)}, com comparação temporal e cooldown confirmados.`,
       "5. Critérios combinados de escala",
       "A campanha apresenta viabilidade financeira comprovada, volume suficiente e ausência de gargalos críticos ou problemas de atribuição.",
       `Considere um aumento gradual de orçamento (${settings.scaleIncreasePct}%) apenas no nível responsável (CBO ou ABO), respeitando o intervalo de ${settings.budgetChangeCooldownHours}h.`,

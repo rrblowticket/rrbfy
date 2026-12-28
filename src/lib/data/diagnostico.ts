@@ -710,7 +710,14 @@ export async function getDiagnosticoData(
       organizationId: user.id,
       adAccountId,
       adAccountName: accInfo?.name ?? null,
-      currency: "BRL",
+      currency:
+        (typeof r.currency === "string" && r.currency.trim()
+          ? r.currency.trim().toUpperCase()
+          : null) ??
+        (accInfo && typeof (accInfo as { currency?: unknown }).currency === "string"
+          ? String((accInfo as { currency?: unknown }).currency).trim().toUpperCase()
+          : null) ??
+        null,
       date: String(r.date),
       campaignId: String(r.campaign_id ?? r.campaign_name ?? ""),
       campaignName: String(r.campaign_name ?? r.campaign_id ?? "Sem campanha"),
@@ -1172,6 +1179,13 @@ export async function getDiagnosticoData(
           .filter(Boolean)
       : [];
 
+  const normalizedAdsetId =
+    rawFilters.conjunto &&
+    rawFilters.conjunto.trim() !== "" &&
+    rawFilters.conjunto.trim().toLowerCase() !== "all"
+      ? rawFilters.conjunto.trim()
+      : null;
+
   const liveDecisionContext =
     campaignScope && activeDashboardId
       ? await loadDecisionLiveContextReadOnly({
@@ -1180,11 +1194,9 @@ export async function getDiagnosticoData(
           dashboardId: activeDashboardId,
           adAccountRecordId:
             rawFilters.conta !== "all" ? rawFilters.conta : filteredAccounts[0]?.id ?? null,
-          objectType: rawFilters.conjunto && rawFilters.conjunto !== "all" ? "adset" : "campaign",
-          objectId:
-            rawFilters.conjunto && rawFilters.conjunto !== "all"
-              ? rawFilters.conjunto
-              : campaignScope,
+          objectType: normalizedAdsetId ? "adset" : "campaign",
+          objectId: normalizedAdsetId ?? campaignScope,
+          expectedParentCampaignId: normalizedAdsetId ? campaignScope : null,
         })
       : null;
 
