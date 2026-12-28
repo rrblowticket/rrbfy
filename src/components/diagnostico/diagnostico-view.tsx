@@ -564,7 +564,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
               setLimitsModalOpen(true);
             }}
           >
-            <FlaskConical className="size-3.5" /> Testes e limites
+            <FlaskConical className="size-3.5" /> {campanha !== "all" ? "Configurar oferta" : "Testes e limites"}
           </Button>
           {hotmartApiError && activeHotmartWebhook && (
             <Button variant="danger" size="sm" onClick={openHotmartModal}>
@@ -1199,6 +1199,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
         dashboardId={report.dashboardId}
         dashboardName={report.dashboardName}
         profile={report.profile}
+        observed={{ count: report.summary.exactCheckoutsApproved, gross: report.summary.exactCheckoutsApproved > 0 ? report.summary.exactGrossRevenue / report.summary.exactCheckoutsApproved : null, net: report.summary.exactCheckoutsApproved > 0 ? report.summary.exactNetRevenue / report.summary.exactCheckoutsApproved : null }}
         testRounds={testRounds}
         allCandidateAds={v2.allCandidateAds}
         migration009Applied={migration009Applied}
@@ -1321,3 +1322,4 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
     </div>
   );
 }
+

@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
-import { resolveActiveDashboard } from "@/lib/data/active-dashboard";
+import { resolveActiveDashboard, loadDashboardAdAccounts } from "@/lib/data/active-dashboard";
+import { validLowTicket } from "@/lib/diagnostico/low-ticket";
 import { normalizeProfile } from "@/lib/diagnostico/profiles";
 import type {
   DiagnosticBenchmarks,
@@ -129,12 +130,44 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false, error: "Não autenticado." }, { status: 401 });
   }
 
-  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  let body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const action = String(body.action ?? "");
   const explicitDashboard = body.dashboardId ? String(body.dashboardId) : null;
-  const { activeDashboardId } = await resolveActiveDashboard(supabase, explicitDashboard);
+  const { activeDashboardId, isDefaultDashboard } = await resolveActiveDashboard(supabase, explicitDashboard);
+  if (explicitDashboard && explicitDashboard !== activeDashboardId) {
+    return NextResponse.json({ ok: false, error: "Dashboard não autorizado." }, { status: 403 });
+  }
 
   if (action === "save_profile") {
+    if (body.profile && typeof body.profile === "object" && !Array.isArray(body.profile)) {
+      body = { ...body, ...(body.profile as Record<string, unknown>) };
+    }
+    const invalid = (key: string, min: number, max = 999999999) => {
+      const v = body[key];
+      return v !== undefined && v !== null && v !== "" &&
+        (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max);
+    };
+    const baseline = (body.benchmarks as DiagnosticBenchmarks | undefined)?.lowTicket;
+    if ((body.dashboardId != null && body.dashboardId !== activeDashboardId) ||
+      (baseline !== undefined && !validLowTicket(baseline)) ||
+      invalid("targetMarginPct", 0, 99) || invalid("netRevenuePerOrder", 0) ||
+      invalid("additionalVariableCost", 0) || invalid("mediaCostMultiplier", 1, 99) ||
+      invalid("cpaTarget", 0.01) || invalid("adTestLimit", 0.01) || invalid("campaignTestLimit", 0.01)) {
+      return NextResponse.json({ ok: false, error: "Parâmetros financeiros inválidos." }, { status: 400 });
+    }
+    const key = String(body.productKey ?? "default");
+    if (key.startsWith("campaign:")) {
+      const id = key.slice(9);
+      if (!activeDashboardId || !/^\d+$/.test(id)) {
+        return NextResponse.json({ ok: false, error: "Campanha inválida." }, { status: 400 });
+      }
+      const { accounts } = await loadDashboardAdAccounts(supabase, activeDashboardId, isDefaultDashboard);
+      const ids = accounts.filter(a => a.platform === "meta").map(a => a.id);
+      if (!ids.length) return NextResponse.json({ ok: false, error: "Conta não autorizada." }, { status: 403 });
+      const { data, error } = await supabase.from("meta_metrics").select("campaign_id")
+        .in("ad_account_id", ids).eq("campaign_id", id).limit(1);
+      if (error || !data?.length) return NextResponse.json({ ok: false, error: "Campanha não localizada neste dashboard." }, { status: 403 });
+    }
     const normalized = normalizeProfile({
       productKey: String(body.productKey || "default").trim() || "default",
       productName: String(body.productName || "Produto padrão").trim() || "Produto padrão",
@@ -209,6 +242,7 @@ export async function POST(request: Request) {
       });
     }
 
+    if (selErr) return NextResponse.json({ ok: false, error: "Não foi possível consultar a configuração." }, { status: 500 });
     const rowPayload: Record<string, unknown> = {
       user_id: user.id,
       dashboard_id: activeDashboardId,
@@ -532,3 +566,4 @@ export async function POST(request: Request) {
 
   return NextResponse.json({ ok: false, error: "Ação desconhecida." }, { status: 400 });
 }
+

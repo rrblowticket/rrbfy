@@ -4,7 +4,6 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Calculator,
-  CheckCircle2,
   FlaskConical,
   Plus,
   Save,
@@ -14,6 +13,8 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { DiagnosticoOfferBaseline } from "./diagnostico-offer-baseline";
+import { campaignIdFromProfile } from "@/lib/diagnostico/low-ticket";
 import { computeProductEconomics } from "@/lib/diagnostico/profiles";
 import type {
   DiagnosticTestRound,
@@ -30,6 +31,7 @@ export function DiagnosticoRoundsModal({
   dashboardId,
   dashboardName,
   profile: initialProfile,
+  observed,
   testRounds,
   allCandidateAds,
   migration009Applied,
@@ -41,6 +43,7 @@ export function DiagnosticoRoundsModal({
   dashboardId: string | null;
   dashboardName: string;
   profile: ProductFinancialProfileInput;
+  observed: { count: number; gross: number | null; net: number | null };
   testRounds: DiagnosticTestRound[];
   allCandidateAds: DiagnosticV2Report["allCandidateAds"];
   migration009Applied: boolean;
@@ -55,6 +58,7 @@ export function DiagnosticoRoundsModal({
       dashboardId={dashboardId}
       dashboardName={dashboardName}
       initialProfile={initialProfile}
+      observed={observed}
       testRounds={testRounds}
       allCandidateAds={allCandidateAds}
       migration009Applied={migration009Applied}
@@ -69,6 +73,7 @@ function RoundsModalInner({
   dashboardId,
   dashboardName,
   initialProfile,
+  observed,
   testRounds,
   allCandidateAds,
   migration009Applied,
@@ -79,6 +84,7 @@ function RoundsModalInner({
   dashboardId: string | null;
   dashboardName: string;
   initialProfile: ProductFinancialProfileInput;
+  observed: { count: number; gross: number | null; net: number | null };
   testRounds: DiagnosticTestRound[];
   allCandidateAds: DiagnosticV2Report["allCandidateAds"];
   migration009Applied: boolean;
@@ -89,6 +95,7 @@ function RoundsModalInner({
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const [tab, setTab] = useState<ModalTab>(initialTab);
+  const [profileSaved, setProfileSaved] = useState(false);
   const [profile, setProfile] = useState<ProductFinancialProfileInput>(initialProfile);
   const [showRefs, setShowRefs] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
@@ -121,8 +128,8 @@ function RoundsModalInner({
   }, [onClose]);
 
   const previewEcon = useMemo(
-    () => computeProductEconomics(profile, 0, 0, 0, null, null),
-    [profile],
+    () => computeProductEconomics(profile, 0, 0, observed.count, observed.gross, observed.net),
+    [profile, observed],
   );
 
   function loadRoundIntoForm(r: DiagnosticTestRound) {
@@ -179,6 +186,7 @@ function RoundsModalInner({
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
     setSavingProfile(true);
+    setProfileSaved(false);
     setProfileMsg(null);
     try {
       const res = await fetch("/api/diagnostico/config", {
@@ -201,9 +209,10 @@ function RoundsModalInner({
       if (!res.ok || json.ok === false) {
         setProfileMsg(json.error ?? "Erro ao salvar configurações.");
       } else {
+        setProfileSaved(!json.migrationPending);
         setProfileMsg(
           json.migrationPending
-            ? "Salvo localmente nesta sessão (aplique a migração 008 no Supabase para persistir)."
+            ? "Não persistido: a migration 008 precisa estar aplicada no ambiente de homologação."
             : "Meta e referências salvas com sucesso.",
         );
         router.refresh();
@@ -335,6 +344,7 @@ function RoundsModalInner({
         <div className="flex-1 overflow-y-auto p-5 text-xs">
           {tab === "meta" ? (
             <form onSubmit={saveProfile} className="space-y-4">
+              {campaignIdFromProfile(profile) ? <DiagnosticoOfferBaseline profile={profile} onChange={setProfile} observed={observed}/> : <p className="rounded-lg border border-line p-2 text-muted">Selecione uma campanha e a visão UTM exata para configurar as referências por oferta. Abaixo estão as metas gerais do dashboard.</p>}
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className="label">Receita líquida por compra (R$)</label>
@@ -342,6 +352,8 @@ function RoundsModalInner({
                     type="number"
                     step="0.01"
                     className="input"
+                    disabled={!!profile.benchmarks.lowTicket && profile.benchmarks.lowTicket.receiptMode !== "net"}
+                    min="0"
                     value={profile.netRevenuePerOrder ?? ""}
                     onChange={(e) =>
                       setProfile({
@@ -384,7 +396,7 @@ function RoundsModalInner({
                 </div>
 
                 <div>
-                  <label className="label">Custos variáveis extras por venda (R$)</label>
+                  <label className="label">Impostos e outros custos extras por venda (R$)</label>
                   <input
                     type="number"
                     step="0.01"
@@ -478,6 +490,7 @@ function RoundsModalInner({
                         type="number"
                         step="0.1"
                         className="input"
+                        disabled={!!profile.benchmarks.lowTicket}
                         value={profile.benchmarks.costPerVisitWarnHigh ?? 1.5}
                         onChange={(e) =>
                           setProfile({
@@ -620,9 +633,14 @@ function RoundsModalInner({
                 )}
               </div>
 
+              <div className="grid grid-cols-2 gap-2 rounded-xl border border-line p-3">
+                <div><span className="text-muted">ROAS líquido de equilíbrio</span><p className="font-semibold">{previewEcon.roasBreakEven ?? "—"}</p></div>
+                <div><span className="text-muted">ROAS líquido para meta</span><p className="font-semibold">{previewEcon.roasTarget ?? "—"}</p></div>
+                {previewEcon.unviableReason && <p className="col-span-2 text-negative">{previewEcon.unviableReason}</p>}
+              </div>
               {profileMsg && (
-                <p className="flex items-center gap-1.5 text-xs text-positive">
-                  <CheckCircle2 className="size-3.5" /> {profileMsg}
+                <p role="status" className={cn("text-xs", profileSaved ? "text-positive" : "text-chart-amber")}>
+                  {profileMsg}
                 </p>
               )}
 
@@ -905,3 +923,4 @@ function RoundsModalInner({
     </div>
   );
 }
+

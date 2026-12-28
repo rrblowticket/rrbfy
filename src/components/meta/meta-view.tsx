@@ -55,6 +55,7 @@ import {
 } from "./meta-columns-config";
 import { MetaColumnsModal } from "./meta-columns-modal";
 import { MetaAdvancedModal } from "./meta-advanced-modal";
+import { MetaMobileView } from "./mobile/meta-mobile-view";
 
 const TABS: {
   id: MetaLevel;
@@ -207,15 +208,69 @@ export function MetaView({ data }: { data: MetaPageData }) {
     [localAdvanced, storedAdvancedRaw],
   );
 
-  const storedColsKey = `${META_COLUMNS_STORAGE_KEY}:${tab}`;
+  const activeDashboardKey = current?.id ?? "default";
+  const storedColsKey = `${META_COLUMNS_STORAGE_KEY}:${activeDashboardKey}:${tab}`;
   const storedColsRaw = useLocalStorageSnapshot(storedColsKey);
-  const [localColsByLevel, setLocalColsByLevel] = useState<
-    Partial<Record<MetaLevel, MetaColumnId[]>>
+  const [colsByDashboard, setColsByDashboard] = useState<
+    Record<string, Partial<Record<MetaLevel, MetaColumnId[]>>>
   >({});
+  const [showCreativesByDashboard, setShowCreativesByDashboard] = useState<
+    Record<string, boolean>
+  >({});
+  const [savingPrefs, setSavingPrefs] = useState(false);
+  const [prefsNotice, setPrefsNotice] = useState<{
+    tone: "ok" | "warn" | "error";
+    text: string;
+  } | null>(null);
+
   const visibleColumns = useMemo(
-    () => localColsByLevel[tab] ?? parseStoredMetaColumns(storedColsRaw, tab),
-    [localColsByLevel, storedColsRaw, tab],
+    () =>
+      colsByDashboard[activeDashboardKey]?.[tab] ??
+      parseStoredMetaColumns(storedColsRaw, tab),
+    [colsByDashboard, activeDashboardKey, storedColsRaw, tab],
   );
+  const showCreatives = showCreativesByDashboard[activeDashboardKey] ?? false;
+
+  // Sync per-level column preferences & showCreatives from database (strictly per dashboard)
+  useEffect(() => {
+    const dashId = current?.id;
+    if (!dashId) return;
+    let cancelled = false;
+    fetch(`/api/meta/preferences?dashboardId=${encodeURIComponent(dashId)}`, {
+      cache: "no-store",
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          json: {
+            ok?: boolean;
+            preferences?: Partial<Record<MetaLevel, MetaColumnId[]>>;
+            showCreatives?: boolean;
+            migrationPending?: boolean;
+          } | null,
+        ) => {
+          if (cancelled || !json?.ok) return;
+          if (json.preferences && Object.keys(json.preferences).length > 0) {
+            setColsByDashboard((prev) => ({
+              ...prev,
+              [dashId]: { ...json.preferences },
+            }));
+          }
+          if (typeof json.showCreatives === "boolean") {
+            setShowCreativesByDashboard((prev) => ({
+              ...prev,
+              [dashId]: json.showCreatives as boolean,
+            }));
+          }
+        },
+      )
+      .catch(() => {
+        /* localStorage fallback scoped to this dashboard remains active */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [current?.id]);
 
   // Close toolbar dropdown on outside click
   useEffect(() => {
@@ -701,12 +756,101 @@ export function MetaView({ data }: { data: MetaPageData }) {
   }
 
   function handleSaveColumns(next: MetaColumnId[]) {
-    setLocalColsByLevel((prev) => ({ ...prev, [tab]: next }));
+    setColsByDashboard((prev) => ({
+      ...prev,
+      [activeDashboardKey]: {
+        ...(prev[activeDashboardKey] ?? {}),
+        [tab]: next,
+      },
+    }));
     try {
       localStorage.setItem(storedColsKey, JSON.stringify(next));
     } catch {
       /* ignore storage errors */
     }
+    const dashId = current?.id;
+    if (!dashId) return;
+    setSavingPrefs(true);
+    setPrefsNotice(null);
+    fetch("/api/meta/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboardId: dashId,
+        level: tab,
+        visibleColumns: next,
+      }),
+    })
+      .then(async (res) => {
+        const json = (await res.json().catch(() => null)) as
+          | { ok?: boolean; persistedToServer?: boolean; migrationPending?: boolean; error?: string }
+          | null;
+        if (!res.ok || !json?.ok) {
+          setPrefsNotice({
+            tone: "error",
+            text: json?.error || "Falha ao salvar métricas no servidor (mantido apenas neste navegador).",
+          });
+          return;
+        }
+        if (json.migrationPending || json.persistedToServer === false) {
+          setPrefsNotice({
+            tone: "warn",
+            text: "Preferências salvas localmente (aguardando migration 017 no banco).",
+          });
+          return;
+        }
+        setPrefsNotice({
+          tone: "ok",
+          text: "Preferências de métricas salvas na sua conta.",
+        });
+      })
+      .catch(() => {
+        setPrefsNotice({
+          tone: "error",
+          text: "Sem conexão para salvar no servidor (mantido apenas neste navegador).",
+        });
+      })
+      .finally(() => {
+        setSavingPrefs(false);
+      });
+  }
+
+  function handleToggleShowCreatives(next: boolean) {
+    setShowCreativesByDashboard((prev) => ({ ...prev, [activeDashboardKey]: next }));
+    const dashId = current?.id;
+    if (!dashId) return;
+    setPrefsNotice(null);
+    fetch("/api/meta/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dashboardId: dashId,
+        level: "ads",
+        showCreatives: next,
+      }),
+    })
+      .then(async (res) => {
+        const json = (await res.json().catch(() => null)) as
+          | { ok?: boolean; persistedToServer?: boolean; migrationPending?: boolean }
+          | null;
+        if (!res.ok || !json?.ok) {
+          setPrefsNotice({
+            tone: "error",
+            text: "Não foi possível salvar a preferência de criativos no servidor.",
+          });
+        } else if (json.migrationPending || json.persistedToServer === false) {
+          setPrefsNotice({
+            tone: "warn",
+            text: "Preferência de criativos aplicada apenas nesta sessão (aguardando migration 017).",
+          });
+        }
+      })
+      .catch(() => {
+        setPrefsNotice({
+          tone: "error",
+          text: "Falha de conexão ao salvar preferência de criativos.",
+        });
+      });
   }
 
   function handleSaveAdvanced(next: MetaAdvancedSettings) {
@@ -1052,6 +1196,32 @@ export function MetaView({ data }: { data: MetaPageData }) {
 
   return (
     <div className="space-y-3">
+      {/* Mobile-first Meta Ads experience (< lg) */}
+      <MetaMobileView
+        key={activeDashboardKey}
+        dashboardId={current?.id ?? ""}
+        tab={tab}
+        rows={displayedRows}
+        allRowsByLevel={data.rowsByLevel}
+        visibleColumns={visibleColumns}
+        search={search}
+        statusFilter={effectiveStatusFilter}
+        savingPrefs={savingPrefs}
+        showCreatives={showCreatives}
+        prefsNotice={prefsNotice}
+        onToggleShowCreatives={handleToggleShowCreatives}
+        onTabChange={(nextTab) => updateParams({ tab: nextTab })}
+        onSearchChange={(q) => setSearch(q)}
+        onStatusFilterChange={(next) => updateParams({ status: next })}
+        onSaveColumns={handleSaveColumns}
+        onRefresh={refresh}
+        onStatusConfirmed={(rowId, nextStatus) =>
+          setStatusOverrides((prev) => ({ ...prev, [rowId]: nextStatus }))
+        }
+      />
+
+      {/* Desktop UTMfy view (lg+) — preserved intact */}
+      <div className="hidden space-y-3 lg:block">
       {/* 1. Folder Tabs (flush at top matching UTMfy Anexos 4–6) */}
       <div
         role="tablist"
@@ -1727,6 +1897,7 @@ export function MetaView({ data }: { data: MetaPageData }) {
             )}
           </table>
         </div>
+      </div>
       </div>
 
       {/* Modals */}

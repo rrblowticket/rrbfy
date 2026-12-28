@@ -772,3 +772,19 @@ test("Cenário 15: auditMetaAdNode detecta url_tags vazio, '?' inicial quebrando
   assert.equal(validAd.hasDynamicIdMacros, true);
   assert.equal(validAd.destinationHost, "carrousadosemcilada.vercel.app");
 });
+
+
+test("Perfil da oferta considera exclusivamente a campanha selecionada após atribuição", () => {
+  const report = evaluateDiagnosticReport(makeInput({
+    profile: { ...DEFAULT_FINANCIAL_PROFILE, productKey: "campaign:1202100001" },
+    selectedCampaignId: "1202100001",
+    metaRows: [
+      makeMetaRow({spend: 10}),
+      makeMetaRow({campaignId:"1202100991",adsetId:"1202100992",adId:"1202100993",spend:90}),
+    ],
+    orders:[makeOrder(),makeOrder({ id:"ord-2", externalOrderId:"HP10002", utmCampaign:"Outra|1202100991", utmMedium:"Outro|1202100992", utmContent:"Outro|1202100993", sck:"FB|Outra|1202100991|Outro|1202100992|Outro|1202100993|rrbfy_feed" })],
+  }));
+  assert.equal(report.summary.spend,10);
+  assert.equal(report.summary.exactCheckoutsApproved,1);
+  assert.equal(report.summary.exactNetRevenue,41.2);
+});

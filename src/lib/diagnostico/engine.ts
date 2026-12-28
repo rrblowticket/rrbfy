@@ -1,3 +1,4 @@
+import { campaignIdFromProfile, lowTicketInputs } from "./low-ticket";
 import {
   consolidateAndMatchCheckouts,
   reconcileOrders,
@@ -1415,7 +1416,7 @@ function buildPersonaHypotheses(params: {
         observation: `Hook Rate em ${summary.hookRate}% mostra alta rejeição antes dos 3 segundos.`,
         hypothesis: "A primeira cena está genérica ou abre com saudação lenta em vez da dor específica da persona.",
         suggestedTest: "Gravar 3 aberturas curtas (0–3s) começando com a situação concreta de risco ou perda financeira que o produto evita.",
-        confidence: "alta",
+        confidence: summary.impressions >= 1000 && summary.linkClicks >= 100 ? "alta" : "media",
       });
     } else if (summary.holdRate !== null && summary.holdRate < 15) {
       hypotheses.push({
@@ -1425,7 +1426,7 @@ function buildPersonaHypotheses(params: {
         observation: `Hook Rate saudável (${summary.hookRate}%), porém Hold Rate cai para ${summary.holdRate}%.`,
         hypothesis: "O meio do vídeo demora para provar o método ou explica detalhes técnicos antes de mostrar o benefício prático.",
         suggestedTest: "Reordenar o roteiro: Dor em 3s → Prova/Demo em 5–12s → Chamada direta para a página.",
-        confidence: "alta",
+        confidence: summary.impressions >= 1000 && summary.linkClicks >= 100 ? "alta" : "media",
       });
     }
   }
@@ -1438,7 +1439,7 @@ function buildPersonaHypotheses(params: {
       observation: `Connect Rate de ${summary.connectRate}% indica que parte dos cliques não conclui carregamento.`,
         hypothesis: "Peso excessivo no topo da página ou demora no redirecionamento mobile 4G.",
       suggestedTest: "Otimizar imagens acima da dobra (< 100 KB), adiar scripts não essenciais e validar novamente após 100 cliques.",
-      confidence: "alta",
+      confidence: summary.impressions >= 1000 && summary.linkClicks >= 100 ? "alta" : "media",
     });
   }
 
@@ -1474,7 +1475,7 @@ function buildPersonaHypotheses(params: {
       observation: `${unattributedCount} venda(s) no período sem correspondência de anúncio.`,
       hypothesis: "Algum botão da página (ex.: botão de cabeçalho ou link de grupo) direciona ao checkout sem passar pelo script de captura UTM.",
       suggestedTest: "Auditar todos os links da página e confirmar que todos herdam os parâmetros UTM na URL.",
-      confidence: "alta",
+      confidence: summary.impressions >= 1000 && summary.linkClicks >= 100 ? "alta" : "media",
     });
   }
 
@@ -1504,9 +1505,21 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
   );
 
   // Scope checkouts strictly into [since, until] inclusive
+  const campaignScope = input.attributionView === "exact_utm" ? campaignIdFromProfile(profile) : null;
   const periodCheckouts = consolidatedCheckouts.filter(
-    (c) => c.date >= input.since && c.date <= input.until,
+    (c) => c.date >= input.since && c.date <= input.until &&
+      (!campaignScope || (c.attributionState === "matched_entity" && c.matchedCampaignId === campaignScope)),
   );
+  // Match against the full catalog before narrowing rows; names may be ambiguous.
+  if (campaignScope) {
+    input = {
+      ...input,
+      metaRows: input.metaRows.filter(r => r.campaignId === campaignScope),
+      accountDeduplicatedReach: null,
+      roundHistoryMetaRows: input.roundHistoryMetaRows?.filter(r => r.campaignId === campaignScope),
+      commercialIntegrationHealthy: input.commercialIntegrationHealthy !== false && periodCheckouts.some(c => c.status === "approved") && !consolidatedCheckouts.some(c => c.date >= input.since && c.date <= input.until && c.status === "approved" && c.attributionState !== "matched_entity"),
+    };
+  }
   const exactAllPeriodCheckouts = periodCheckouts.filter(
     (c) => c.attributionState === "matched_entity",
   );
@@ -1538,6 +1551,10 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
   const observedAvgGross = safeRatio(summary.exactGrossRevenue, summary.exactCheckoutsApproved);
   const observedAvgNet = safeRatio(summary.exactNetRevenue, summary.exactCheckoutsApproved);
 
+  const lowTicket = lowTicketInputs(profile, summary.exactCheckoutsApproved, observedAvgGross, observedAvgNet);
+  if (lowTicket?.amounts.cpv !== null && lowTicket?.amounts.cpv !== undefined) {
+    profile.benchmarks = { ...profile.benchmarks, costPerVisitWarnHigh: lowTicket.amounts.cpv };
+  }
   const economics = computeProductEconomics(
     profile,
     summary.spend,
@@ -2112,3 +2129,4 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
     v2,
   };
 }
+

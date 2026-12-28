@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
+import Link from "next/link";
+import { isMobileDemoPreview } from "@/lib/homologacao/mobile-demo";
 import { MetaView } from "@/components/meta/meta-view";
 import { getMetaPageData, resolveMetaFilters } from "@/lib/data/meta";
 
@@ -17,7 +19,14 @@ async function MetaContent({
   const raw = await searchParamsPromise;
   const filters = resolveMetaFilters(raw);
   const data = await getMetaPageData(filters);
-  return <MetaView data={data} />;
+  return <>
+    {isMobileDemoPreview(process.env.VERCEL_ENV,process.env.VERCEL_GIT_COMMIT_REF) && (
+      <Link href="/meta/homologacao" className="mb-3 flex min-h-11 items-center justify-center rounded-xl border border-chart-amber/40 bg-chart-amber/10 px-3 text-xs font-semibold text-chart-amber">
+        Abrir demonstração mobile (dados fictícios)
+      </Link>
+    )}
+    <MetaView data={data} />
+  </>;
 }
 
 function MetaSkeleton() {
@@ -47,3 +56,4 @@ export default function MetaPage({
     </Suspense>
   );
 }
+

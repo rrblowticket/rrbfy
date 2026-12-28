@@ -140,20 +140,68 @@ async function PedidosList() {
   }
 
   return (
-    <Card className="overflow-hidden">
-      <DataTable
-        columns={columns}
-        rows={rows}
-        minWidth={1050}
-        empty={
-          <EmptyState
-            icon={ShoppingCart}
-            title="Nenhum pedido recebido"
-            description="Conecte um webhook em Integrações para começar a receber pedidos em tempo real."
-          />
-        }
-      />
-    </Card>
+    <>
+      {/* Mobile stacked cards (< md) */}
+      <div className="space-y-2.5 md:hidden">
+        {rows.length === 0 ? (
+          <Card className="p-4">
+            <EmptyState
+              icon={ShoppingCart}
+              title="Nenhum pedido recebido"
+              description="Conecte um webhook em Integrações para começar a receber pedidos em tempo real."
+            />
+          </Card>
+        ) : (
+          rows.map((r) => (
+            <Card key={r.id} className="space-y-2 p-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <p className="line-clamp-1 text-sm font-semibold text-fg">{r.product}</p>
+                  <p className="mt-0.5 text-[11px] text-muted">
+                    <span className="uppercase">{r.platform}</span> · {r.payment} · {r.date}
+                  </p>
+                </div>
+                <Badge tone={STATUS[r.status]?.tone ?? "neutral"}>
+                  {STATUS[r.status]?.label ?? r.status}
+                </Badge>
+              </div>
+              <div className="flex items-center justify-between gap-2 border-t border-line/60 pt-2 text-xs">
+                <div className="min-w-0">
+                  <p className="metric truncate font-mono text-[11px] text-muted">
+                    #{r.externalId}
+                  </p>
+                  {(r.utmSource !== "—" || r.campaign !== "—") && (
+                    <p className="truncate text-[11px] text-muted">
+                      {r.utmSource}
+                      {r.campaign !== "—" ? ` · ${r.campaign}` : ""}
+                    </p>
+                  )}
+                </div>
+                <p className="metric shrink-0 text-sm font-semibold text-fg">
+                  {formatCurrency(r.amount)}
+                </p>
+              </div>
+            </Card>
+          ))
+        )}
+      </div>
+
+      {/* Desktop DataTable (md+) */}
+      <Card className="hidden overflow-hidden md:block">
+        <DataTable
+          columns={columns}
+          rows={rows}
+          minWidth={1050}
+          empty={
+            <EmptyState
+              icon={ShoppingCart}
+              title="Nenhum pedido recebido"
+              description="Conecte um webhook em Integrações para começar a receber pedidos em tempo real."
+            />
+          }
+        />
+      </Card>
+    </>
   );
 }
 

@@ -46,19 +46,19 @@ export function UserMenu({ user }: { user: AppUser }) {
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="flex items-center gap-2 rounded-lg py-1 pr-1.5 pl-1 transition-colors hover:bg-elevated"
+        className="flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-lg py-1 pr-1.5 pl-1 transition-colors lg:min-h-0 lg:min-w-0 hover:bg-elevated"
       >
         <Avatar user={user} />
         <span className="hidden max-w-[120px] truncate text-sm font-medium text-fg 2xl:inline">
           {user.name}
         </span>
-        <ChevronDown className="hidden size-3.5 text-muted sm:block" />
+        <ChevronDown className="hidden size-3.5 text-muted lg:block" />
       </button>
 
       {open && (
         <div
           role="menu"
-          className="absolute right-0 top-12 z-50 w-64 animate-pop-in rounded-xl border border-line bg-surface p-1.5 shadow-2xl shadow-black/50"
+          className="fixed inset-x-3 top-[4rem] z-50 lg:absolute lg:inset-x-auto lg:top-12 lg:right-0 lg:w-64 animate-pop-in rounded-xl border border-line bg-surface p-1.5 shadow-2xl shadow-black/50"
         >
           <div className="flex items-center gap-3 px-2.5 py-2.5">
             <Avatar user={user} size={36} />

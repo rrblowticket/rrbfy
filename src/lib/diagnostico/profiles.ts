@@ -1,3 +1,4 @@
+import { lowTicketInputs } from "./low-ticket";
 import { roundDecimal, roundMoney, safeRatio } from "./math";
 import type {
   DiagnosticBenchmarks,
@@ -177,8 +178,8 @@ export function normalizeProfile(
  *
  * CPA_break_even = (L - C) / F
  * CPA_target = (L * (1 - m) - C) / F
- * ROAS_break_even = B / CPA_break_even
- * ROAS_target = B / CPA_target
+ * ROAS_break_even = L / CPA_break_even
+ * ROAS_target = L / CPA_target
  * Contribution = Receita_Liquida - (C * vendas) - (Spend * F)
  */
 export function computeProductEconomics(
@@ -195,24 +196,11 @@ export function computeProductEconomics(
   const mPct = Math.max(0, Math.min(99, profile.targetMarginPct));
   const m = mPct / 100;
 
-  const avgPlanPrice =
-    profile.planPrices.length > 0
-      ? profile.planPrices.reduce((a, b) => a + b, 0) / profile.planPrices.length
-      : null;
-
-  const netUnitRevenueL =
-    profile.netRevenuePerOrder && profile.netRevenuePerOrder > 0
-      ? profile.netRevenuePerOrder
-      : observedAvgNetOrder && observedAvgNetOrder > 0
-        ? observedAvgNetOrder
-        : avgPlanPrice && avgPlanPrice > 0
-          ? avgPlanPrice
-          : null;
-
-  const ticketBaseB =
-    observedAvgGrossOrder && observedAvgGrossOrder > 0
-      ? observedAvgGrossOrder
-      : netUnitRevenueL;
+  const lowTicket = lowTicketInputs(profile, totalApprovedCheckouts, observedAvgGrossOrder, observedAvgNetOrder);
+  const netUnitRevenueL = lowTicket ? lowTicket.receipt :
+    profile.netRevenuePerOrder ?? (observedAvgNetOrder !== null && observedAvgNetOrder >= 0 ? observedAvgNetOrder : null);
+  const ticketBaseB = lowTicket ? lowTicket.ticket :
+    observedAvgGrossOrder ?? (profile.planPrices.length ? profile.planPrices.reduce((a, b) => a+b, 0)/profile.planPrices.length : netUnitRevenueL);
 
   const isPartialCostMode = C === 0 && F === 1;
 
@@ -243,19 +231,16 @@ export function computeProductEconomics(
   let cpaTarget: number | null = null;
   let cpaTargetSource: ProductFinancialEconomics["cpaTargetSource"] = "unavailable";
 
-  if (profile.cpaTarget && profile.cpaTarget > 0) {
+  if (!isUnviable && cpaTargetFormula !== null) {
+    cpaTarget = Math.min(cpaTargetFormula, profile.cpaTarget ?? Infinity, lowTicket?.amounts.cpaIdeal ?? Infinity);
+    cpaTargetSource = profile.cpaTarget !== null && profile.cpaTarget <= cpaTargetFormula ? "custom_override" : "formula";
+  } else if (!lowTicket && !isUnviable && profile.cpaTarget && profile.cpaTarget > 0) {
     cpaTarget = profile.cpaTarget;
     cpaTargetSource = "custom_override";
-    if (cpaBreakEven !== null && cpaTarget > cpaBreakEven && !isUnviable) {
-      // Custom override exceeds break-even CPA: keep viable flag truthful or warn in findings
-    }
-  } else if (!isUnviable && cpaTargetFormula !== null) {
-    cpaTarget = cpaTargetFormula;
-    cpaTargetSource = "formula";
   }
-
-  const roasBreakEven = safeRatio(ticketBaseB, cpaBreakEven);
-  const roasTarget = safeRatio(ticketBaseB, cpaTarget);
+  // Observed RRBfy ROAS is net revenue / media spend, not gross revenue.
+  const roasBreakEven = safeRatio(netUnitRevenueL, cpaBreakEven);
+  const roasTarget = safeRatio(netUnitRevenueL, cpaTarget);
 
   const adTestLimitIsSuggested = !(profile.adTestLimit && profile.adTestLimit > 0);
   const adTestLimitEffective = !adTestLimitIsSuggested
@@ -340,3 +325,4 @@ export function computeProductEconomics(
     marginStatus,
   };
 }
+

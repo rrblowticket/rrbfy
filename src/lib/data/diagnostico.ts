@@ -1,3 +1,4 @@
+import { selectCampaignProfile, campaignIdFromProfile } from "@/lib/diagnostico/low-ticket";
 import "server-only";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
@@ -434,11 +435,8 @@ export async function getDiagnosticoData(
       )
     : [];
 
-  const activeProfile =
-    savedProfiles.find((p) => p.productKey === rawFilters.perfil) ??
-    savedProfiles.find((p) => p.productKey === "default") ??
-    savedProfiles[0] ??
-    DEFAULT_FINANCIAL_PROFILE;
+  const activeProfile = selectCampaignProfile(savedProfiles, rawFilters.campanha, rawFilters.view === "exact_utm", DEFAULT_FINANCIAL_PROFILE, rawFilters.perfil);
+  const campaignScope = campaignIdFromProfile(activeProfile);
 
   const experiments: DiagnosticExperimentRow[] = !expRes.error && expRes.data
     ? (expRes.data as Record<string, unknown>[]).map((row) => ({
@@ -468,7 +466,7 @@ export async function getDiagnosticoData(
       }))
     : [];
 
-  const testRounds: DiagnosticTestRound[] =
+  const allTestRounds: DiagnosticTestRound[] =
     !roundsRes.error && roundsRes.data
       ? (roundsRes.data as Record<string, unknown>[]).map((r) => ({
           id: String(r.id),
@@ -514,6 +512,8 @@ export async function getDiagnosticoData(
           createdAt: r.created_at ? String(r.created_at) : undefined,
         }))
       : [];
+
+  const testRounds = allTestRounds.filter(r => campaignScope ? r.productKey === activeProfile.productKey : !r.productKey.startsWith("campaign:"));
 
   const savedPreferences =
     !prefsRes.error &&
@@ -1182,7 +1182,7 @@ export async function getDiagnosticoData(
     telemetryEvents,
     experiments,
     hotmartHealth,
-    accountDeduplicatedReach,
+    accountDeduplicatedReach: campaignScope ? null : accountDeduplicatedReach,
     metaLastSyncAt,
     activeAdAccountsCount: filteredAccounts.length,
     organizationId: user.id,
@@ -1230,3 +1230,4 @@ export async function getDiagnosticoData(
       : null,
   };
 }
+

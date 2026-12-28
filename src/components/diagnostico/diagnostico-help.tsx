@@ -136,7 +136,7 @@ export const HELP_DICTIONARY: Record<HelpMetricKey, HelpDefinition> = {
     formula: "Receita Líquida Realizada / Investimento em Mídia",
     meaning:
       "Retorno líquido na Hotmart para cada R$ 1,00 gasto em anúncios no Meta (usando checkouts únicos aprovados, sem Pix pendente ou reembolso).",
-    healthyRange: ">= ROAS Alvo (calculado por B / CPA Alvo).",
+    healthyRange: ">= ROAS Alvo (calculado por L / CPA Alvo (receita líquida)).",
     dropCause:
       "Queda de Connect Rate, baixa conversão em vendas ou excesso de verba concentrada em anúncios sem retorno.",
   },
@@ -248,3 +248,4 @@ export function MetricHelpButton({
     </>
   );
 }
+

@@ -55,9 +55,9 @@ function ResumoSkeleton() {
   return (
     <div className="animate-pulse space-y-4">
       <div className="h-32 rounded-xl border border-line bg-surface" />
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
         {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className="h-26 rounded-xl border border-line bg-surface" />
+          <div key={i} className="h-22 rounded-xl sm:h-26 border border-line bg-surface" />
         ))}
       </div>
       <div className="grid gap-4 xl:grid-cols-2">

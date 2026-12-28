@@ -23,7 +23,7 @@ type ExportFile = {
   dashboards: { name: string }[];
 };
 
-export function ExportImportMenu() {
+export function ExportImportMenu({ mobile = false }: { mobile?: boolean } = {}) {
   const {
     dashboards,
     importDashboards,
@@ -133,23 +133,23 @@ export function ExportImportMenu() {
       <div ref={ref} className="relative">
         <button
           type="button"
-          id="export-import"
+          id={mobile ? "export-import-mobile" : "export-import"}
           aria-haspopup="menu"
           aria-expanded={open}
           onClick={() => {
             setMenuMsg(null);
             setOpen((v) => !v);
           }}
-          className={buttonClasses({ variant: "secondary", className: "px-2.5 sm:px-3.5" })}
+          className={buttonClasses({ variant: "secondary", className: mobile ? "h-11 w-full justify-start px-3 text-xs" : "px-2.5 sm:px-3.5" })}
         >
           <ArrowDownUp />
-          <span className="hidden md:inline">Exportar / Importar</span>
+          <span className={mobile ? "" : "hidden md:inline"}>Exportar / Importar</span>
         </button>
 
         {open && (
           <div
             role="menu"
-            className="absolute right-0 top-11 z-50 w-72 animate-pop-in rounded-xl border border-line bg-surface p-1.5 shadow-2xl shadow-black/50"
+            className={mobile ? "mt-2 w-full rounded-xl border border-line bg-surface p-1.5" : "absolute right-0 top-11 z-50 w-72 animate-pop-in rounded-xl border border-line bg-surface p-1.5 shadow-2xl shadow-black/50"}
           >
             <button
               type="button"
@@ -245,13 +245,13 @@ export function ExportImportMenu() {
         <div
           role="dialog"
           aria-modal="true"
-          aria-labelledby="csv-modal-title"
+          aria-labelledby={mobile ? "csv-modal-title-mobile" : "csv-modal-title"}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
         >
-          <div className="card w-full max-w-lg animate-pop-in overflow-hidden">
+          <div className="card max-h-[90dvh] w-full max-w-lg animate-pop-in overflow-y-auto">
             <div className="flex items-center justify-between border-b border-line px-5 py-4">
               <div>
-                <h2 id="csv-modal-title" className="text-base font-semibold text-fg">
+                <h2 id={mobile ? "csv-modal-title-mobile" : "csv-modal-title"} className="text-base font-semibold text-fg">
                   Importar CSV do Meta Ads
                 </h2>
                 <p className="mt-0.5 text-xs text-muted">

@@ -55,6 +55,7 @@ export type StageStatus =
   | "insufficient";
 
 export type DiagnosticBenchmarks = {
+  lowTicket?: import("./low-ticket").LowTicketSettings;
   cpmWarnHigh: number;
   cpmBadHigh: number;
   ctrLinkWarnLow: number;
@@ -595,3 +596,4 @@ export type DiagnosticReport = {
   };
   v2: DiagnosticV2Report;
 };
+

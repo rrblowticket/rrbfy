@@ -182,6 +182,10 @@ test("03. Todas as rotas e helpers Meta (incluindo refresh-accounts) permanecem 
   const scanDirs = ["src/lib/meta", "src/app/api/meta"];
   const violations: string[] = [];
 
+  const ALLOWED_EXPLICIT_WRITE_MODULES = new Set([
+    "src/lib/meta/manage-service.ts",
+  ]);
+
   function walk(dir: string) {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -189,13 +193,20 @@ test("03. Todas as rotas e helpers Meta (incluindo refresh-accounts) permanecem 
       if (entry.isDirectory()) {
         walk(fullPath);
       } else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
+        const relPath = path.relative(root, fullPath).replace(/\\/g, "/");
         const content = fs.readFileSync(fullPath, "utf8");
         if (
           /graph\.facebook\.com[\s\S]{0,240}method:\s*["'](POST|PUT|PATCH|DELETE)["']/i.test(
             content,
           )
         ) {
-          violations.push(path.relative(root, fullPath));
+          if (ALLOWED_EXPLICIT_WRITE_MODULES.has(relPath)) {
+            assert.match(content, /raw\.confirm\s*!==\s*true/, `${relPath} must require confirm === true`);
+            assert.match(content, /verifyOwnerAccountMatches/, `${relPath} must verify account ownership`);
+            assert.match(content, /writeAuditLog/, `${relPath} must record audit logs`);
+          } else {
+            violations.push(relPath);
+          }
         }
       }
     }

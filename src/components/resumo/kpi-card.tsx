@@ -49,7 +49,7 @@ function CardTooltip({
       </button>
       <span
         role="tooltip"
-        className="pointer-events-none invisible absolute top-full right-0 z-50 mt-2 w-56 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed font-normal text-fg opacity-0 shadow-xl transition-opacity group-hover/tip:visible group-hover/tip:opacity-100 group-focus-within/tip:visible group-focus-within/tip:opacity-100"
+        className="pointer-events-none invisible fixed inset-x-3 bottom-20 z-50 mt-2 w-auto sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:bottom-auto sm:w-56 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed font-normal text-fg opacity-0 shadow-xl transition-opacity group-hover/tip:visible group-hover/tip:opacity-100 group-focus-within/tip:visible group-focus-within/tip:opacity-100"
       >
         {tooltip}
       </span>
@@ -78,11 +78,11 @@ export function KpiCard({
   valuesHidden?: boolean;
 }) {
   return (
-    <div className="card relative flex h-full flex-col justify-between px-4 py-3.5 transition-colors hover:border-[#36414f]">
+    <div className="card relative flex h-full min-w-0 flex-col justify-between px-2.5 py-2.5 sm:px-4 sm:py-3.5 transition-colors hover:border-[#36414f]">
       <div className="flex items-start justify-between gap-2">
         <span
           className={cn(
-            "truncate text-xs font-medium",
+            "min-w-0 break-words text-[11px] font-medium sm:truncate sm:text-xs",
             highlightNegative ? "text-negative" : "text-muted",
           )}
         >
@@ -94,7 +94,7 @@ export function KpiCard({
       <div className="mt-1.5">
         <p
           className={cn(
-            "metric truncate text-xl font-bold tracking-tight sm:text-[22px]",
+            "metric break-words text-[clamp(0.9rem,4.4vw,1.15rem)] font-bold tracking-tight sm:truncate sm:text-[22px]",
             highlightNegative
               ? "text-negative"
               : colorValue
@@ -105,7 +105,7 @@ export function KpiCard({
           {valuesHidden ? "••••" : value}
         </p>
         {subtext && (
-          <p className="metric mt-0.5 truncate text-[11px] text-muted">
+          <p className="metric mt-0.5 break-words text-[10px] text-muted sm:truncate sm:text-[11px]">
             {valuesHidden ? "••••" : subtext}
           </p>
         )}

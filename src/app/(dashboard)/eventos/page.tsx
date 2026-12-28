@@ -184,21 +184,78 @@ async function EventosList() {
   }
 
   return (
-    <Card className="overflow-hidden">
-      <CardHeader title="Log de eventos" description="Últimos 100 eventos do dashboard selecionado" />
-      <DataTable
-        columns={columns}
-        rows={rows}
-        minWidth={1080}
-        empty={
-          <EmptyState
-            icon={Activity}
-            title="Nenhum evento recebido"
-            description="Assim que a Hotmart ou outro checkout enviar um webhook, ele aparecerá aqui com o status do processamento."
-          />
-        }
-      />
-    </Card>
+    <>
+      {/* Mobile stacked cards (< md) */}
+      <div className="space-y-2.5 md:hidden">
+        {rows.length === 0 ? (
+          <Card className="p-4">
+            <EmptyState
+              icon={Activity}
+              title="Nenhum evento recebido"
+              description="Assim que a Hotmart ou outro checkout enviar um webhook, ele aparecerá aqui com o status do processamento."
+            />
+          </Card>
+        ) : (
+          rows.map((r) => (
+            <Card key={r.id} className="space-y-2 p-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-semibold text-fg">
+                    {r.type} · <span className="uppercase text-muted">{r.source}</span>
+                  </p>
+                  <p className="mt-0.5 truncate text-[11px] text-muted">{r.product}</p>
+                </div>
+                <Badge
+                  tone={
+                    r.status === "processed"
+                      ? "positive"
+                      : r.status === "failed"
+                        ? "negative"
+                        : "neutral"
+                  }
+                >
+                  {r.status === "processed"
+                    ? "Processado"
+                    : r.status === "failed"
+                      ? "Falhou"
+                      : "Ignorado"}
+                </Badge>
+              </div>
+              <div className="flex items-center justify-between gap-2 border-t border-line/60 pt-2 text-[11px] text-muted">
+                <span className="metric truncate font-mono">{r.transaction}</span>
+                <span className="metric shrink-0 font-medium text-fg">{r.amount}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
+                <span className="truncate font-mono">{r.origin}</span>
+                <span className="shrink-0">{r.receivedAt}</span>
+              </div>
+              {r.error && (
+                <p className="rounded-lg bg-elevated/60 px-2 py-1 text-[11px] text-negative">
+                  {r.error}
+                </p>
+              )}
+            </Card>
+          ))
+        )}
+      </div>
+
+      {/* Desktop DataTable (md+) */}
+      <Card className="hidden overflow-hidden md:block">
+        <CardHeader title="Log de eventos" description="Últimos 100 eventos do dashboard selecionado" />
+        <DataTable
+          columns={columns}
+          rows={rows}
+          minWidth={1080}
+          empty={
+            <EmptyState
+              icon={Activity}
+              title="Nenhum evento recebido"
+              description="Assim que a Hotmart ou outro checkout enviar um webhook, ele aparecerá aqui com o status do processamento."
+            />
+          }
+        />
+      </Card>
+    </>
   );
 }
 

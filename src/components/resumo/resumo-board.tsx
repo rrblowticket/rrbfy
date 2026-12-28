@@ -80,7 +80,7 @@ export function ResumoEditBanner() {
         <span>Você está editando esse dashboard para:</span>
         <span className="inline-flex items-center gap-1.5 font-semibold">
           <Monitor className="size-3.5" />
-          Desktop
+          <span className="hidden lg:inline">Desktop</span><span className="lg:hidden">Resumo</span>
         </span>
       </div>
 
@@ -594,7 +594,8 @@ export function ResumoBoard({ data }: { data: ResumoData }) {
   }
 
   const useDesktopCanvas =
-    containerWidth >= DESKTOP_BREAKPOINT || (isEditing && containerWidth > 0);
+    containerWidth >= DESKTOP_BREAKPOINT ||
+    (isEditing && containerWidth > 0 && typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches);
   const colWidth =
     containerWidth > 0
       ? (containerWidth - GAP * (COLS - 1)) / COLS
@@ -608,8 +609,17 @@ export function ResumoBoard({ data }: { data: ResumoData }) {
     Math.max(0, maxBottomRow - 1) * GAP +
     (isEditing ? 140 : 0);
 
+  const mobilePriority: ResumoWidgetId[] = ["net_revenue", "spend", "profit", "roas"];
+  const isWideMobileWidget = (id: ResumoWidgetId) => {
+    const category = WIDGET_MAP.get(id)?.category;
+    return category === "graficos" || category === "metas";
+  };
+  const mobileOrder = (id: ResumoWidgetId) => {
+    const priority = mobilePriority.indexOf(id);
+    return priority >= 0 ? priority : isWideMobileWidget(id) ? 5 : 4;
+  };
   const orderedForMobile = [...items].sort(
-    (a, b) => a.y - b.y || a.x - b.x,
+    (a, b) => mobileOrder(a.id) - mobileOrder(b.id) || a.y - b.y || a.x - b.x,
   );
 
   return (
@@ -751,17 +761,23 @@ export function ResumoBoard({ data }: { data: ResumoData }) {
           })}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div data-mobile-resumo-grid className="grid min-w-0 grid-cols-2 gap-2.5 sm:gap-3">
           {orderedForMobile.map((item) => {
-            const isTallOrChart = item.h > 1 || item.w >= 5;
+            const isTallOrChart = isWideMobileWidget(item.id);
             return (
               <div
                 key={item.id}
                 className={cn(
-                  isTallOrChart ? "min-h-[280px] sm:col-span-2" : "min-h-[104px]",
+                  "relative min-w-0",
+                  isTallOrChart ? (WIDGET_MAP.get(item.id)?.category === "metas" ? "col-span-2 min-h-[128px]" : "col-span-2 min-h-[240px]") : "min-h-[88px]",
                 )}
               >
                 {renderWidget(item.id)}
+                {isEditing && (
+                  <button type="button" aria-label="Remover métrica do painel" onClick={() => removeWidget(item.id)} className="absolute right-1 bottom-1 grid size-8 place-items-center rounded-lg border border-line bg-surface text-negative">
+                    <X className="size-4" />
+                  </button>
+                )}
               </div>
             );
           })}

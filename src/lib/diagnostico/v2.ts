@@ -1,3 +1,4 @@
+import { campaignIdFromProfile } from "./low-ticket";
 import {
   buildAdCompositeKey,
   consolidateAndMatchCheckouts,
@@ -542,7 +543,7 @@ export function evaluateDiagnosticV2(params: {
     input.selectedRoundId,
     input.dashboardId,
   );
-  const effectiveCpaTarget = activeRound?.cpaTarget ?? economics.cpaTarget;
+  const effectiveCpaTarget = profile.benchmarks.lowTicket ? (economics.cpaTarget === null ? null : Math.min(economics.cpaTarget, activeRound?.cpaTarget ?? Infinity)) : activeRound?.cpaTarget ?? economics.cpaTarget;
   const effectiveAdLimit = activeRound?.adSpendLimit ?? economics.adTestLimitEffective;
 
   // Separate ad-level rows vs campaign-only rows (never invent/prorate campaign rows into ads)
@@ -1399,10 +1400,12 @@ export function evaluateDiagnosticV2(params: {
   // Equal-duration historical period comparison (for Tab 2 Histórico)
   let periodComparison: PeriodComparisonSummary | null = null;
   if (input.previousPeriodMetaRows) {
+    const scope = campaignIdFromProfile(profile);
+    const previousRows = input.previousPeriodMetaRows.filter(r => !scope || r.campaignId === scope);
     const prevSpend = fromCents(
-      input.previousPeriodMetaRows.reduce((a, r) => a + toCents(r.spend), 0),
+      previousRows.reduce((a, r) => a + toCents(r.spend), 0),
     );
-    const prevVisits = input.previousPeriodMetaRows.reduce(
+    const prevVisits = previousRows.reduce(
       (a, r) => a + Math.round(Number(r.landingPageViews || 0)),
       0,
     );
@@ -1412,7 +1415,7 @@ export function evaluateDiagnosticV2(params: {
       input.previousPeriodMetaRows,
       profile.attributionWindowDays,
       orgId,
-    ).filter((c) => c.status === "approved");
+    ).filter((c) => c.status === "approved" && (!scope || (c.attributionState === "matched_entity" && c.matchedCampaignId === scope)));
     const prevMatched = prevCheckouts.filter((c) => c.attributionState === "matched_entity");
     const prevPurchases = inferredCommercialHealthy
       ? attributionView === "fallback_commercial"
@@ -2924,7 +2927,7 @@ function buildTopVerdictV2(p: {
       observed: cr.decision.observedValues.join(" · "),
       reference:
         p.cpaTarget !== null
-          ? `Meta CPA ${fmtBrl(p.cpaTarget)} | Custo/visita ref. ${fmtBrl(1.5)}`
+          ? `Meta CPA ${fmtBrl(p.cpaTarget)} | Custo/visita ref. ${fmtBrl(resolveV2References(p.profile).costPerVisitHigh)}`
           : "Defina a meta de custo por compra para completar a triagem",
       hypothesis: cr.decision.explanation,
       whereToChange: cr.decision.whereToChange,
@@ -2971,3 +2974,4 @@ function buildTopVerdictV2(p: {
     requiredConversionText: reqTotals.explanation,
   };
 }
+

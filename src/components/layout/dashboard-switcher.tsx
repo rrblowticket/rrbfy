@@ -26,25 +26,25 @@ export function DashboardSwitcher() {
   }
 
   return (
-    <div ref={ref} className="relative min-w-0">
+    <div ref={ref} className="relative min-w-0 flex-1 lg:flex-initial">
       <button
         type="button"
         id="dashboard-switcher"
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="flex h-9 max-w-full min-w-0 items-center gap-2 rounded-lg border border-line bg-elevated px-3 text-sm transition-colors hover:border-[#36414f]"
+        className="flex h-11 w-full max-w-full min-w-0 items-center gap-1.5 rounded-lg border border-line bg-elevated px-2 text-xs lg:h-9 lg:w-auto lg:gap-2 lg:px-3 lg:text-sm transition-colors hover:border-[#36414f]"
       >
-        <LayoutDashboard className="size-4 shrink-0 text-primary" />
-        <span className="hidden text-muted sm:inline">Dashboard -</span>
-        <span className="truncate font-medium text-fg">
+        <LayoutDashboard className="hidden size-4 shrink-0 text-primary min-[390px]:block" />
+        <span className="hidden text-muted lg:inline">Dashboard -</span>
+        <span className="min-w-0 flex-1 truncate font-medium text-fg">
           {loading ? "Carregando…" : (current?.name ?? "Principal")}
         </span>
         <ChevronsUpDown className="size-3.5 shrink-0 text-muted" />
       </button>
 
       {open && (
-        <div className="absolute left-0 top-11 z-50 w-72 animate-pop-in overflow-hidden rounded-xl border border-line bg-surface shadow-2xl shadow-black/50">
+        <div className="fixed inset-x-3 top-[4rem] z-50 lg:absolute lg:inset-x-auto lg:top-11 lg:left-0 lg:w-72 animate-pop-in overflow-hidden rounded-xl border border-line bg-surface shadow-2xl shadow-black/50">
           <div className="flex items-center justify-between px-3 pt-3 pb-2">
             <p className="text-[11px] font-semibold tracking-wide text-muted uppercase">
               Dashboards
