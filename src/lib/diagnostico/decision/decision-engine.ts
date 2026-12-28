@@ -9,6 +9,7 @@ import { resolveDecisionSettings, type DecisionSettings } from "./decision-confi
 import { identifyBottlenecks, type BottleneckFinding } from "./bottlenecks";
 import {
   buildBudgetSuggestion,
+  isSupportedIsoCurrency,
   type BudgetSuggestionResult,
   type DecisionBudgetInput,
 } from "./budget-suggestion";
@@ -28,6 +29,7 @@ export type DecisionCode =
   | "DADOS INSUFICIENTES";
 
 export type DecisionConfidence = "alta" | "media" | "baixa";
+export type CooldownStatus = "unknown" | "active" | "satisfied";
 
 export type DecisionMetricEvidence = {
   label: string;
@@ -49,6 +51,8 @@ export type DecisionResult = {
   secondaryBottlenecks: BottleneckFinding[];
   budgetSuggestion: BudgetSuggestionResult;
   temporalComparison: TemporalComparisonResult;
+  cooldownStatus: CooldownStatus;
+  cooldownReason: string;
   dataOrigin: string;
   periodLabel: string;
   limitations: string[];
@@ -80,21 +84,66 @@ function fmtMult(v: number | null): string {
   return `${v.toFixed(2).replace(".", ",")}x`;
 }
 
+function evaluateCooldown(params: {
+  cooldownHistoryConfirmed?: boolean;
+  lastBudgetChangeAt?: string | null;
+  cooldownHours: number;
+  nowMs: number;
+}): { status: CooldownStatus; active: boolean; reason: string } {
+  if (params.cooldownHistoryConfirmed !== true) {
+    return {
+      status: "unknown",
+      active: false,
+      reason:
+        "Histórico de alterações de orçamento não confirmado; não é possível garantir que o intervalo mínimo foi cumprido.",
+    };
+  }
+  if (!params.lastBudgetChangeAt) {
+    return {
+      status: "satisfied",
+      active: false,
+      reason: `Nenhuma alteração recente registrada nos últimos ${params.cooldownHours}h.`,
+    };
+  }
+  const changedMs = Date.parse(params.lastBudgetChangeAt);
+  if (!Number.isFinite(changedMs)) {
+    return {
+      status: "unknown",
+      active: false,
+      reason: "Data da última alteração de orçamento inválida; intervalo mínimo não confirmado.",
+    };
+  }
+  const elapsedHours = (params.nowMs - changedMs) / 3_600_000;
+  if (elapsedHours < 0) {
+    return {
+      status: "unknown",
+      active: false,
+      reason: "Data da última alteração está no futuro; intervalo mínimo não confirmado.",
+    };
+  }
+  if (elapsedHours < params.cooldownHours) {
+    const remaining = Math.ceil(params.cooldownHours - elapsedHours);
+    return {
+      status: "active",
+      active: true,
+      reason: `Última alteração há ${Math.floor(elapsedHours)}h. Aguarde aproximadamente ${remaining}h para cumprir o intervalo de ${params.cooldownHours}h.`,
+    };
+  }
+  return {
+    status: "satisfied",
+    active: false,
+    reason: `Intervalo mínimo cumprido (última alteração há ${Math.floor(elapsedHours)}h ≥ ${params.cooldownHours}h).`,
+  };
+}
+
 /**
  * Deterministic priority-ordered Decision Engine for Low Ticket campaigns.
  * NO generative AI, NO paid APIs, NO automatic Meta mutations.
- *
- * Priority order:
- * 1. DADOS INSUFICIENTES (missing config, broken attribution, duplicate level, unknown currency)
- * 2. CONSIDERAR PAUSA (unviable economics, spend >= noSaleSpendLimit with 0 confirmed sales, or sustained loss)
- * 3. AGUARDAR DADOS (partial day, insufficient sample or delivery days)
- * 4. OTIMIZAR (critical/attention bottleneck in creative/traffic, page, or checkout)
- * 5. ESCALAR (all viability, sample, consistency, and data-quality criteria satisfied)
- * 6. MANTER (satisfactory performance without full evidence to justify scaling)
  */
 export function evaluateCampaignDecision(input: {
   campaignLinkedToOffer: boolean;
   level: "campaign" | "adset" | "ad";
+  objectId?: string | null;
   analysis: CampaignIntelligence | null;
   summary: AggregatedMetrics;
   profile: ProductFinancialProfileInput;
@@ -102,12 +151,15 @@ export function evaluateCampaignDecision(input: {
   commercialConfirmed: boolean;
   historicalGap: boolean;
   duplicateLevel?: boolean;
+  mediaCurrencies?: string[];
   deliveryDays: number;
   partialDay: boolean;
   periodKey?: TemporalPeriodKey;
   periodLabel?: string;
   timezone?: string;
   updatedAt?: string | null;
+  nowIso?: string | null;
+  cooldownHistoryConfirmed?: boolean;
   lastBudgetChangeAt?: string | null;
   previousSnapshot?: PeriodMetricsSnapshot | null;
   budget?: DecisionBudgetInput | null;
@@ -130,6 +182,17 @@ export function evaluateCampaignDecision(input: {
   const refundsCount = input.refundsCount ?? 0;
   const chargebacksCount = input.chargebacksCount ?? 0;
 
+  const nowMs =
+    input.nowIso && Number.isFinite(Date.parse(input.nowIso))
+      ? Date.parse(input.nowIso)
+      : Date.now();
+  const cooldown = evaluateCooldown({
+    cooldownHistoryConfirmed: input.cooldownHistoryConfirmed,
+    lastBudgetChangeAt: input.lastBudgetChangeAt,
+    cooldownHours: settings.budgetChangeCooldownHours,
+    nowMs,
+  });
+
   const effectiveMaxCpa =
     settings.maxTolerableCpa !== null
       ? e.cpaTarget !== null
@@ -144,13 +207,30 @@ export function evaluateCampaignDecision(input: {
       ? "Meta Ads (mídia) + RRBfy (vendas aprovadas via UTM exata)"
       : "Meta Ads (mídia) · atribuição comercial parcial/não confirmada";
 
+  const normalizedMediaCurrencies = Array.from(
+    new Set(
+      (input.mediaCurrencies ?? [])
+        .map((c) => (typeof c === "string" ? c.trim().toUpperCase() : ""))
+        .filter(Boolean),
+    ),
+  );
+  const singleMediaCurrency =
+    normalizedMediaCurrencies.length === 1 ? normalizedMediaCurrencies[0] : null;
+  const expectedBudgetCurrency =
+    normalizedMediaCurrencies.length === 1
+      ? isSupportedIsoCurrency(normalizedMediaCurrencies[0])
+      : null;
+
   const temporalComparison = buildTemporalComparison({
     periodKey: input.periodKey,
+    comparisonWindowDays: settings.comparisonWindowDays,
     current: {
       label: periodLabel,
       days: Math.max(1, input.deliveryDays),
       isComplete: !input.partialDay,
       timezone,
+      objectId: input.objectId ?? input.budget?.objectId ?? null,
+      currency: expectedBudgetCurrency ?? input.budget?.currency ?? null,
       updatedAt: input.updatedAt ?? null,
       spend: s.spend,
       purchases,
@@ -166,6 +246,9 @@ export function evaluateCampaignDecision(input: {
   if (input.partialDay) limitations.push("Dia em andamento: resultados podem mudar após fechamento.");
   if (temporalComparison.attributionLagWarning) {
     limitations.push(temporalComparison.attributionLagWarning);
+  }
+  if (cooldown.status === "unknown") {
+    limitations.push(cooldown.reason);
   }
   if (input.analysis?.warnings?.length) {
     limitations.push(...input.analysis.warnings);
@@ -269,10 +352,13 @@ export function evaluateCampaignDecision(input: {
       budget: input.budget,
       action: budgetAction,
       adjustmentPct: budgetPct,
-      cooldownActive: false,
+      expectedCurrency: expectedBudgetCurrency,
+      cooldownActive: cooldown.active,
       cooldownHours: settings.budgetChangeCooldownHours,
     }),
     temporalComparison,
+    cooldownStatus: cooldown.status,
+    cooldownReason: cooldown.reason,
     dataOrigin,
     periodLabel,
     limitations: Array.from(new Set(limitations)),
@@ -306,10 +392,21 @@ export function evaluateCampaignDecision(input: {
     );
   }
 
-  const hasCurrencyMismatch =
-    Boolean(input.budget?.currency) &&
-    !/^[A-Z]{3}$/i.test(String(input.budget?.currency ?? "").trim());
-  if (hasCurrencyMismatch) {
+  if (normalizedMediaCurrencies.length > 1) {
+    return makeResult(
+      "DADOS INSUFICIENTES",
+      "baixa",
+      `Foram detectadas múltiplas moedas no recorte (${normalizedMediaCurrencies.join(", ")}).`,
+      "1. Validação da moeda",
+      "Não é seguro calcular métricas financeiras ou recomendações misturando moedas diferentes sem conversão válida.",
+      "Filtre uma única conta de anúncios / moeda por vez.",
+      ["Após isolar o recorte em uma única moeda oficial."],
+      "none",
+    );
+  }
+
+  const budgetCur = input.budget?.currency;
+  if (budgetCur && !isSupportedIsoCurrency(budgetCur)) {
     return makeResult(
       "DADOS INSUFICIENTES",
       "baixa",
@@ -318,6 +415,25 @@ export function evaluateCampaignDecision(input: {
       "Sem confirmação da moeda oficial da conta, comparações monetárias e sugestões de orçamento ficam bloqueadas.",
       "Consulte e sincronize os metadados da conta de anúncios na Meta antes de decidir.",
       ["Após confirmar a moeda oficial da conta."],
+      "none",
+    );
+  }
+
+  if (
+    singleMediaCurrency &&
+    budgetCur &&
+    isSupportedIsoCurrency(budgetCur) &&
+    isSupportedIsoCurrency(singleMediaCurrency) &&
+    singleMediaCurrency !== budgetCur.trim().toUpperCase()
+  ) {
+    return makeResult(
+      "DADOS INSUFICIENTES",
+      "baixa",
+      `Moeda da mídia (${singleMediaCurrency}) diverge da moeda oficial do orçamento (${budgetCur}).`,
+      "1. Compatibilidade de moedas",
+      "Recomendações financeiras ficam bloqueadas quando os dados de mídia e o orçamento usam moedas incompatíveis.",
+      "Sincronize os metadados da conta para alinhar a moeda.",
+      ["Após alinhar a moeda da conta e dos dados de mídia."],
       "none",
     );
   }
@@ -335,12 +451,17 @@ export function evaluateCampaignDecision(input: {
     );
   }
 
-  // ── 2. CONSIDERAR PAUSA ───────────────────────────────────────────────────
-  if (e.isUnviable) {
+  // ── 2. CONSIDERAR PAUSA (separa inviabilidade estrutural de prejuízo observado) ─
+  const netBeforeAdsIsNegativeOrZero =
+    e.cpaBreakEven === null || e.cpaBreakEven <= 0;
+  const isObservedOperationalLoss =
+    estimatedProfit !== null && estimatedProfit < 0 && purchases > 0;
+
+  if (e.isUnviable && netBeforeAdsIsNegativeOrZero) {
     return makeResult(
       "CONSIDERAR PAUSA",
       "alta",
-      "Inviabilidade comprovada matematicamente pela relação entre receita e custos configurados.",
+      "Inviabilidade estrutural: custos e taxas superam ou igualam a receita líquida por venda antes mesmo da mídia.",
       "2. Inviabilidade financeira estrutural",
       e.unviableReason ||
         "Os custos e taxas configurados superam ou igualam a receita média por venda. Mesmo com tráfego barato, a operação não gera lucro.",
@@ -348,6 +469,20 @@ export function evaluateCampaignDecision(input: {
       ["Somente após ajustar a estrutura financeira e confirmar CPA de equilíbrio positivo."],
       "decrease",
       settings.reduceDecreasePct,
+    );
+  }
+
+  // Target margin unviable ONLY in config (while net before ads is positive) — do NOT confuse with observed operational loss!
+  if (e.isUnviable && !isObservedOperationalLoss) {
+    return makeResult(
+      "OTIMIZAR",
+      "media",
+      "A receita líquida é positiva, porém a margem desejada configurada não deixa espaço suficiente para mídia.",
+      "2. Meta de margem inviável (sem prejuízo observado confirmado)",
+      "A configuração da meta de margem está incompatível com os custos informados. Isso não comprova prejuízo operacional real — revise a meta de margem ou os custos.",
+      "Ajuste a margem desejada, revise custos ou aumente o ticket médio antes de pausar ou escalar.",
+      ["Após recalibrar a configuração financeira e confirmar CPA alvo positivo."],
+      "hold",
     );
   }
 
@@ -390,8 +525,8 @@ export function evaluateCampaignDecision(input: {
     return makeResult(
       "CONSIDERAR PAUSA",
       "media",
-      `CPA (${fmtBrl(cpa)}) está acima do ponto de equilíbrio (${fmtBrl(e.cpaBreakEven)}) e ROAS (${fmtMult(roasNet)}) abaixo do equilíbrio (${fmtMult(e.roasBreakEven)}) com amostra mínima atingida.`,
-      "2. Prejuízo confirmado com amostra",
+      `Prejuízo operacional observado: CPA (${fmtBrl(cpa)}) acima do equilíbrio (${fmtBrl(e.cpaBreakEven)}) e ROAS (${fmtMult(roasNet)}) abaixo do equilíbrio (${fmtMult(e.roasBreakEven)}).`,
+      "2. Prejuízo operacional confirmado com amostra",
       `A campanha está operando em prejuízo financeiro comprovado após ${input.deliveryDays} dias e ${purchases} compras aprovadas.`,
       "Considere pausar ou reduzir verba imediatamente enquanto investiga o principal gargalo apontado.",
       ["Reavaliar após correção do gargalo e nova rodada controlada de testes."],
@@ -450,7 +585,7 @@ export function evaluateCampaignDecision(input: {
     );
   }
 
-  // ── 5. ESCALAR ────────────────────────────────────────────────────────────
+  // ── 5. ESCALAR (com verificação de consistência temporal e cooldown!) ─────
   const cpaOk =
     cpa !== null && effectiveMaxCpa !== null && cpa <= effectiveMaxCpa;
   const roasOk =
@@ -467,11 +602,50 @@ export function evaluateCampaignDecision(input: {
   const noHeavyRefunds =
     purchases === 0 || (refundsCount + chargebacksCount) / purchases < 0.15;
 
+  const cpaDelta = temporalComparison.comparable
+    ? temporalComparison.deltas.find((d) => d.metric === "CPA")?.pctDiff ?? null
+    : null;
+  const roasDelta = temporalComparison.comparable
+    ? temporalComparison.deltas.find((d) => d.metric === "ROAS líquido")?.pctDiff ?? null
+    : null;
+  const temporalDeteriorating =
+    (cpaDelta !== null && cpaDelta > 25) || (roasDelta !== null && roasDelta < -25);
+
   if (cpaOk && roasOk && marginOk && volumeScaleOk && noHeavyRefunds) {
+    if (cooldown.active) {
+      return makeResult(
+        "MANTER",
+        "media",
+        "Indicadores permitem escala, porém o intervalo mínimo entre alterações de orçamento ainda não foi cumprido.",
+        "5. Bloqueio de escala por cooldown",
+        `Os resultados estão saudáveis, mas houve alteração recente de orçamento. ${cooldown.reason}`,
+        "Mantenha o orçamento atual até encerrar o intervalo recomendado antes de escalar.",
+        [cooldown.reason],
+        "hold",
+      );
+    }
+
+    if (temporalDeteriorating) {
+      return makeResult(
+        "MANTER",
+        "media",
+        "Médias agregadas dentro da meta, mas a comparação temporal indica deterioração recente de CPA ou ROAS.",
+        "5. Bloqueio de escala por inconsistência temporal",
+        `Embora os números agregados estejam positivos, houve piora recente frente ao período anterior (CPA ${cpaDelta !== null ? `+${cpaDelta}%` : "—"}, ROAS ${roasDelta !== null ? `${roasDelta}%` : "—"}).`,
+        "Mantenha o orçamento atual e confirme estabilização na próxima janela antes de escalar.",
+        ["Confirmar estabilidade de CPA e ROAS na próxima janela comparativa."],
+        "hold",
+      );
+    }
+
     return makeResult(
       "ESCALAR",
-      "alta",
-      `Amostra atingida (${purchases} vendas em ${input.deliveryDays} dias), CPA (${fmtBrl(cpa)}) dentro da meta financeira (${fmtBrl(effectiveMaxCpa)}), ROAS líquido (${fmtMult(roasNet)}) ≥ ${fmtMult(settings.minRoas)} e margem (${fmtPct(marginPct)}) ≥ ${fmtPct(settings.minProfitMarginPct)}.`,
+      temporalComparison.comparable && cooldown.status === "satisfied" ? "alta" : "media",
+      `Amostra atingida (${purchases} vendas em ${input.deliveryDays} dias), CPA (${fmtBrl(cpa)}) dentro da meta (${fmtBrl(effectiveMaxCpa)}), ROAS líquido (${fmtMult(roasNet)}) ≥ ${fmtMult(settings.minRoas)} e margem (${fmtPct(marginPct)}) ≥ ${fmtPct(settings.minProfitMarginPct)}.${
+        cooldown.status === "unknown"
+          ? " Confiança limitada: histórico de alterações de orçamento não confirmado."
+          : ""
+      }`,
       "5. Critérios combinados de escala",
       "A campanha apresenta viabilidade financeira comprovada, volume suficiente e ausência de gargalos críticos ou problemas de atribuição.",
       `Considere um aumento gradual de orçamento (${settings.scaleIncreasePct}%) apenas no nível responsável (CBO ou ABO), respeitando o intervalo de ${settings.budgetChangeCooldownHours}h.`,

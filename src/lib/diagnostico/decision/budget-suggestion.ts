@@ -1,6 +1,7 @@
 import {
   computeBudgetDiff,
   formatMoneyForCurrency,
+  getCurrencyFactor,
   resolveMetaBudgetOwnership,
   type MetaBudgetPeriod,
   type MetaBudgetStrategy,
@@ -44,61 +45,92 @@ export type BudgetSuggestionResult = {
   reason: string;
 };
 
-const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
+const KNOWN_REAL_CURRENCIES = new Set<string>([
+  "BRL", "USD", "EUR", "GBP", "CAD", "AUD", "NZD", "CHF", "JPY", "KRW",
+  "MXN", "ARS", "CLP", "COP", "PEN", "UYU", "PYG", "BOB", "CRC", "DOP",
+  "GTQ", "HNL", "NIO", "PAB", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF",
+  "RON", "TRY", "ZAR", "INR", "IDR", "MYR", "PHP", "SGD", "THB", "VND",
+  "HKD", "TWD", "CNY", "AED", "SAR", "ILS", "NGN", "KES", "EGP",
+]);
+
+export function isSupportedIsoCurrency(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const code = raw.trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(code)) return null;
+  if (!KNOWN_REAL_CURRENCIES.has(code)) return null;
+  try {
+    // Double-check runtime Intl support
+    const fmt = new Intl.NumberFormat("pt-BR", { style: "currency", currency: code });
+    if (fmt.resolvedOptions().currency !== code) return null;
+    return code;
+  } catch {
+    return null;
+  }
+}
+
+function roundToCurrencyUnit(value: number, currency: string): number {
+  const factor = getCurrencyFactor(currency);
+  return Math.round(value * factor) / factor;
+}
 
 /**
  * Reuses `resolveMetaBudgetOwnership` from RRBfy Mobile to suggest
- * safe, read-only budget adjustments without EVER mutating Meta Graph API
- * or confusing lifetime vs daily budgets or missing currency.
+ * safe, read-only budget adjustments without EVER mutating Meta Graph API,
+ * confusing lifetime vs daily budgets, mixing currencies, inventing minimum
+ * budgets, or allowing rounding to reverse an increase/decrease action.
  */
 export function buildBudgetSuggestion(input: {
   budget: DecisionBudgetInput | null | undefined;
   action: "increase" | "decrease" | "hold" | "none";
   adjustmentPct: number;
+  expectedCurrency?: string | null;
   cooldownActive?: boolean;
   cooldownHours?: number;
 }): BudgetSuggestionResult {
+  const unavailable = (
+    reason: string,
+    partial?: Partial<BudgetSuggestionResult>,
+  ): BudgetSuggestionResult => ({
+    available: false,
+    strategy: "unknown",
+    budgetPeriod: null,
+    currency: null,
+    targetLevel: null,
+    targetObjectId: null,
+    targetObjectName: null,
+    currentBudgetMajor: null,
+    suggestedBudgetMajor: null,
+    absDiff: null,
+    pctDiff: null,
+    formattedCurrent: "—",
+    formattedSuggested: "—",
+    formattedDiff: "—",
+    reason,
+    ...partial,
+  });
+
   const b = input.budget;
   if (!b) {
-    return {
-      available: false,
-      strategy: "unknown",
-      budgetPeriod: null,
-      currency: null,
-      targetLevel: null,
-      targetObjectId: null,
-      targetObjectName: null,
-      currentBudgetMajor: null,
-      suggestedBudgetMajor: null,
-      absDiff: null,
-      pctDiff: null,
-      formattedCurrent: "—",
-      formattedSuggested: "—",
-      formattedDiff: "—",
-      reason: "Orçamento real não informado para este objeto; sugestão monetária indisponível.",
-    };
+    return unavailable(
+      "Orçamento real não informado para este objeto; sugestão monetária indisponível.",
+    );
   }
 
-  const rawCur = typeof b.currency === "string" ? b.currency.trim().toUpperCase() : "";
-  if (!ISO_CURRENCY_RE.test(rawCur)) {
-    return {
-      available: false,
-      strategy: "unknown",
-      budgetPeriod: null,
-      currency: null,
-      targetLevel: null,
-      targetObjectId: null,
-      targetObjectName: null,
-      currentBudgetMajor: null,
-      suggestedBudgetMajor: null,
-      absDiff: null,
-      pctDiff: null,
-      formattedCurrent: "—",
-      formattedSuggested: "—",
-      formattedDiff: "—",
-      reason:
-        "Moeda oficial da conta desconhecida ou ausente. Não calculamos sugestão monetária sem moeda confirmada.",
-    };
+  const verifiedCurrency = isSupportedIsoCurrency(b.currency);
+  if (!verifiedCurrency) {
+    return unavailable(
+      "Moeda oficial da conta desconhecida ou inválida. Não calculamos sugestão monetária sem moeda ISO válida confirmada.",
+    );
+  }
+
+  if (input.expectedCurrency) {
+    const exp = isSupportedIsoCurrency(input.expectedCurrency);
+    if (!exp || exp !== verifiedCurrency) {
+      return unavailable(
+        `Moedas incompatíveis (${verifiedCurrency} vs. ${input.expectedCurrency}). Não misturamos moedas sem conversão válida.`,
+        { currency: verifiedCurrency },
+      );
+    }
   }
 
   const inspected = resolveMetaBudgetOwnership({
@@ -106,7 +138,7 @@ export function buildBudgetSuggestion(input: {
     objectId: b.objectId,
     objectName: b.objectName,
     accountId: b.accountId,
-    currency: rawCur,
+    currency: verifiedCurrency,
     configuredStatus: b.configuredStatus,
     effectiveStatus: b.effectiveStatus,
     dailyBudget: b.dailyBudgetMinor ?? null,
@@ -122,28 +154,12 @@ export function buildBudgetSuggestion(input: {
   });
 
   if (inspected.strategy === "unknown") {
-    return {
-      available: false,
-      strategy: "unknown",
-      budgetPeriod: null,
-      currency: rawCur,
-      targetLevel: null,
-      targetObjectId: null,
-      targetObjectName: null,
-      currentBudgetMajor: null,
-      suggestedBudgetMajor: null,
-      absDiff: null,
-      pctDiff: null,
-      formattedCurrent: "—",
-      formattedSuggested: "—",
-      formattedDiff: "—",
-      reason:
-        inspected.reason ||
-        "Estratégia de orçamento (CBO/ABO) não identificada com segurança.",
-    };
+    return unavailable(
+      inspected.reason || "Estratégia de orçamento (CBO/ABO) não identificada com segurança.",
+      { currency: verifiedCurrency },
+    );
   }
 
-  // Resolve exact owner target (campaign for CBO, adset for ABO)
   const targetLevel: "campaign" | "adset" | null =
     inspected.strategy === "CBO"
       ? "campaign"
@@ -153,9 +169,9 @@ export function buildBudgetSuggestion(input: {
 
   const currentMajor =
     inspected.editable && inspected.currentBudgetMajor !== null
-      ? inspected.currentBudgetMajor
-      : inspected.strategy === "CBO" && inspected.parentBudgetMajor
-        ? inspected.parentBudgetMajor
+      ? roundToCurrencyUnit(inspected.currentBudgetMajor, verifiedCurrency)
+      : inspected.strategy === "CBO" && inspected.parentBudgetMajor !== null
+        ? roundToCurrencyUnit(inspected.parentBudgetMajor ?? 0, verifiedCurrency)
         : null;
 
   const period: MetaBudgetPeriod | null =
@@ -175,48 +191,36 @@ export function buildBudgetSuggestion(input: {
       ? (inspected.parentCampaignName ?? "Campanha superior")
       : b.objectName;
 
-  if (currentMajor === null || period === null || targetLevel === null) {
-    return {
-      available: false,
-      strategy: inspected.strategy,
-      budgetPeriod: period,
-      currency: rawCur,
-      targetLevel,
-      targetObjectId,
-      targetObjectName,
-      currentBudgetMajor: null,
-      suggestedBudgetMajor: null,
-      absDiff: null,
-      pctDiff: null,
-      formattedCurrent: "—",
-      formattedSuggested: "—",
-      formattedDiff: "—",
-      reason:
-        inspected.reason ||
+  if (currentMajor === null || currentMajor <= 0 || period === null || targetLevel === null) {
+    return unavailable(
+      inspected.reason ||
         "Orçamento gerenciado em outro nível hierárquico; ajuste diretamente no nível responsável.",
-    };
+      {
+        strategy: inspected.strategy,
+        budgetPeriod: period,
+        currency: verifiedCurrency,
+        targetLevel,
+        targetObjectId,
+        targetObjectName,
+      },
+    );
   }
 
-  // Never compute daily-style percentage scaling blindly on lifetime budgets!
   if (period === "lifetime") {
-    return {
-      available: false,
-      strategy: inspected.strategy,
-      budgetPeriod: "lifetime",
-      currency: rawCur,
-      targetLevel,
-      targetObjectId,
-      targetObjectName,
-      currentBudgetMajor: currentMajor,
-      suggestedBudgetMajor: null,
-      absDiff: null,
-      pctDiff: null,
-      formattedCurrent: formatMoneyForCurrency(currentMajor, rawCur),
-      formattedSuggested: "Revisão manual",
-      formattedDiff: "—",
-      reason:
-        "Orçamento vitalício detectado. Não aplicamos aumento/redução percentual automática de orçamento diário sobre verba vitalícia — revise o saldo e a data de término manualmente.",
-    };
+    return unavailable(
+      "Orçamento vitalício detectado. Não aplicamos aumento/redução percentual de orçamento diário sobre verba vitalícia — revise o saldo e a data de término manualmente.",
+      {
+        strategy: inspected.strategy,
+        budgetPeriod: "lifetime",
+        currency: verifiedCurrency,
+        targetLevel,
+        targetObjectId,
+        targetObjectName,
+        currentBudgetMajor: currentMajor,
+        formattedCurrent: formatMoneyForCurrency(currentMajor, verifiedCurrency),
+        formattedSuggested: "Revisão manual",
+      },
+    );
   }
 
   if (input.cooldownActive && (input.action === "increase" || input.action === "decrease")) {
@@ -224,7 +228,7 @@ export function buildBudgetSuggestion(input: {
       available: true,
       strategy: inspected.strategy,
       budgetPeriod: "daily",
-      currency: rawCur,
+      currency: verifiedCurrency,
       targetLevel,
       targetObjectId,
       targetObjectName,
@@ -232,9 +236,9 @@ export function buildBudgetSuggestion(input: {
       suggestedBudgetMajor: currentMajor,
       absDiff: 0,
       pctDiff: 0,
-      formattedCurrent: formatMoneyForCurrency(currentMajor, rawCur),
-      formattedSuggested: formatMoneyForCurrency(currentMajor, rawCur),
-      formattedDiff: formatMoneyForCurrency(0, rawCur),
+      formattedCurrent: formatMoneyForCurrency(currentMajor, verifiedCurrency),
+      formattedSuggested: formatMoneyForCurrency(currentMajor, verifiedCurrency),
+      formattedDiff: formatMoneyForCurrency(0, verifiedCurrency),
       reason: `Intervalo mínimo recomendado entre alterações (${input.cooldownHours ?? 48}h) ainda em andamento. Aguarde antes de alterar novamente.`,
     };
   }
@@ -244,7 +248,7 @@ export function buildBudgetSuggestion(input: {
       available: true,
       strategy: inspected.strategy,
       budgetPeriod: "daily",
-      currency: rawCur,
+      currency: verifiedCurrency,
       targetLevel,
       targetObjectId,
       targetObjectName,
@@ -252,19 +256,57 @@ export function buildBudgetSuggestion(input: {
       suggestedBudgetMajor: currentMajor,
       absDiff: 0,
       pctDiff: 0,
-      formattedCurrent: formatMoneyForCurrency(currentMajor, rawCur),
-      formattedSuggested: formatMoneyForCurrency(currentMajor, rawCur),
-      formattedDiff: formatMoneyForCurrency(0, rawCur),
+      formattedCurrent: formatMoneyForCurrency(currentMajor, verifiedCurrency),
+      formattedSuggested: formatMoneyForCurrency(currentMajor, verifiedCurrency),
+      formattedDiff: formatMoneyForCurrency(0, verifiedCurrency),
       reason: `Manter orçamento diário atual (${inspected.strategy}) até nova janela de avaliação.`,
     };
   }
 
-  const pct = Math.max(0, Math.min(100, input.adjustmentPct));
+  const pct = Number.isFinite(input.adjustmentPct)
+    ? Math.max(0, Math.min(100, input.adjustmentPct))
+    : 0;
+  if (pct <= 0) {
+    return unavailable("Percentual de ajuste inválido para sugestão de orçamento.", {
+      strategy: inspected.strategy,
+      budgetPeriod: "daily",
+      currency: verifiedCurrency,
+      targetLevel,
+      targetObjectId,
+      targetObjectName,
+      currentBudgetMajor: currentMajor,
+      formattedCurrent: formatMoneyForCurrency(currentMajor, verifiedCurrency),
+    });
+  }
+
+  // Exact percentage math rounded to the currency's real minor unit — NO invented R$ 1,00 floor!
   const rawNext =
     input.action === "increase"
       ? currentMajor * (1 + pct / 100)
-      : Math.max(1, currentMajor * (1 - pct / 100));
-  const suggestedMajor = Math.round(rawNext * 100) / 100;
+      : currentMajor * (1 - pct / 100);
+  const suggestedMajor = roundToCurrencyUnit(rawNext, verifiedCurrency);
+
+  // Guard: rounding must NEVER contradict or erase the requested direction!
+  if (
+    suggestedMajor <= 0 ||
+    (input.action === "decrease" && suggestedMajor >= currentMajor) ||
+    (input.action === "increase" && suggestedMajor <= currentMajor)
+  ) {
+    return unavailable(
+      `O ajuste de ${pct}% sobre ${formatMoneyForCurrency(currentMajor, verifiedCurrency)} não produz um valor válido e consistente na menor unidade da moeda (${verifiedCurrency}).`,
+      {
+        strategy: inspected.strategy,
+        budgetPeriod: "daily",
+        currency: verifiedCurrency,
+        targetLevel,
+        targetObjectId,
+        targetObjectName,
+        currentBudgetMajor: currentMajor,
+        formattedCurrent: formatMoneyForCurrency(currentMajor, verifiedCurrency),
+      },
+    );
+  }
+
   const diff = computeBudgetDiff(currentMajor, suggestedMajor);
   const sign = diff.absDiff > 0 ? "+" : "";
   const pctLabel =
@@ -274,7 +316,7 @@ export function buildBudgetSuggestion(input: {
     available: true,
     strategy: inspected.strategy,
     budgetPeriod: "daily",
-    currency: rawCur,
+    currency: verifiedCurrency,
     targetLevel,
     targetObjectId,
     targetObjectName,
@@ -282,9 +324,9 @@ export function buildBudgetSuggestion(input: {
     suggestedBudgetMajor: suggestedMajor,
     absDiff: diff.absDiff,
     pctDiff: diff.pctDiff,
-    formattedCurrent: formatMoneyForCurrency(currentMajor, rawCur),
-    formattedSuggested: formatMoneyForCurrency(suggestedMajor, rawCur),
-    formattedDiff: `${sign}${formatMoneyForCurrency(diff.absDiff, rawCur)}${pctLabel}`,
+    formattedCurrent: formatMoneyForCurrency(currentMajor, verifiedCurrency),
+    formattedSuggested: formatMoneyForCurrency(suggestedMajor, verifiedCurrency),
+    formattedDiff: `${sign}${formatMoneyForCurrency(diff.absDiff, verifiedCurrency)}${pctLabel}`,
     reason: `Sugestão apenas consultiva no nível de ${targetLevel === "campaign" ? "campanha (CBO)" : "conjunto (ABO)"} — nenhuma alteração é executada automaticamente na Meta.`,
   };
 }

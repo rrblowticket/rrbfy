@@ -187,6 +187,18 @@ export function DiagnosticoDecisionCard({
               <p className="mt-1">
                 <strong className="text-fg">Origem dos dados:</strong> {decision.dataOrigin}
               </p>
+              <p className="mt-1">
+                <strong className="text-fg">Intervalo entre ajustes (cooldown):</strong>{" "}
+                <span className={decision.cooldownStatus === "active" ? "text-chart-amber" : decision.cooldownStatus === "satisfied" ? "text-positive-bright" : "text-muted"}>
+                  {decision.cooldownReason}
+                </span>
+              </p>
+              {decision.temporalComparison.comparisonWindowDays !== null && (
+                <p className="mt-1">
+                  <strong className="text-fg">Janela comparativa configurada:</strong>{" "}
+                  {decision.temporalComparison.comparisonWindowDays} dias
+                </p>
+              )}
             </div>
 
             {/* Metrics used */}

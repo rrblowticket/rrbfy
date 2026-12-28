@@ -1519,7 +1519,15 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
       metaRows: input.metaRows.filter(r => r.campaignId === campaignScope),
       accountDeduplicatedReach: null,
       roundHistoryMetaRows: input.roundHistoryMetaRows?.filter(r => r.campaignId === campaignScope),
-      commercialIntegrationHealthy: input.commercialIntegrationHealthy !== false && periodCheckouts.some(c => c.status === "approved") && !consolidatedCheckouts.some(c => c.date >= input.since && c.date <= input.until && c.status === "approved" && c.attributionState !== "matched_entity"),
+      commercialIntegrationHealthy:
+        input.commercialIntegrationHealthy !== false &&
+        !consolidatedCheckouts.some(
+          (c) =>
+            c.date >= input.since &&
+            c.date <= input.until &&
+            c.status === "approved" &&
+            c.attributionState !== "matched_entity",
+        ),
     };
   }
   const exactAllPeriodCheckouts = periodCheckouts.filter(
@@ -2115,21 +2123,90 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
     : null;
 
   const decision = campaignScope
-    ? evaluateCampaignDecision({
-        campaignLinkedToOffer: Boolean(profile.id || profile.benchmarks.lowTicket),
-        level: "campaign",
-        analysis: intelligence,
-        summary,
-        profile,
-        economics,
-        commercialConfirmed: commercialIntegrationHealthy,
-        historicalGap: !!historicalGapWarning,
-        deliveryDays: deliveryDatesSet.size,
-        partialDay: input.isPartialDay === true,
-        periodLabel: `${input.since} a ${input.until}`,
-        refundsCount: periodCheckouts.filter((c) => c.status === "refunded").length,
-        chargebacksCount: periodCheckouts.filter((c) => c.status === "chargeback").length,
-      })
+    ? (() => {
+        const deliveryRowsForDecision = input.metaRows.filter(
+          (r) =>
+            r.impressions > 0 ||
+            r.spend > 0 ||
+            r.linkClicks > 0 ||
+            r.landingPageViews > 0 ||
+            (r.initiateCheckout ?? 0) > 0,
+        );
+        const granularMap = new Map<string, Set<"detail" | "aggregate">>();
+        for (const r of deliveryRowsForDecision) {
+          const key = `${r.adAccountId}:${r.campaignId}:${r.date}`;
+          const set = granularMap.get(key) ?? new Set<"detail" | "aggregate">();
+          set.add(r.adId ? "detail" : "aggregate");
+          granularMap.set(key, set);
+        }
+        const duplicateLevel = [...granularMap.values()].some((s) => s.size > 1);
+        const mediaCurrencies = deliveryRowsForDecision
+          .map((r) => r.currency)
+          .filter((c): c is string => typeof c === "string" && c.trim().length > 0);
+
+        const tz = input.timezone || "America/Sao_Paulo";
+        let previousSnapshot: import("./decision/temporal-comparison").PeriodMetricsSnapshot | null = null;
+        if (input.previousPeriodMetaRows && input.previousPeriodMetaRows.length > 0) {
+          const prevRows = input.previousPeriodMetaRows.filter(
+            (r) => r.campaignId === campaignScope,
+          );
+          if (prevRows.length > 0) {
+            const prevDates = new Set(prevRows.map((r) => r.date));
+            const prevSpend = prevRows.reduce((acc, r) => acc + r.spend, 0);
+            const prevCurrencies = Array.from(
+              new Set(
+                prevRows
+                  .map((r) => r.currency)
+                  .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+                  .map((c) => c.trim().toUpperCase()),
+              ),
+            );
+            const prevOrdersList = (input.previousPeriodOrders ?? []).filter(
+              (o) => o.status === "approved",
+            );
+            const prevPurchases = prevOrdersList.length;
+            const prevNet = prevOrdersList.reduce((acc, o) => acc + (o.netAmount ?? 0), 0);
+            previousSnapshot = {
+              label: `Período anterior (${prevDates.size}d)`,
+              days: prevDates.size,
+              isComplete: true,
+              timezone: tz,
+              objectId: campaignScope,
+              currency: prevCurrencies.length === 1 ? prevCurrencies[0] : null,
+              spend: prevSpend,
+              purchases: prevPurchases,
+              cpa: prevPurchases > 0 ? prevSpend / prevPurchases : null,
+              roas: prevSpend > 0 ? prevNet / prevSpend : null,
+              profit: prevPurchases > 0 ? prevNet - prevSpend : null,
+            };
+          }
+        }
+
+        return evaluateCampaignDecision({
+          campaignLinkedToOffer: Boolean(profile.id || profile.benchmarks.lowTicket),
+          level: input.selectedAdsetId ? "adset" : "campaign",
+          objectId: input.selectedAdsetId ?? campaignScope,
+          analysis: intelligence,
+          summary,
+          profile,
+          economics,
+          commercialConfirmed: commercialIntegrationHealthy,
+          historicalGap: !!historicalGapWarning,
+          duplicateLevel,
+          mediaCurrencies,
+          deliveryDays: deliveryDatesSet.size,
+          partialDay: input.isPartialDay === true,
+          periodLabel: `${input.since} a ${input.until}`,
+          timezone: tz,
+          nowIso: input.nowIso ?? null,
+          budget: input.decisionBudget ?? null,
+          lastBudgetChangeAt: input.lastBudgetChangeAt ?? null,
+          cooldownHistoryConfirmed: input.cooldownHistoryConfirmed ?? false,
+          previousSnapshot,
+          refundsCount: periodCheckouts.filter((c) => c.status === "refunded").length,
+          chargebacksCount: periodCheckouts.filter((c) => c.status === "chargeback").length,
+        });
+      })()
     : null;
 
   return {

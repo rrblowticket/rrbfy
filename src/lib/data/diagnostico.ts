@@ -24,6 +24,7 @@ import {
 import { extractTestShortId } from "@/lib/tracking/sck";
 import { buildAdCompositeKey } from "@/lib/diagnostico/math";
 import { evaluateDiagnosticReport } from "@/lib/diagnostico/engine";
+import { loadDecisionLiveContextReadOnly } from "@/lib/diagnostico/decision/live-budget";
 import { DEFAULT_FINANCIAL_PROFILE, normalizeProfile } from "@/lib/diagnostico/profiles";
 import {
   addDays,
@@ -1171,6 +1172,22 @@ export async function getDiagnosticoData(
           .filter(Boolean)
       : [];
 
+  const liveDecisionContext =
+    campaignScope && activeDashboardId
+      ? await loadDecisionLiveContextReadOnly({
+          supabase,
+          userId: user.id,
+          dashboardId: activeDashboardId,
+          adAccountRecordId:
+            rawFilters.conta !== "all" ? rawFilters.conta : filteredAccounts[0]?.id ?? null,
+          objectType: rawFilters.conjunto && rawFilters.conjunto !== "all" ? "adset" : "campaign",
+          objectId:
+            rawFilters.conjunto && rawFilters.conjunto !== "all"
+              ? rawFilters.conjunto
+              : campaignScope,
+        })
+      : null;
+
   const report = evaluateDiagnosticReport({
     since,
     until,
@@ -1201,6 +1218,10 @@ export async function getDiagnosticoData(
     selectedAdsetId: rawFilters.conjunto,
     selectedAdKeys,
     isPartialDay: until >= today,
+    decisionBudget: liveDecisionContext?.budget ?? null,
+    lastBudgetChangeAt: liveDecisionContext?.lastBudgetChangeAt ?? null,
+    cooldownHistoryConfirmed: liveDecisionContext?.cooldownHistoryConfirmed ?? false,
+    timezone: "America/Sao_Paulo",
   });
 
   return {

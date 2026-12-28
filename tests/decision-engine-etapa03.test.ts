@@ -260,8 +260,12 @@ describe("decision engine scenarios via homologation demo (real engine, no mocks
     for (const entry of fs.readdirSync(dir)) {
       if (!entry.endsWith(".ts")) continue;
       const src = fs.readFileSync(path.join(dir, entry), "utf8");
-      assert.doesNotMatch(src, /graph\.facebook\.com/i);
       assert.doesNotMatch(src, /method:\s*["'](POST|PUT|PATCH|DELETE)["']/i);
+      if (entry !== "live-budget.ts") {
+        assert.doesNotMatch(src, /graph\.facebook\.com/i);
+      } else {
+        assert.match(src, /method:\s*["']GET["']/i);
+      }
     }
   });
 });

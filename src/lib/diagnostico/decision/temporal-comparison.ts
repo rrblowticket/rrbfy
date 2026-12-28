@@ -11,6 +11,8 @@ export type PeriodMetricsSnapshot = {
   days: number;
   isComplete: boolean;
   timezone: string;
+  objectId?: string | null;
+  currency?: string | null;
   updatedAt?: string | null;
   spend: number;
   purchases: number;
@@ -32,6 +34,7 @@ export type TemporalComparisonResult = {
   periodLabel: string;
   previousPeriodLabel: string | null;
   timezone: string;
+  comparisonWindowDays: number | null;
   isPartialPeriod: boolean;
   attributionLagWarning: string | null;
   budgetChangeNote: string | null;
@@ -69,10 +72,12 @@ function computeDelta(
 
 /**
  * Compares the current analysis window against an equivalent previous window.
- * Never fabricates missing history or compares incompatible window durations.
+ * Strictly blocks incompatible durations, timezones, currencies, objects, or
+ * incomplete windows — never fabricates missing history.
  */
 export function buildTemporalComparison(input: {
   periodKey?: TemporalPeriodKey;
+  comparisonWindowDays?: number | null;
   current: PeriodMetricsSnapshot;
   previous?: PeriodMetricsSnapshot | null;
   lastBudgetChangeAt?: string | null;
@@ -81,6 +86,7 @@ export function buildTemporalComparison(input: {
   const periodLabel =
     input.current.label || (input.periodKey ? PERIOD_LABELS[input.periodKey] : "Período atual");
   const isPartial = !input.current.isComplete || input.periodKey === "today";
+  const comparisonWindowDays = input.comparisonWindowDays ?? null;
 
   const attributionLagWarning = isPartial
     ? "Período em andamento ou incompleto: atrasos de atribuição e pagamentos pendentes (ex.: Pix) podem alterar os resultados após o fechamento."
@@ -92,33 +98,61 @@ export function buildTemporalComparison(input: {
     ? `Última alteração registrada de orçamento em ${input.lastBudgetChangeAt}. Avalie a estabilização antes de comparar diretamente.`
     : null;
 
+  const block = (reason: string): TemporalComparisonResult => ({
+    comparable: false,
+    periodLabel,
+    previousPeriodLabel: input.previous?.label ?? null,
+    timezone,
+    comparisonWindowDays,
+    isPartialPeriod: isPartial,
+    attributionLagWarning,
+    budgetChangeNote,
+    reasonIfUnavailable: reason,
+    deltas: [],
+  });
+
   if (!input.previous) {
-    return {
-      comparable: false,
-      periodLabel,
-      previousPeriodLabel: null,
-      timezone,
-      isPartialPeriod: isPartial,
-      attributionLagWarning,
-      budgetChangeNote,
-      reasonIfUnavailable:
-        "Sem histórico do período anterior equivalente para comparação (não inventamos dados).",
-      deltas: [],
-    };
+    return block(
+      "Sem histórico do período anterior equivalente para comparação (não inventamos dados).",
+    );
   }
 
   if (input.current.days !== input.previous.days) {
-    return {
-      comparable: false,
-      periodLabel,
-      previousPeriodLabel: input.previous.label,
-      timezone,
-      isPartialPeriod: isPartial,
-      attributionLagWarning,
-      budgetChangeNote,
-      reasonIfUnavailable: `Períodos incompatíveis para comparação direta (${input.current.days} dias vs. ${input.previous.days} dias).`,
-      deltas: [],
-    };
+    return block(
+      `Períodos incompatíveis para comparação direta (${input.current.days} dias vs. ${input.previous.days} dias).`,
+    );
+  }
+
+  if (input.current.timezone !== input.previous.timezone) {
+    return block(
+      `Fusos horários incompatíveis para comparação (${input.current.timezone} vs. ${input.previous.timezone}).`,
+    );
+  }
+
+  if (!input.current.isComplete || !input.previous.isComplete) {
+    return block(
+      "Comparação bloqueada porque um dos períodos está incompleto ou em andamento.",
+    );
+  }
+
+  if (
+    input.current.objectId &&
+    input.previous.objectId &&
+    input.current.objectId !== input.previous.objectId
+  ) {
+    return block(
+      "Comparação bloqueada: os períodos pertencem a objetos diferentes.",
+    );
+  }
+
+  if (
+    input.current.currency &&
+    input.previous.currency &&
+    input.current.currency.toUpperCase() !== input.previous.currency.toUpperCase()
+  ) {
+    return block(
+      `Comparação bloqueada: moedas diferentes (${input.current.currency} vs. ${input.previous.currency}).`,
+    );
   }
 
   return {
@@ -126,6 +160,7 @@ export function buildTemporalComparison(input: {
     periodLabel,
     previousPeriodLabel: input.previous.label,
     timezone,
+    comparisonWindowDays,
     isPartialPeriod: isPartial,
     attributionLagWarning,
     budgetChangeNote,

@@ -552,6 +552,11 @@ export type DiagnosticEvaluationInput = {
   selectedAdsetId?: string | null;
   selectedAdKeys?: string[];
   isPartialDay?: boolean;
+  decisionBudget?: import("./decision/budget-suggestion").DecisionBudgetInput | null;
+  lastBudgetChangeAt?: string | null;
+  cooldownHistoryConfirmed?: boolean;
+  timezone?: string;
+  nowIso?: string | null;
 };
 
 export type DiagnosticReport = {
