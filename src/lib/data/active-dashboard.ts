@@ -1,5 +1,4 @@
 import "server-only";
-import { cookies } from "next/headers";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 export const DASHBOARD_COOKIE = "rrbfy_dashboard";
@@ -15,9 +14,16 @@ export type DashboardAccountRow = {
   platform: string;
   account_id: string;
   status: string;
+  currency?: string | null;
   last_sync_at: string | null;
   access_token: string | null;
 };
+
+function normalizeOptionalCurrency(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const code = raw.trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(code) ? code : null;
+}
 
 /**
  * Resolves the user's currently active dashboard from an explicit ID or the
@@ -27,6 +33,7 @@ export async function resolveActiveDashboard(
   supabase: SupabaseClient,
   explicitDashboardId?: string | null,
 ): Promise<ActiveDashboardInfo> {
+  const { cookies } = await import("next/headers");
   const cookieStore = await cookies();
   const cookieId = cookieStore.get(DASHBOARD_COOKIE)?.value?.trim() || null;
   const preferredId = explicitDashboardId?.trim() || cookieId;
@@ -67,6 +74,7 @@ export async function loadDashboardAdAccounts(
     platform: string;
     account_id: string;
     status: string;
+    currency?: string | null;
     selected?: boolean | null;
     dashboard_id?: string | null;
     last_sync_at?: string | null;
@@ -76,25 +84,36 @@ export async function loadDashboardAdAccounts(
   let rows: RawAcc[] = [];
   let hasExtraCols = true;
 
-  const fullRes = await supabase
+  const fullWithCurrencyRes = await supabase
     .from("ad_accounts")
     .select(
-      "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token",
+      "id,name,platform,account_id,status,currency,selected,dashboard_id,last_sync_at,access_token",
     )
     .order("name", { ascending: true });
 
-  if (fullRes.error) {
-    hasExtraCols = false;
-    const baseRes = await supabase
-      .from("ad_accounts")
-      .select("id,name,platform,account_id,status,last_sync_at,access_token")
-      .order("name", { ascending: true });
-    if (baseRes.error) {
-      return { accounts: [], notMigrated: baseRes.error.code === "42P01" };
-    }
-    rows = (baseRes.data ?? []) as RawAcc[];
+  if (!fullWithCurrencyRes.error) {
+    rows = (fullWithCurrencyRes.data ?? []) as RawAcc[];
   } else {
-    rows = (fullRes.data ?? []) as RawAcc[];
+    const fullRes = await supabase
+      .from("ad_accounts")
+      .select(
+        "id,name,platform,account_id,status,selected,dashboard_id,last_sync_at,access_token",
+      )
+      .order("name", { ascending: true });
+
+    if (fullRes.error) {
+      hasExtraCols = false;
+      const baseRes = await supabase
+        .from("ad_accounts")
+        .select("id,name,platform,account_id,status,last_sync_at,access_token")
+        .order("name", { ascending: true });
+      if (baseRes.error) {
+        return { accounts: [], notMigrated: baseRes.error.code === "42P01" };
+      }
+      rows = (baseRes.data ?? []) as RawAcc[];
+    } else {
+      rows = (fullRes.data ?? []) as RawAcc[];
+    }
   }
 
   let scoped = rows;
@@ -125,6 +144,7 @@ export async function loadDashboardAdAccounts(
       platform: a.platform,
       account_id: a.account_id,
       status: a.status,
+      currency: normalizeOptionalCurrency(a.currency),
       last_sync_at: a.last_sync_at ?? null,
       access_token: a.access_token ?? null,
     })),

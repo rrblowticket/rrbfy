@@ -547,6 +547,9 @@ export type DiagnosticEvaluationInput = {
   accountEarliestMetaDate?: string | null;
   previousPeriodMetaRows?: DiagnosticRawMetaRow[];
   previousPeriodOrders?: DiagnosticRawOrder[];
+  decisionPreviousPeriodMetaRows?: DiagnosticRawMetaRow[];
+  decisionPreviousPeriodOrders?: DiagnosticRawOrder[];
+  decisionPreviousPeriodRange?: { since: string; until: string } | null;
   statusFilter?: AdStatusFilter;
   selectedCampaignId?: string | null;
   selectedAdsetId?: string | null;

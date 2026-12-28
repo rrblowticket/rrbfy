@@ -686,6 +686,46 @@ export async function getDiagnosticoData(
 
   const accById = new Map(metaAccounts.map((a) => [a.id, a]));
   const liveCatalogByAccId = new Map<string, LiveMetaAccountAdsCatalog>();
+  const cleanExternalAcc = (raw: unknown) => String(raw ?? "").trim().replace(/^act_/, "");
+
+  const normalizedAdsetId =
+    rawFilters.conjunto &&
+    rawFilters.conjunto.trim() !== "" &&
+    rawFilters.conjunto.trim().toLowerCase() !== "all"
+      ? rawFilters.conjunto.trim()
+      : null;
+
+  const liveDecisionAccountRecordId =
+    rawFilters.conta !== "all" ? rawFilters.conta : filteredAccounts[0]?.id ?? null;
+
+  const liveDecisionContext =
+    campaignScope && activeDashboardId
+      ? await loadDecisionLiveContextReadOnly({
+          supabase,
+          userId: user.id,
+          dashboardId: activeDashboardId,
+          adAccountRecordId: liveDecisionAccountRecordId,
+          objectType: normalizedAdsetId ? "adset" : "campaign",
+          objectId: normalizedAdsetId ?? campaignScope,
+          expectedParentCampaignId: normalizedAdsetId ? campaignScope : null,
+        })
+      : null;
+
+  // Map validated official currency from Meta Graph API strictly to the matching account only
+  const liveCurrencyByAccId = new Map<string, string>();
+  if (liveDecisionAccountRecordId && liveDecisionContext?.budget?.currency) {
+    const matchedAcc = accById.get(liveDecisionAccountRecordId);
+    if (
+      matchedAcc &&
+      cleanExternalAcc(matchedAcc.account_id) ===
+        cleanExternalAcc(liveDecisionContext.budget.accountId)
+    ) {
+      liveCurrencyByAccId.set(
+        matchedAcc.id,
+        liveDecisionContext.budget.currency.trim().toUpperCase(),
+      );
+    }
+  }
 
   const mapDbMetaRow = (r: Record<string, unknown>): DiagnosticRawMetaRow => {
     const adAccountId = String(r.ad_account_id);
@@ -713,10 +753,12 @@ export async function getDiagnosticoData(
       adAccountId,
       adAccountName: accInfo?.name ?? null,
       currency:
+        liveCurrencyByAccId.get(adAccountId) ??
         (typeof r.currency === "string" && r.currency.trim()
           ? r.currency.trim().toUpperCase()
           : null) ??
-        (accInfo && typeof (accInfo as { currency?: unknown }).currency === "string"
+        (accInfo && typeof (accInfo as { currency?: unknown }).currency === "string" &&
+          String((accInfo as { currency?: unknown }).currency).trim()
           ? String((accInfo as { currency?: unknown }).currency).trim().toUpperCase()
           : null) ??
         null,
@@ -794,13 +836,18 @@ export async function getDiagnosticoData(
     };
   };
 
-  // Historical comparison range driven by configured comparisonWindowDays
+  // 1. Histórico tab: strictly equal-duration previous window matching [since, until]
+  const startMs = new Date(`${since}T00:00:00Z`).getTime();
+  const endMs = new Date(`${until}T00:00:00Z`).getTime();
+  const durationDays = Math.max(1, Math.round((endMs - startMs) / 86_400_000) + 1);
+  const prevUntil = addDays(since, -1);
+  const prevSince = addDays(prevUntil, -(durationDays - 1));
+
+  // 2. Decision Engine: separate comparison window driven by configured comparisonWindowDays
   const comparisonWindowDays = resolveDecisionSettings(activeProfile).comparisonWindowDays;
-  const { prevSince, prevUntil } = computeComparisonRange(
-    since,
-    until,
-    comparisonWindowDays,
-  );
+  const decisionPrevRange = computeComparisonRange(since, until, comparisonWindowDays);
+  const needSeparateDecisionPrev =
+    decisionPrevRange.prevSince !== prevSince || decisionPrevRange.prevUntil !== prevUntil;
 
   // Query current period, previous period, round history (if earlier than since), earliest account date, and live Meta ad catalogs
   const roundStartNeed =
@@ -817,22 +864,32 @@ export async function getDiagnosticoData(
     }),
   );
 
-  const [rawMetaRows, rawPrevMetaRows, rawRoundHistoryRows, earliestMetaRes, liveCatalogEntries] =
-    await Promise.all([
-      fetchMetaRange(since, until),
-      fetchMetaRange(prevSince, prevUntil),
-      roundStartNeed ? fetchMetaRange(roundStartNeed, until) : Promise.resolve([]),
-      activeAccountIds.length > 0
-        ? supabase
-            .from("meta_metrics")
-            .select("date")
-            .in("ad_account_id", activeAccountIds)
-            .order("date", { ascending: true })
-            .limit(1)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-      liveCatalogsPromise,
-    ]);
+  const [
+    rawMetaRows,
+    rawPrevMetaRows,
+    rawDecisionPrevExtraRows,
+    rawRoundHistoryRows,
+    earliestMetaRes,
+    liveCatalogEntries,
+  ] = await Promise.all([
+    fetchMetaRange(since, until),
+    fetchMetaRange(prevSince, prevUntil),
+    needSeparateDecisionPrev
+      ? fetchMetaRange(decisionPrevRange.prevSince, decisionPrevRange.prevUntil)
+      : Promise.resolve(null),
+    roundStartNeed ? fetchMetaRange(roundStartNeed, until) : Promise.resolve([]),
+    activeAccountIds.length > 0
+      ? supabase
+          .from("meta_metrics")
+          .select("date")
+          .in("ad_account_id", activeAccountIds)
+          .order("date", { ascending: true })
+          .limit(1)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+    liveCatalogsPromise,
+  ]);
+  const rawDecisionPrevMetaRows = rawDecisionPrevExtraRows ?? rawPrevMetaRows;
 
   for (const entry of liveCatalogEntries) {
     if (entry) liveCatalogByAccId.set(entry.id, entry.catalog);
@@ -902,6 +959,7 @@ export async function getDiagnosticoData(
 
   const metaRows = rawMetaRows.map(mapDbMetaRow);
   const previousPeriodMetaRows = rawPrevMetaRows.map(mapDbMetaRow);
+  const decisionPreviousPeriodMetaRows = rawDecisionPrevMetaRows.map(mapDbMetaRow);
   const roundHistoryMetaRows = rawRoundHistoryRows.map(mapDbMetaRow);
   const accountEarliestMetaDate =
     (earliestMetaRes.data as { date?: string } | null)?.date ?? null;
@@ -958,8 +1016,9 @@ export async function getDiagnosticoData(
     }
   }
 
-  // Orders spanning [prevSince - 1d .. until + 1d] for current + previous comparison windows
-  const ordersSinceIso = `${addDays(prevSince < since ? prevSince : since, -1)}T00:00:00.000Z`;
+  // Orders spanning [min(since, prevSince, decisionPrevRange.prevSince) - 1d .. until + 1d]
+  const earliestOrderDate = [since, prevSince, decisionPrevRange.prevSince].sort()[0];
+  const ordersSinceIso = `${addDays(earliestOrderDate, -1)}T00:00:00.000Z`;
   const ordersUntilIso = `${addDays(until, 1)}T23:59:59.999Z`;
   const curOrdersStartIso = `${addDays(since, -1)}T00:00:00.000Z`;
   const buildOrdersQuery = (withDash: boolean) =>
@@ -1077,9 +1136,15 @@ export async function getDiagnosticoData(
   const scopedOrders = allScopedOrders.filter(
     (o) => o.createdAt >= curOrdersStartIso && o.createdAt <= ordersUntilIso,
   );
+  const prevStartIso = `${addDays(prevSince, -1)}T00:00:00.000Z`;
   const prevEndIso = `${addDays(prevUntil, 1)}T23:59:59.999Z`;
   const previousPeriodOrders = allScopedOrders.filter(
-    (o) => o.createdAt <= prevEndIso,
+    (o) => o.createdAt >= prevStartIso && o.createdAt <= prevEndIso,
+  );
+  const decisionPrevStartIso = `${addDays(decisionPrevRange.prevSince, -1)}T00:00:00.000Z`;
+  const decisionPrevEndIso = `${addDays(decisionPrevRange.prevUntil, 1)}T23:59:59.999Z`;
+  const decisionPreviousPeriodOrders = allScopedOrders.filter(
+    (o) => o.createdAt >= decisionPrevStartIso && o.createdAt <= decisionPrevEndIso,
   );
 
   const telemetryEvents: DiagnosticTelemetryRow[] =
@@ -1182,27 +1247,6 @@ export async function getDiagnosticoData(
           .filter(Boolean)
       : [];
 
-  const normalizedAdsetId =
-    rawFilters.conjunto &&
-    rawFilters.conjunto.trim() !== "" &&
-    rawFilters.conjunto.trim().toLowerCase() !== "all"
-      ? rawFilters.conjunto.trim()
-      : null;
-
-  const liveDecisionContext =
-    campaignScope && activeDashboardId
-      ? await loadDecisionLiveContextReadOnly({
-          supabase,
-          userId: user.id,
-          dashboardId: activeDashboardId,
-          adAccountRecordId:
-            rawFilters.conta !== "all" ? rawFilters.conta : filteredAccounts[0]?.id ?? null,
-          objectType: normalizedAdsetId ? "adset" : "campaign",
-          objectId: normalizedAdsetId ?? campaignScope,
-          expectedParentCampaignId: normalizedAdsetId ? campaignScope : null,
-        })
-      : null;
-
   const report = evaluateDiagnosticReport({
     since,
     until,
@@ -1228,6 +1272,12 @@ export async function getDiagnosticoData(
     accountEarliestMetaDate,
     previousPeriodMetaRows,
     previousPeriodOrders,
+    decisionPreviousPeriodMetaRows,
+    decisionPreviousPeriodOrders,
+    decisionPreviousPeriodRange: {
+      since: decisionPrevRange.prevSince,
+      until: decisionPrevRange.prevUntil,
+    },
     statusFilter: rawFilters.status,
     selectedCampaignId: rawFilters.campanha,
     selectedAdsetId: rawFilters.conjunto,

@@ -2224,21 +2224,27 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
         const tz = input.timezone || "America/Sao_Paulo";
         const currentCalendarDays = calendarDates.length;
 
-        // Full real attribution pipeline for previous equivalent period (never mixes other offers!)
+        // Full real attribution pipeline for the decision engine's previous period (separated from Histórico tab!)
+        const decisionPrevRowsSource =
+          input.decisionPreviousPeriodMetaRows ?? input.previousPeriodMetaRows;
+        const decisionPrevOrdersSource =
+          input.decisionPreviousPeriodOrders ?? input.previousPeriodOrders ?? [];
+        const decisionPrevRange = input.decisionPreviousPeriodRange ?? null;
+
         let previousSnapshot: import("./decision/temporal-comparison").PeriodMetricsSnapshot | null = null;
-        if (input.previousPeriodMetaRows && input.previousPeriodMetaRows.length > 0) {
-          const prevRowsScoped = input.previousPeriodMetaRows.filter(
+        if (decisionPrevRowsSource && decisionPrevRowsSource.length > 0) {
+          const prevRowsScoped = decisionPrevRowsSource.filter(
             (r) =>
               r.campaignId === campaignScope &&
               (!isAdsetScope || r.adsetId === normalizedSelectedAdsetId),
           );
           if (prevRowsScoped.length > 0) {
             const prevRowDates = prevRowsScoped.map((r) => r.date).sort();
-            const prevMinDate = prevRowDates[0];
-            const prevMaxDate = prevRowDates[prevRowDates.length - 1];
+            const prevMinDate = decisionPrevRange?.since ?? prevRowDates[0];
+            const prevMaxDate = decisionPrevRange?.until ?? prevRowDates[prevRowDates.length - 1];
             const prevCalendarDays = buildCalendarDates(prevMinDate, prevMaxDate).length;
 
-            const prevReconciled = reconcileOrders(input.previousPeriodOrders ?? []);
+            const prevReconciled = reconcileOrders(decisionPrevOrdersSource);
             const prevConsolidated = consolidateAndMatchCheckouts(
               prevReconciled,
               prevRowsScoped,
@@ -2331,6 +2337,7 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
           duplicateLevel,
           mediaCurrencies,
           deliveryDays: isAdsetScope ? deliveryDatesDecision.size : deliveryDatesSet.size,
+          currentPeriodCalendarDays: currentCalendarDays,
           partialDay: input.isPartialDay === true,
           periodLabel: `${input.since} a ${input.until} (${currentCalendarDays}d)`,
           timezone: tz,

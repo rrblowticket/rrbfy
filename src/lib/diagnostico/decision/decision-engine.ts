@@ -167,6 +167,7 @@ export function evaluateCampaignDecision(input: {
   duplicateLevel?: boolean;
   mediaCurrencies?: string[];
   deliveryDays: number;
+  currentPeriodCalendarDays?: number;
   partialDay: boolean;
   periodKey?: TemporalPeriodKey;
   periodLabel?: string;
@@ -242,7 +243,12 @@ export function evaluateCampaignDecision(input: {
     comparisonWindowDays: settings.comparisonWindowDays,
     current: {
       label: periodLabel,
-      days: Math.max(1, input.deliveryDays),
+      days:
+        typeof input.currentPeriodCalendarDays === "number" &&
+        Number.isFinite(input.currentPeriodCalendarDays) &&
+        input.currentPeriodCalendarDays >= 1
+          ? Math.floor(input.currentPeriodCalendarDays)
+          : Math.max(1, input.deliveryDays),
       isComplete: !input.partialDay,
       timezone,
       objectId: input.objectId ?? input.budget?.objectId ?? null,

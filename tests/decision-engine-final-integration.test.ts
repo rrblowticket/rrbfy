@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { evaluateDiagnosticReport, computeAggregatedMetrics } from "@/lib/diagnostico/engine";
 import { evaluateCampaignIntelligence } from "@/lib/diagnostico/intelligence";
+import { loadDashboardAdAccounts } from "@/lib/data/active-dashboard";
 import { loadDecisionLiveContextReadOnly } from "@/lib/diagnostico/decision/live-budget";
 import { buildBudgetSuggestion } from "@/lib/diagnostico/decision/budget-suggestion";
 import { evaluateCampaignDecision } from "@/lib/diagnostico/decision/decision-engine";
@@ -617,5 +618,172 @@ describe("final integration fixes (CBO/ABO isolation, 'all', attributed history,
     assert.equal(r14.windowDays, 14);
     assert.equal(r14.prevUntil, "2026-12-17");
     assert.equal(r14.prevSince, "2026-12-04");
+  });
+
+  it("loadDashboardAdAccounts selects and returns official currency without BRL fallback", async () => {
+    const makeAccClient = (rows: Record<string, unknown>[], failCurrencyCol = false): SupabaseClient => {
+      return {
+        from() {
+          let selected = "";
+          const chain: Record<string, unknown> = {
+            select(cols: string) {
+              selected = cols;
+              return chain;
+            },
+            order() {
+              if (failCurrencyCol && selected.includes("currency")) {
+                return Promise.resolve({
+                  data: null,
+                  error: { code: "42703", message: "column currency does not exist" },
+                });
+              }
+              return Promise.resolve({ data: rows, error: null });
+            },
+          };
+          return chain;
+        },
+      } as unknown as SupabaseClient;
+    };
+
+    // Valid USD currency preserved; never overwritten with BRL
+    const usdRes = await loadDashboardAdAccounts(
+      makeAccClient([
+        {
+          id: "acc-usd",
+          name: "Meta USD",
+          platform: "meta",
+          account_id: "1234567890",
+          status: "active",
+          selected: true,
+          dashboard_id: "d1",
+          currency: "usd",
+        },
+      ]),
+      "d1",
+      true,
+    );
+    assert.equal(usdRes.accounts.length, 1);
+    assert.equal(usdRes.accounts[0]?.currency, "USD");
+
+    // Missing/null currency stays null (NEVER hardcoded BRL)
+    const nullRes = await loadDashboardAdAccounts(
+      makeAccClient([
+        {
+          id: "acc-null",
+          name: "Meta Null",
+          platform: "meta",
+          account_id: "1234567891",
+          status: "active",
+          selected: true,
+          dashboard_id: "d1",
+          currency: null,
+        },
+      ]),
+      "d1",
+      true,
+    );
+    assert.equal(nullRes.accounts[0]?.currency, null);
+
+    // Graceful fallback when currency column is missing in DB -> currency is null
+    const fallbackRes = await loadDashboardAdAccounts(
+      makeAccClient(
+        [
+          {
+            id: "acc-legacy",
+            name: "Meta Legacy",
+            platform: "meta",
+            account_id: "1234567892",
+            status: "active",
+            selected: true,
+            dashboard_id: "d1",
+          },
+        ],
+        true,
+      ),
+      "d1",
+      true,
+    );
+    assert.equal(fallbackRes.accounts.length, 1);
+    assert.equal(fallbackRes.accounts[0]?.currency, null);
+  });
+
+  it("separates Histórico equal-duration window from Decision Engine comparisonWindowDays and blocks 3d vs 7d", () => {
+    const profile = makeProfile();
+    const curRows = [
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 20, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-19", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 20, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-20", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 20, currency: "BRL" }),
+    ];
+    // Decision Engine receives a 7-day range even though only 3 days have delivery rows
+    const decisionPrev7dRows = [
+      makeAdRow({ date: "2026-12-11", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 18, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-14", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 18, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-17", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 18, currency: "BRL" }),
+    ];
+    // Histórico tab receives strictly equal-duration 3-day rows
+    const histPrev3dRows = [
+      makeAdRow({ date: "2026-12-15", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 19, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-16", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 19, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-17", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 19, currency: "BRL" }),
+    ];
+
+    const reportMismatch = evaluateDiagnosticReport({
+      since: "2026-12-18",
+      until: "2026-12-20",
+      preset: "custom",
+      dashboardId: "d1",
+      dashboardName: "Dash 1",
+      attributionView: "exact_utm",
+      profile,
+      metaRows: curRows,
+      orders: [],
+      telemetryEvents: [],
+      experiments: [],
+      hotmartHealth: HEALTHY_HOTMART,
+      activeAdAccountsCount: 1,
+      commercialIntegrationHealthy: true,
+      selectedCampaignId: CAMP_ID,
+      previousPeriodMetaRows: histPrev3dRows,
+      previousPeriodOrders: [],
+      decisionPreviousPeriodMetaRows: decisionPrev7dRows,
+      decisionPreviousPeriodOrders: [],
+      decisionPreviousPeriodRange: { since: "2026-12-11", until: "2026-12-17" },
+      isPartialDay: false,
+      timezone: "America/Sao_Paulo",
+    });
+
+    assert.equal(reportMismatch.decision?.temporalComparison.comparable, false);
+    assert.match(
+      reportMismatch.decision?.temporalComparison.reasonIfUnavailable ?? "",
+      /3 dias vs\. 7 dias/i,
+    );
+
+    // Equal 3d vs 3d comparison IS comparable
+    const reportEqual = evaluateDiagnosticReport({
+      since: "2026-12-18",
+      until: "2026-12-20",
+      preset: "custom",
+      dashboardId: "d1",
+      dashboardName: "Dash 1",
+      attributionView: "exact_utm",
+      profile,
+      metaRows: curRows,
+      orders: [],
+      telemetryEvents: [],
+      experiments: [],
+      hotmartHealth: HEALTHY_HOTMART,
+      activeAdAccountsCount: 1,
+      commercialIntegrationHealthy: true,
+      selectedCampaignId: CAMP_ID,
+      previousPeriodMetaRows: histPrev3dRows,
+      previousPeriodOrders: [],
+      decisionPreviousPeriodMetaRows: histPrev3dRows,
+      decisionPreviousPeriodOrders: [],
+      decisionPreviousPeriodRange: { since: "2026-12-15", until: "2026-12-17" },
+      isPartialDay: false,
+      timezone: "America/Sao_Paulo",
+    });
+
+    assert.equal(reportEqual.decision?.temporalComparison.comparable, true);
   });
 });
