@@ -36,7 +36,7 @@ export const HELP_DICTIONARY: Record<HelpMetricKey, HelpDefinition> = {
     formula: "(Gasto / Impressões) × 1.000",
     meaning:
       "Quanto o leilão do Meta Ads cobra para exibir seu anúncio 1.000 vezes. Quanto maior, mais caro fica cada clique.",
-    healthyRange: "Referência low-ticket BR: R$ 15 a R$ 35 (atenção > R$ 35; crítico > R$ 55).",
+    healthyRange: "Consulte a faixa da oferta. Padrão da Inteligência: saudável abaixo de R$ 25; crítico acima de R$ 50.",
     dropCause:
       "Público saturado, baixa qualidade/relevância do criativo ou concorrência alta no segmento.",
   },
@@ -86,7 +86,7 @@ export const HELP_DICTIONARY: Record<HelpMetricKey, HelpDefinition> = {
     formula: "(Visualizações da Página de Destino LPV / Cliques de Saída) × 100",
     meaning:
       "Percentual de pessoas que clicaram para sair do anúncio e esperaram a página carregar até o evento PageView/LPV disparar.",
-    healthyRange: ">= 70% a 80% (crítico abaixo de 55%).",
+    healthyRange: "Consulte a faixa da oferta. Padrão da Inteligência: saudável acima de 90%; crítico abaixo de 80%.",
     dropCause:
       "Página pesada no 4G mobile, imagens gigantes (> 200 KB), excesso de redirecionamentos ou script no rodapé.",
   },
@@ -96,7 +96,7 @@ export const HELP_DICTIONARY: Record<HelpMetricKey, HelpDefinition> = {
     formula: "(Initiate Checkout / LPV) × 100",
     meaning:
       "Quantos visitantes que abriram sua página clicaram no botão de compra para ir ao checkout.",
-    healthyRange: ">= 8% em páginas de low-ticket diretas.",
+    healthyRange: "Consulte a faixa da oferta. Padrão da Inteligência: saudável acima de 20%; crítico abaixo de 8%.",
     dropCause:
       "Desalinhamento entre o anúncio e a promessa da primeira dobra, falta de clareza de preço/planos ou CTA pouco visível.",
   },
@@ -106,7 +106,7 @@ export const HELP_DICTIONARY: Record<HelpMetricKey, HelpDefinition> = {
     formula: "(Checkouts Aprovados / Initiate Checkout) × 100",
     meaning:
       "Quantas aberturas de checkout viram vendas pagas. Pix pendentes ficam separados e NÃO entram aqui como aprovação.",
-    healthyRange: ">= 25% (cartão + Pix compensado).",
+    healthyRange: "Consulte a faixa da oferta. Padrão da Inteligência: saudável acima de 35%; crítico abaixo de 10%.",
     dropCause:
       "Muitos Pix gerados sem pagamento, recusa de cartão, surpresa de preço/taxas no checkout ou falta de prova social/garantia.",
   },

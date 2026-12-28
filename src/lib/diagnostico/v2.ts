@@ -1,4 +1,4 @@
-import { campaignIdFromProfile } from "./low-ticket";
+import { campaignIdFromProfile, resolveIntelligenceSettings } from "./low-ticket";
 import {
   buildAdCompositeKey,
   consolidateAndMatchCheckouts,
@@ -367,6 +367,19 @@ export function resolveV2References(
 ): V2TriageReferences {
   const b = profile.benchmarks;
   const s = profile.sufficiency;
+  const settings = resolveIntelligenceSettings(profile);
+  if (settings) {
+    const { bands, minimums } = settings;
+    return {
+      hookRateLow:bands.hook.critical??bands.hook.healthy,holdRate15sLow:bands.hold.healthy,
+      ctrLinkLow:bands.ctr.healthy,cpcLinkHigh:bands.cpc.healthy,cpmHigh:bands.cpm.critical??bands.cpm.healthy,
+      connectRateLow:bands.connect.critical??bands.connect.healthy,costPerVisitHigh:b.costPerVisitWarnHigh??1.5,
+      pageToIcLow:bands.pageCheckout.critical??bands.pageCheckout.healthy,icToPurchaseLow:bands.checkoutPurchase.critical??bands.checkoutPurchase.healthy,
+      minImpressionsForClick:minimums.impressions,minClicksForArrival:minimums.clicks,minVisitsForPage:minimums.visits,
+      minVisitsForPreliminaryCost:s.minVisitsForPreliminaryCost??3,minCheckoutsForClosing:minimums.checkouts,
+      minOrdersForWinner:minimums.purchases,minSaleDaysForWinner:minimums.days,
+    };
+  }
   return {
     hookRateLow: b.hookRateBadLow ?? (b.hookRateWarnLow !== 25 ? b.hookRateWarnLow : 20),
     holdRate15sLow: b.holdRateWarnLow !== 15 ? b.holdRateWarnLow : 15,

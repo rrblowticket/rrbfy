@@ -179,6 +179,8 @@ export type DiagnosticRawMetaRow = {
   linkClicks: number;
   outboundClicks?: number | null;
   landingPageViews: number;
+  lpvMeasured?: boolean;
+  icValueAvailable?: boolean;
   addToCart: number;
   initiateCheckout: number | null;
   icMeasured?: boolean | null;
@@ -595,5 +597,6 @@ export type DiagnosticReport = {
     trustReasons: string[];
   };
   v2: DiagnosticV2Report;
+  intelligence?: import("./intelligence").CampaignIntelligence | null;
 };
 

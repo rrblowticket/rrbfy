@@ -14,7 +14,7 @@ import {
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { DiagnosticoOfferBaseline } from "./diagnostico-offer-baseline";
-import { campaignIdFromProfile } from "@/lib/diagnostico/low-ticket";
+import { campaignIdFromProfile, validLowTicket } from "@/lib/diagnostico/low-ticket";
 import { computeProductEconomics } from "@/lib/diagnostico/profiles";
 import type {
   DiagnosticTestRound,
@@ -185,6 +185,11 @@ function RoundsModalInner({
 
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
+    if (profile.benchmarks.lowTicket && !validLowTicket(profile.benchmarks.lowTicket)) {
+      setProfileSaved(false);
+      setProfileMsg("Revise os valores, as faixas de classificação e a ordem dos limites antes de salvar.");
+      return;
+    }
     setSavingProfile(true);
     setProfileSaved(false);
     setProfileMsg(null);
@@ -473,7 +478,7 @@ function RoundsModalInner({
                 </div>
               </div>
 
-              <div className="rounded-xl border border-line bg-elevated/25 p-3">
+              {!profile.benchmarks.lowTicket && <div className="rounded-xl border border-line bg-elevated/25 p-3">
                 <button
                   type="button"
                   onClick={() => setShowRefs((v) => !v)}
@@ -631,7 +636,7 @@ function RoundsModalInner({
                     </div>
                   </div>
                 )}
-              </div>
+              </div>}
 
               <div className="grid grid-cols-2 gap-2 rounded-xl border border-line p-3">
                 <div><span className="text-muted">ROAS líquido de equilíbrio</span><p className="font-semibold">{previewEcon.roasBreakEven ?? "—"}</p></div>

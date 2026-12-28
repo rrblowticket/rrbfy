@@ -1,4 +1,5 @@
 import { roundMoney } from "./math";
+import { defaultIntelligenceSettings, validIntelligenceSettings, type IntelligenceSettings } from "./intelligence-config";
 import type { ProductFinancialProfileInput } from "./types";
 
 export const LOW_TICKET_DEFAULTS = { cpv: 5, cpi: 25, cpaIdeal: 35, cpaAcceptable: 50, cpaAttention: 65, adsetBudget: 45 } as const;
@@ -12,6 +13,7 @@ export type LowTicketSettings = {
   minOrders: number;
   platform: string;
   rates: LowTicketRates;
+  intelligence?: IntelligenceSettings;
 };
 export const DEFAULT_LOW_TICKET: LowTicketSettings = {
   price: null, estimatedTicket: null, source: "manual", receiptMode: "net",
@@ -30,7 +32,8 @@ export function validLowTicket(value: unknown): value is LowTicketSettings {
     percent(v.receiptPercent) && Number.isInteger(v.minOrders) && v.minOrders >= 1 && v.minOrders <= 100000 &&
     typeof v.platform === "string" && v.platform.trim().length > 0 && v.platform.length <= 80 &&
     !!v.rates && Object.keys(LOW_TICKET_DEFAULTS).every(k => percent(v.rates[k as keyof LowTicketRates]) && v.rates[k as keyof LowTicketRates] > 0) &&
-    v.rates.cpaIdeal <= v.rates.cpaAcceptable && v.rates.cpaAcceptable <= v.rates.cpaAttention;
+    v.rates.cpaIdeal <= v.rates.cpaAcceptable && v.rates.cpaAcceptable <= v.rates.cpaAttention &&
+    (v.intelligence === undefined || validIntelligenceSettings(v.intelligence, v.rates.cpv, v.rates.cpi));
 }
 export function lowTicketInputs(profile: ProductFinancialProfileInput, orders: number, gross: number | null, net: number | null) {
   const config = profile.benchmarks.lowTicket;
@@ -50,4 +53,11 @@ export function selectCampaignProfile(
     return profiles.find(p => p.productKey === key) ?? { ...fallback, productKey: key, productName: "Oferta da campanha", benchmarks: { ...fallback.benchmarks, lowTicket: { ...DEFAULT_LOW_TICKET, rates: { ...LOW_TICKET_DEFAULTS } } } };
   }
   return profiles.find(p => p.productKey === selectedLegacyKey && !campaignIdFromProfile(p)) ?? profiles.find(p => p.productKey === "default") ?? profiles.find(p => !campaignIdFromProfile(p)) ?? fallback;
+}
+
+/** Old saved profiles use defaults; invalid persisted JSON is not silently treated as healthy. */
+export function resolveIntelligenceSettings(profile: ProductFinancialProfileInput): IntelligenceSettings | null {
+  const cfg = profile.benchmarks.lowTicket;
+  if (!validLowTicket(cfg)) return null;
+  return cfg.intelligence ?? defaultIntelligenceSettings(cfg.rates.cpv);
 }

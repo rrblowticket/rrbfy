@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
+import Link from "next/link";
+import { isIntelligenceDemoPreview } from "@/lib/homologacao/intelligence-demo";
 import { DiagnosticoView } from "@/components/diagnostico/diagnostico-view";
 import {
   getDiagnosticoData,
@@ -21,7 +23,14 @@ async function DiagnosticoContent({
   const filters = resolveDiagnosticoFilters(rawParams);
   const data = await getDiagnosticoData(filters);
 
-  return <DiagnosticoView data={data} />;
+  return <>
+    {isIntelligenceDemoPreview(process.env.VERCEL_ENV,process.env.VERCEL_GIT_COMMIT_REF)&&
+      <div className="mb-3 rounded-xl border border-line bg-surface p-3 text-xs text-muted">
+        <Link href="/diagnostico/homologacao" className="font-semibold text-primary hover:underline">Testar Inteligência com dados fictícios</Link>
+        {" · Sem gravar configurações nem conectar campanhas reais."}
+      </div>}
+    <DiagnosticoView data={data} />
+  </>;
 }
 
 export function DiagnosticoSkeleton() {
@@ -55,3 +64,4 @@ export default function DiagnosticoPage({
     </Suspense>
   );
 }
+

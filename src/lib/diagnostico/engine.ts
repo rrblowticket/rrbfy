@@ -1,4 +1,5 @@
-import { campaignIdFromProfile, lowTicketInputs } from "./low-ticket";
+import { campaignIdFromProfile, lowTicketInputs, resolveIntelligenceSettings } from "./low-ticket";
+import { evaluateCampaignIntelligence } from "./intelligence";
 import {
   consolidateAndMatchCheckouts,
   reconcileOrders,
@@ -1552,6 +1553,23 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
   const observedAvgNet = safeRatio(summary.exactNetRevenue, summary.exactCheckoutsApproved);
 
   const lowTicket = lowTicketInputs(profile, summary.exactCheckoutsApproved, observedAvgGross, observedAvgNet);
+  const intelligenceSettings = resolveIntelligenceSettings(profile);
+  if (intelligenceSettings) {
+    const { bands, minimums, roas } = intelligenceSettings;
+    profile.benchmarks = { ...profile.benchmarks,
+      cpmWarnHigh:bands.cpm.healthy, cpmBadHigh:bands.cpm.critical ?? bands.cpm.healthy,
+      ctrLinkWarnLow:bands.ctr.healthy, ctrLinkBadLow:bands.ctr.critical ?? bands.ctr.healthy,
+      cpcLinkWarnHigh:bands.cpc.healthy, connectRateWarnLow:bands.connect.healthy, connectRateBadLow:bands.connect.critical ?? bands.connect.healthy,
+      pageToIcWarnLow:bands.pageCheckout.healthy, pageToIcBadLow:bands.pageCheckout.critical ?? bands.pageCheckout.healthy,
+      icToPurchaseWarnLow:bands.checkoutPurchase.healthy, icToPurchaseBadLow:bands.checkoutPurchase.critical ?? bands.checkoutPurchase.healthy,
+      hookRateWarnLow:bands.hook.healthy, hookRateBadLow:bands.hook.critical ?? bands.hook.healthy,
+      holdRateWarnLow:bands.hold.healthy, frequencyFatigueHigh:bands.frequency.healthy, roasGood:roas.healthy,
+    };
+    profile.sufficiency = { ...profile.sufficiency, minImpressionsForRate:minimums.impressions, minClicksForConnect:minimums.clicks,
+      minLpvForCheckout:minimums.visits,minCheckoutsForSales:minimums.checkouts,minDeliveryDays:minimums.days,
+      minOrdersForWinner:minimums.purchases,minSaleDaysForWinner:minimums.days,
+    };
+  }
   if (lowTicket?.amounts.cpv !== null && lowTicket?.amounts.cpv !== undefined) {
     profile.benchmarks = { ...profile.benchmarks, costPerVisitWarnHigh: lowTicket.amounts.cpv };
   }
@@ -2127,6 +2145,11 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
       trustReasons,
     },
     v2,
+    intelligence: campaignScope ? evaluateCampaignIntelligence({
+      summary, rows:input.metaRows, checkouts:periodCheckouts, profile, economics,
+      commercialConfirmed:commercialIntegrationHealthy, icTrackingConfigured:input.icTrackingConfigured===true,
+      historicalGap:!!historicalGapWarning, deliveryDays:deliveryDatesSet.size, partialDay:input.isPartialDay===true,
+    }) : null,
   };
 }
 

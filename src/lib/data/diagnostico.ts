@@ -748,6 +748,8 @@ export async function getDiagnosticoData(
           ? Number(r.outbound_clicks)
           : null,
       landingPageViews: Number(r.landing_page_views ?? 0),
+      lpvMeasured: r.landing_page_views !== null && r.landing_page_views !== undefined,
+      icValueAvailable: r.initiate_checkout !== null && r.initiate_checkout !== undefined,
       addToCart: Number(r.add_to_cart ?? 0),
       initiateCheckout: Number(r.initiate_checkout ?? 0),
       icMeasured:

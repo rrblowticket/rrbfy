@@ -39,6 +39,7 @@ import { DiagnosticoHierarchy } from "./diagnostico-hierarchy";
 import { DiagnosticoHistoryTab } from "./diagnostico-history-tab";
 import { DiagnosticoLearnTab } from "./diagnostico-learn-and-tests";
 import { DiagnosticoRoundsModal } from "./diagnostico-rounds-modal";
+import { DiagnosticoIntelligence } from "./diagnostico-intelligence";
 import { DiagnosticoStagesGrid } from "./diagnostico-stages";
 
 const PERIOD_SHORTCUTS: { value: PeriodPreset; label: string }[] = [
@@ -912,6 +913,15 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
             </Card>
           </div>
 
+          {/* Campaign-wide intelligence uses the full campaign's UTM-attributed period, deliberately independent of creative filters. */}
+          <DiagnosticoIntelligence
+            key={report.profile.productKey}
+            analysis={report.intelligence}
+            campaignName={filterOptions.campaigns.find(c=>c.id===filters.campanha)?.name??null}
+            offerName={report.profile.productName}
+            scope={`Campanha inteira · ${report.since} a ${report.until} · todos os anúncios com entrega, inclusive pausados e arquivados. Não aplica filtros de conjunto, anúncio, status, plataforma, posicionamento ou rodada.`}
+            onConfigure={()=>{setLimitsInitialTab("meta");setLimitsModalOpen(true);}}
+          />
           {/* C. SHORT VERDICT + PRIMARY ACTION + WHY + WHAT TO DO NOW */}
           <Card className="p-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
