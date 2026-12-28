@@ -3,6 +3,8 @@
 import { DEFAULT_LOW_TICKET, LOW_TICKET_DEFAULTS, lowTicketInputs, type LowTicketSettings, type LowTicketRates } from "@/lib/diagnostico/low-ticket";
 import type { ProductFinancialProfileInput } from "@/lib/diagnostico/types";
 import { DiagnosticoIntelligenceSettings } from "./diagnostico-intelligence-settings";
+import { DiagnosticoDecisionSettings } from "./diagnostico-decision-settings";
+import { defaultDecisionSettings } from "@/lib/diagnostico/decision/decision-config";
 import { formatCurrency } from "@/lib/utils";
 
 const labels: Record<keyof LowTicketRates, string> = {
@@ -44,6 +46,7 @@ export function DiagnosticoOfferBaseline({ profile, onChange, observed }: {
         </label>)}
       </div>
       <DiagnosticoIntelligenceSettings settings={settings} onChange={intelligence=>set({intelligence})}/>
+      <DiagnosticoDecisionSettings value={settings.decision??defaultDecisionSettings()} onChange={decision=>set({decision})}/>
       <p className="text-muted">Percentuais são referências editáveis de teste, não garantias de desempenho. A meta efetiva de CPA respeita a viabilidade financeira e a margem desejada.</p>
     </section>
   );

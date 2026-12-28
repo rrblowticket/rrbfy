@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button";
 import { METRIC_CATALOG, STAGE_NAMES, type MetricStage } from "@/lib/diagnostico/metric-catalog";
 import { STATUS_LABELS, formatIntelligenceValue, type CampaignIntelligence, type IntelligenceMetric } from "@/lib/diagnostico/intelligence";
 import type { MetricStatus } from "@/lib/diagnostico/intelligence-config";
+import type { DecisionResult } from "@/lib/diagnostico/decision/decision-engine";
+import { DiagnosticoDecisionCard } from "./diagnostico-decision-card";
 const TONES: Record<MetricStatus,"positive"|"warning"|"negative"|"neutral"|"lilac"> = {
   healthy:"positive",attention:"warning",critical:"negative",undefined:"neutral",insufficient:"lilac",missing:"neutral",informational:"neutral",
 };
@@ -37,31 +39,36 @@ function MetricCard({ metric }: {metric:IntelligenceMetric}) {
   </details>;
 }
 
-export function DiagnosticoIntelligence({analysis, campaignName, offerName, scope, onConfigure}:{
-  analysis:CampaignIntelligence|null|undefined;campaignName:string|null;offerName:string;scope:string;onConfigure:()=>void;
+export function DiagnosticoIntelligence({analysis, decision, campaignName, offerName, scope, onConfigure}:{
+  analysis:CampaignIntelligence|null|undefined;decision?:DecisionResult|null;campaignName:string|null;offerName:string;scope:string;onConfigure:()=>void;
 }){
   const [showAll,setShowAll]=useState(false);
   const [showWarnings,setShowWarnings]=useState(false);
-  if(!analysis) return <Card className="p-3">
-    <div className="flex items-start gap-2"><Activity className="mt-0.5 size-4 shrink-0 text-primary"/><div>
-      <h2 className="text-sm font-semibold text-fg">Inteligência de campanhas</h2>
-      <p className="mt-1 text-xs text-muted">{campaignName ? "Para analisar esta oferta, use a fonte de vendas vinculadas (UTM exata) e confirme a configuração financeira." : "Selecione uma campanha individual e a fonte de vendas vinculadas (UTM exata) para analisar sua oferta sem misturar os resultados de outros produtos."}</p>
-    </div></div>
-  </Card>;
+  if(!analysis) return <div className="space-y-3">
+    {decision && <DiagnosticoDecisionCard decision={decision} campaignName={campaignName??offerName} offerName={offerName}/>}
+    <Card className="p-3">
+      <div className="flex items-start gap-2"><Activity className="mt-0.5 size-4 shrink-0 text-primary"/><div>
+        <h2 className="text-sm font-semibold text-fg">Inteligência de campanhas</h2>
+        <p className="mt-1 text-xs text-muted">{campaignName ? "Para analisar esta oferta, use a fonte de vendas vinculadas (UTM exata) e confirme a configuração financeira." : "Selecione uma campanha individual e a fonte de vendas vinculadas (UTM exata) para analisar sua oferta sem misturar os resultados de outros produtos."}</p>
+      </div></div>
+    </Card>
+  </div>;
   const counts=analysis.metrics.reduce((a,m)=>({...a,[m.status]:(a[m.status]??0)+1}),{} as Partial<Record<MetricStatus,number>>);
-  return <Card className="space-y-3 p-3 sm:p-4">
-    <div className="flex flex-wrap items-start justify-between gap-2">
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5"><Activity className="size-4 shrink-0 text-primary"/><h2 className="text-sm font-semibold text-fg">Inteligência de campanhas</h2></div>
-        <p className="mt-0.5 break-words text-xs font-medium text-fg">{campaignName??offerName}</p>
-        <p className="mt-1 break-words text-[11px] text-muted">{scope}</p>
-        <p className="mt-1 text-[11px] text-muted">Ticket de referência: <strong className="text-fg">{formatIntelligenceValue(analysis.ticket,"brl")}</strong> {analysis.ticketSource==="observed"?"· observado":analysis.ticketSource==="manual"?"· manual":""} {!analysis.configured?"· oferta ainda não salva":""}</p>
+  return <div className="space-y-3">
+    {decision && <DiagnosticoDecisionCard decision={decision} campaignName={campaignName??offerName} offerName={offerName}/>}
+    <Card className="space-y-3 p-3 sm:p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5"><Activity className="size-4 shrink-0 text-primary"/><h2 className="text-sm font-semibold text-fg">Inteligência de campanhas</h2></div>
+          <p className="mt-0.5 break-words text-xs font-medium text-fg">{campaignName??offerName}</p>
+          <p className="mt-1 break-words text-[11px] text-muted">{scope}</p>
+          <p className="mt-1 text-[11px] text-muted">Ticket de referência: <strong className="text-fg">{formatIntelligenceValue(analysis.ticket,"brl")}</strong> {analysis.ticketSource==="observed"?"· observado":analysis.ticketSource==="manual"?"· manual":""} {!analysis.configured?"· oferta ainda não salva":""}</p>
+        </div>
+        <Button size="sm" variant="secondary" onClick={onConfigure}><SlidersHorizontal className="size-3.5"/> Configurar oferta</Button>
       </div>
-      <Button size="sm" variant="secondary" onClick={onConfigure}><SlidersHorizontal className="size-3.5"/> Configurar oferta</Button>
-    </div>
-    <div className="flex flex-wrap gap-1.5" aria-label="Resumo das classificações">
-      {(["healthy","attention","critical","insufficient","missing","undefined"] as MetricStatus[]).filter(s=>(counts[s]??0)>0).map(s=><Badge key={s} tone={TONES[s]}>{counts[s]} · {STATUS_LABELS[s]}</Badge>)}
-    </div>
+      <div className="flex flex-wrap gap-1.5" aria-label="Resumo das classificações">
+        {(["healthy","attention","critical","insufficient","missing","undefined"] as MetricStatus[]).filter(s=>(counts[s]??0)>0).map(s=><Badge key={s} tone={TONES[s]}>{counts[s]} · {STATUS_LABELS[s]}</Badge>)}
+      </div>
     <div className="rounded-xl border border-line bg-surface/70 p-3">
       <h3 className="text-xs font-semibold text-fg">O que fazer agora</h3>
       {analysis.recommendations.map((r,i)=><div key={r.stage} className="mt-2 border-t border-line pt-2 text-xs leading-relaxed">
@@ -87,5 +94,6 @@ export function DiagnosticoIntelligence({analysis, campaignName, offerName, scop
         <div className="grid grid-cols-2 gap-2 lg:grid-cols-3 2xl:grid-cols-4">{metrics.map(m=><MetricCard key={m.id} metric={m}/>)}</div>
       </section>;
     })}
-  </Card>;
+  </Card>
+  </div>;
 }

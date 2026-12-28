@@ -917,6 +917,7 @@ export function DiagnosticoView({ data }: { data: DiagnosticoPayload }) {
           <DiagnosticoIntelligence
             key={report.profile.productKey}
             analysis={report.intelligence}
+            decision={report.decision}
             campaignName={filterOptions.campaigns.find(c=>c.id===filters.campanha)?.name??null}
             offerName={report.profile.productName}
             scope={`Campanha inteira · ${report.since} a ${report.until} · todos os anúncios com entrega, inclusive pausados e arquivados. Não aplica filtros de conjunto, anúncio, status, plataforma, posicionamento ou rodada.`}

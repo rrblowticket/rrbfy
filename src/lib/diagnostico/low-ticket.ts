@@ -1,5 +1,6 @@
 import { roundMoney } from "./math";
 import { defaultIntelligenceSettings, validIntelligenceSettings, type IntelligenceSettings } from "./intelligence-config";
+import { validDecisionSettings, type DecisionSettings } from "./decision/decision-config";
 import type { ProductFinancialProfileInput } from "./types";
 
 export const LOW_TICKET_DEFAULTS = { cpv: 5, cpi: 25, cpaIdeal: 35, cpaAcceptable: 50, cpaAttention: 65, adsetBudget: 45 } as const;
@@ -14,6 +15,7 @@ export type LowTicketSettings = {
   platform: string;
   rates: LowTicketRates;
   intelligence?: IntelligenceSettings;
+  decision?: DecisionSettings;
 };
 export const DEFAULT_LOW_TICKET: LowTicketSettings = {
   price: null, estimatedTicket: null, source: "manual", receiptMode: "net",
@@ -33,7 +35,8 @@ export function validLowTicket(value: unknown): value is LowTicketSettings {
     typeof v.platform === "string" && v.platform.trim().length > 0 && v.platform.length <= 80 &&
     !!v.rates && Object.keys(LOW_TICKET_DEFAULTS).every(k => percent(v.rates[k as keyof LowTicketRates]) && v.rates[k as keyof LowTicketRates] > 0) &&
     v.rates.cpaIdeal <= v.rates.cpaAcceptable && v.rates.cpaAcceptable <= v.rates.cpaAttention &&
-    (v.intelligence === undefined || validIntelligenceSettings(v.intelligence, v.rates.cpv, v.rates.cpi));
+    (v.intelligence === undefined || validIntelligenceSettings(v.intelligence, v.rates.cpv, v.rates.cpi)) &&
+    (v.decision === undefined || validDecisionSettings(v.decision));
 }
 export function lowTicketInputs(profile: ProductFinancialProfileInput, orders: number, gross: number | null, net: number | null) {
   const config = profile.benchmarks.lowTicket;

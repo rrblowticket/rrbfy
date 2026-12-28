@@ -1,0 +1,141 @@
+export type TemporalPeriodKey =
+  | "today"
+  | "yesterday"
+  | "last_3d"
+  | "last_7d"
+  | "last_14d"
+  | "custom";
+
+export type PeriodMetricsSnapshot = {
+  label: string;
+  days: number;
+  isComplete: boolean;
+  timezone: string;
+  updatedAt?: string | null;
+  spend: number;
+  purchases: number;
+  cpa: number | null;
+  roas: number | null;
+  profit: number | null;
+};
+
+export type TemporalDelta = {
+  metric: string;
+  current: number | null;
+  previous: number | null;
+  absDiff: number | null;
+  pctDiff: number | null;
+};
+
+export type TemporalComparisonResult = {
+  comparable: boolean;
+  periodLabel: string;
+  previousPeriodLabel: string | null;
+  timezone: string;
+  isPartialPeriod: boolean;
+  attributionLagWarning: string | null;
+  budgetChangeNote: string | null;
+  reasonIfUnavailable: string | null;
+  deltas: TemporalDelta[];
+};
+
+const PERIOD_LABELS: Record<TemporalPeriodKey, string> = {
+  today: "Hoje",
+  yesterday: "Ontem",
+  last_3d: "Últimos 3 dias",
+  last_7d: "Últimos 7 dias",
+  last_14d: "Últimos 14 dias",
+  custom: "Período personalizado",
+};
+
+function computeDelta(
+  metric: string,
+  current: number | null,
+  previous: number | null,
+): TemporalDelta {
+  if (
+    current === null ||
+    previous === null ||
+    !Number.isFinite(current) ||
+    !Number.isFinite(previous)
+  ) {
+    return { metric, current, previous, absDiff: null, pctDiff: null };
+  }
+  const absDiff = Math.round((current - previous) * 100) / 100;
+  const pctDiff =
+    previous !== 0 ? Math.round(((current - previous) / Math.abs(previous)) * 1000) / 10 : null;
+  return { metric, current, previous, absDiff, pctDiff };
+}
+
+/**
+ * Compares the current analysis window against an equivalent previous window.
+ * Never fabricates missing history or compares incompatible window durations.
+ */
+export function buildTemporalComparison(input: {
+  periodKey?: TemporalPeriodKey;
+  current: PeriodMetricsSnapshot;
+  previous?: PeriodMetricsSnapshot | null;
+  lastBudgetChangeAt?: string | null;
+}): TemporalComparisonResult {
+  const timezone = input.current.timezone || "America/Sao_Paulo";
+  const periodLabel =
+    input.current.label || (input.periodKey ? PERIOD_LABELS[input.periodKey] : "Período atual");
+  const isPartial = !input.current.isComplete || input.periodKey === "today";
+
+  const attributionLagWarning = isPartial
+    ? "Período em andamento ou incompleto: atrasos de atribuição e pagamentos pendentes (ex.: Pix) podem alterar os resultados após o fechamento."
+    : input.current.days <= 1
+      ? "Janela curta (1 dia): resultados isolados oscilam bastante e podem sofrer atraso de atribuição."
+      : null;
+
+  const budgetChangeNote = input.lastBudgetChangeAt
+    ? `Última alteração registrada de orçamento em ${input.lastBudgetChangeAt}. Avalie a estabilização antes de comparar diretamente.`
+    : null;
+
+  if (!input.previous) {
+    return {
+      comparable: false,
+      periodLabel,
+      previousPeriodLabel: null,
+      timezone,
+      isPartialPeriod: isPartial,
+      attributionLagWarning,
+      budgetChangeNote,
+      reasonIfUnavailable:
+        "Sem histórico do período anterior equivalente para comparação (não inventamos dados).",
+      deltas: [],
+    };
+  }
+
+  if (input.current.days !== input.previous.days) {
+    return {
+      comparable: false,
+      periodLabel,
+      previousPeriodLabel: input.previous.label,
+      timezone,
+      isPartialPeriod: isPartial,
+      attributionLagWarning,
+      budgetChangeNote,
+      reasonIfUnavailable: `Períodos incompatíveis para comparação direta (${input.current.days} dias vs. ${input.previous.days} dias).`,
+      deltas: [],
+    };
+  }
+
+  return {
+    comparable: true,
+    periodLabel,
+    previousPeriodLabel: input.previous.label,
+    timezone,
+    isPartialPeriod: isPartial,
+    attributionLagWarning,
+    budgetChangeNote,
+    reasonIfUnavailable: null,
+    deltas: [
+      computeDelta("Investimento", input.current.spend, input.previous.spend),
+      computeDelta("Compras aprovadas", input.current.purchases, input.previous.purchases),
+      computeDelta("CPA", input.current.cpa, input.previous.cpa),
+      computeDelta("ROAS líquido", input.current.roas, input.previous.roas),
+      computeDelta("Lucro estimado", input.current.profit, input.previous.profit),
+    ],
+  };
+}

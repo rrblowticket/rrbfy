@@ -598,5 +598,6 @@ export type DiagnosticReport = {
   };
   v2: DiagnosticV2Report;
   intelligence?: import("./intelligence").CampaignIntelligence | null;
+  decision?: import("./decision/decision-engine").DecisionResult | null;
 };
 

@@ -1,5 +1,6 @@
 import { campaignIdFromProfile, lowTicketInputs, resolveIntelligenceSettings } from "./low-ticket";
 import { evaluateCampaignIntelligence } from "./intelligence";
+import { evaluateCampaignDecision } from "./decision/decision-engine";
 import {
   consolidateAndMatchCheckouts,
   reconcileOrders,
@@ -2098,6 +2099,39 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
     trustReasons.push("Meta Ads e Hotmart conciliados dentro dos critérios de amostra.");
   }
 
+  const intelligence = campaignScope
+    ? evaluateCampaignIntelligence({
+        summary,
+        rows: input.metaRows,
+        checkouts: periodCheckouts,
+        profile,
+        economics,
+        commercialConfirmed: commercialIntegrationHealthy,
+        icTrackingConfigured: input.icTrackingConfigured === true,
+        historicalGap: !!historicalGapWarning,
+        deliveryDays: deliveryDatesSet.size,
+        partialDay: input.isPartialDay === true,
+      })
+    : null;
+
+  const decision = campaignScope
+    ? evaluateCampaignDecision({
+        campaignLinkedToOffer: Boolean(profile.id || profile.benchmarks.lowTicket),
+        level: "campaign",
+        analysis: intelligence,
+        summary,
+        profile,
+        economics,
+        commercialConfirmed: commercialIntegrationHealthy,
+        historicalGap: !!historicalGapWarning,
+        deliveryDays: deliveryDatesSet.size,
+        partialDay: input.isPartialDay === true,
+        periodLabel: `${input.since} a ${input.until}`,
+        refundsCount: periodCheckouts.filter((c) => c.status === "refunded").length,
+        chargebacksCount: periodCheckouts.filter((c) => c.status === "chargeback").length,
+      })
+    : null;
+
   return {
     engineVersion: ENGINE_VERSION,
     generatedAt: new Date().toISOString(),
@@ -2145,11 +2179,8 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
       trustReasons,
     },
     v2,
-    intelligence: campaignScope ? evaluateCampaignIntelligence({
-      summary, rows:input.metaRows, checkouts:periodCheckouts, profile, economics,
-      commercialConfirmed:commercialIntegrationHealthy, icTrackingConfigured:input.icTrackingConfigured===true,
-      historicalGap:!!historicalGapWarning, deliveryDays:deliveryDatesSet.size, partialDay:input.isPartialDay===true,
-    }) : null,
+    intelligence,
+    decision,
   };
 }
 
