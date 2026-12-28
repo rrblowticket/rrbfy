@@ -191,6 +191,28 @@ export function buildBudgetSuggestion(input: {
       ? (inspected.parentCampaignName ?? "Campanha superior")
       : b.objectName;
 
+  if (inspected.strategy === "CBO" && b.objectType === "adset") {
+    const parentMajor =
+      inspected.parentBudgetMajor != null
+        ? roundToCurrencyUnit(inspected.parentBudgetMajor, verifiedCurrency)
+        : null;
+    return unavailable(
+      "Orçamento gerenciado no nível de campanha (CBO). Não geramos sugestão monetária para o orçamento da campanha usando apenas o recorte de um conjunto — analise a campanha inteira.",
+      {
+        strategy: "CBO",
+        budgetPeriod: period,
+        currency: verifiedCurrency,
+        targetLevel: "campaign",
+        targetObjectId,
+        targetObjectName,
+        currentBudgetMajor: parentMajor,
+        formattedCurrent:
+          parentMajor !== null ? formatMoneyForCurrency(parentMajor, verifiedCurrency) : "—",
+        formattedSuggested: "—",
+      },
+    );
+  }
+
   if (currentMajor === null || currentMajor <= 0 || period === null || targetLevel === null) {
     return unavailable(
       inspected.reason ||

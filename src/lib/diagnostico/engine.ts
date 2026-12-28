@@ -2306,8 +2306,11 @@ export function evaluateDiagnosticReport(input: DiagnosticEvaluationInput): Diag
         }
 
         // Never apply an adset's metrics to a CBO campaign budget (or vice-versa).
+        const parentHasCboBudget =
+          Number(input.decisionBudget?.parentCampaign?.dailyBudgetMinor ?? 0) > 0 ||
+          Number(input.decisionBudget?.parentCampaign?.lifetimeBudgetMinor ?? 0) > 0;
         const budgetForScope =
-          isAdsetScope && input.decisionBudget?.objectType === "campaign"
+          isAdsetScope && (input.decisionBudget?.objectType === "campaign" || parentHasCboBudget)
             ? null
             : (input.decisionBudget ?? null);
 

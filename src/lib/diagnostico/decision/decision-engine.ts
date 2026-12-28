@@ -89,53 +89,63 @@ function fmtMult(v: number | null): string {
 
 function evaluateCooldown(params: {
   cooldownHistoryConfirmed?: boolean;
+  externalCooldownConfirmed?: boolean;
   lastBudgetChangeAt?: string | null;
   cooldownHours: number;
   nowMs: number;
 }): { status: CooldownStatus; active: boolean; reason: string } {
-  if (params.cooldownHistoryConfirmed !== true) {
+  if (params.lastBudgetChangeAt) {
+    const changedMs = Date.parse(params.lastBudgetChangeAt);
+    if (!Number.isFinite(changedMs)) {
+      return {
+        status: "unknown",
+        active: false,
+        reason: "Data da última alteração de orçamento inválida; intervalo mínimo não confirmado.",
+      };
+    }
+    const elapsedHours = (params.nowMs - changedMs) / 3_600_000;
+    if (elapsedHours < 0) {
+      return {
+        status: "unknown",
+        active: false,
+        reason: "Data da última alteração está no futuro; intervalo mínimo não confirmado.",
+      };
+    }
+    if (elapsedHours < params.cooldownHours) {
+      const remaining = Math.ceil(params.cooldownHours - elapsedHours);
+      return {
+        status: "active",
+        active: true,
+        reason: `Última alteração há ${Math.floor(elapsedHours)}h. Aguarde aproximadamente ${remaining}h para cumprir o intervalo de ${params.cooldownHours}h.`,
+      };
+    }
+    if (params.cooldownHistoryConfirmed === true && params.externalCooldownConfirmed === true) {
+      return {
+        status: "satisfied",
+        active: false,
+        reason: `Intervalo mínimo cumprido (última alteração há ${Math.floor(elapsedHours)}h ≥ ${params.cooldownHours}h).`,
+      };
+    }
     return {
       status: "unknown",
       active: false,
-      reason:
-        "Histórico de alterações de orçamento não confirmado; não é possível garantir que o intervalo mínimo foi cumprido.",
+      reason: `Último registro interno há ${Math.floor(elapsedHours)}h, mas alterações feitas diretamente no Gerenciador de Anúncios da Meta podem não constar na RRBfy.`,
     };
   }
-  if (!params.lastBudgetChangeAt) {
+
+  if (params.cooldownHistoryConfirmed === true && params.externalCooldownConfirmed === true) {
     return {
       status: "satisfied",
       active: false,
       reason: `Nenhuma alteração recente registrada nos últimos ${params.cooldownHours}h.`,
     };
   }
-  const changedMs = Date.parse(params.lastBudgetChangeAt);
-  if (!Number.isFinite(changedMs)) {
-    return {
-      status: "unknown",
-      active: false,
-      reason: "Data da última alteração de orçamento inválida; intervalo mínimo não confirmado.",
-    };
-  }
-  const elapsedHours = (params.nowMs - changedMs) / 3_600_000;
-  if (elapsedHours < 0) {
-    return {
-      status: "unknown",
-      active: false,
-      reason: "Data da última alteração está no futuro; intervalo mínimo não confirmado.",
-    };
-  }
-  if (elapsedHours < params.cooldownHours) {
-    const remaining = Math.ceil(params.cooldownHours - elapsedHours);
-    return {
-      status: "active",
-      active: true,
-      reason: `Última alteração há ${Math.floor(elapsedHours)}h. Aguarde aproximadamente ${remaining}h para cumprir o intervalo de ${params.cooldownHours}h.`,
-    };
-  }
+
   return {
-    status: "satisfied",
+    status: "unknown",
     active: false,
-    reason: `Intervalo mínimo cumprido (última alteração há ${Math.floor(elapsedHours)}h ≥ ${params.cooldownHours}h).`,
+    reason:
+      "Histórico externo de alterações na Meta não confirmado; o log interno da RRBfy não garante ausência de edições diretas no Gerenciador.",
   };
 }
 
@@ -164,6 +174,7 @@ export function evaluateCampaignDecision(input: {
   updatedAt?: string | null;
   nowIso?: string | null;
   cooldownHistoryConfirmed?: boolean;
+  externalCooldownConfirmed?: boolean;
   lastBudgetChangeAt?: string | null;
   previousSnapshot?: PeriodMetricsSnapshot | null;
   budget?: DecisionBudgetInput | null;
@@ -192,6 +203,7 @@ export function evaluateCampaignDecision(input: {
       : Date.now();
   const cooldown = evaluateCooldown({
     cooldownHistoryConfirmed: input.cooldownHistoryConfirmed,
+    externalCooldownConfirmed: input.externalCooldownConfirmed,
     lastBudgetChangeAt: input.lastBudgetChangeAt,
     cooldownHours: settings.budgetChangeCooldownHours,
     nowMs,
@@ -408,6 +420,19 @@ export function evaluateCampaignDecision(input: {
       "Não é seguro calcular métricas financeiras ou recomendações misturando moedas diferentes sem conversão válida.",
       "Filtre uma única conta de anúncios / moeda por vez.",
       ["Após isolar o recorte em uma única moeda oficial."],
+      "none",
+    );
+  }
+
+  if (normalizedMediaCurrencies.length === 0 || !expectedBudgetCurrency) {
+    return makeResult(
+      "DADOS INSUFICIENTES",
+      "baixa",
+      "Moeda da mídia não confirmada ou inválida no recorte analisado.",
+      "1. Validação da moeda",
+      "Sem confirmação da moeda oficial dos dados de mídia (incluindo quando os campos de moeda estão nulos), recomendações financeiras conclusivas ficam bloqueadas.",
+      "Sincronize os metadados da conta de anúncios na Meta para confirmar a moeda oficial antes de decidir.",
+      ["Após confirmar a moeda oficial dos dados de mídia e da receita."],
       "none",
     );
   }

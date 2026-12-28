@@ -278,7 +278,7 @@ describe("integration through evaluateDiagnosticReport (audit #1, #3, #4, #5, #7
     assert.equal(report.decision.decision, "CONSIDERAR PAUSA");
     assert.equal(report.decision.snapshot.cpa, null);
     assert.equal(report.decision.cooldownStatus, "unknown");
-    assert.ok(report.decision.limitations.some((l) => /histórico de alterações/i.test(l)));
+    assert.ok(report.decision.limitations.some((l) => /histórico.*alterações/i.test(l)));
   });
 
   it("blocks financial decisions when an unattributed approved order exists in period", () => {
@@ -402,6 +402,7 @@ describe("integration through evaluateDiagnosticReport (audit #1, #3, #4, #5, #7
       economics,
       commercialConfirmed: true,
       historicalGap: false,
+      mediaCurrencies: ["BRL"],
       deliveryDays: 3,
       partialDay: false,
       nowIso: "2026-12-21T10:00:00Z",
@@ -432,9 +433,11 @@ describe("integration through evaluateDiagnosticReport (audit #1, #3, #4, #5, #7
       economics,
       commercialConfirmed: true,
       historicalGap: false,
+      mediaCurrencies: ["BRL"],
       deliveryDays: 3,
       partialDay: false,
       cooldownHistoryConfirmed: true,
+      externalCooldownConfirmed: true,
       lastBudgetChangeAt: null,
       previousSnapshot: {
         label: "3d anteriores",
@@ -536,6 +539,7 @@ describe("integration through evaluateDiagnosticReport (audit #1, #3, #4, #5, #7
       economics,
       commercialConfirmed: true,
       historicalGap: false,
+      mediaCurrencies: ["BRL"],
       deliveryDays: 3,
       partialDay: false,
     });

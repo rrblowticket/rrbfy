@@ -25,6 +25,8 @@ import { extractTestShortId } from "@/lib/tracking/sck";
 import { buildAdCompositeKey } from "@/lib/diagnostico/math";
 import { evaluateDiagnosticReport } from "@/lib/diagnostico/engine";
 import { loadDecisionLiveContextReadOnly } from "@/lib/diagnostico/decision/live-budget";
+import { resolveDecisionSettings } from "@/lib/diagnostico/decision/decision-config";
+import { computeComparisonRange } from "@/lib/diagnostico/decision/temporal-comparison";
 import { DEFAULT_FINANCIAL_PROFILE, normalizeProfile } from "@/lib/diagnostico/profiles";
 import {
   addDays,
@@ -792,12 +794,13 @@ export async function getDiagnosticoData(
     };
   };
 
-  // Equal-duration previous period dates for Histórico comparison
-  const startMs = new Date(`${since}T00:00:00Z`).getTime();
-  const endMs = new Date(`${until}T00:00:00Z`).getTime();
-  const durationDays = Math.max(1, Math.round((endMs - startMs) / 86_400_000) + 1);
-  const prevUntil = addDays(since, -1);
-  const prevSince = addDays(prevUntil, -(durationDays - 1));
+  // Historical comparison range driven by configured comparisonWindowDays
+  const comparisonWindowDays = resolveDecisionSettings(activeProfile).comparisonWindowDays;
+  const { prevSince, prevUntil } = computeComparisonRange(
+    since,
+    until,
+    comparisonWindowDays,
+  );
 
   // Query current period, previous period, round history (if earlier than since), earliest account date, and live Meta ad catalogs
   const roundStartNeed =

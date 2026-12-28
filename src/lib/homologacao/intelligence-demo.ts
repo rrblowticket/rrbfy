@@ -358,11 +358,13 @@ export function demoIntelligence(
     commercialConfirmed,
     historicalGap,
     duplicateLevel,
+    mediaCurrencies: currency ? [currency] : [],
     deliveryDays: rows.length,
     partialDay,
     periodKey: partialDay ? "today" : "last_3d",
     periodLabel: partialDay ? "Hoje (parcial)" : `Últimos ${rows.length} dias`,
     cooldownHistoryConfirmed: scenario === "healthy" || scenario === "cbo_vs_abo",
+    externalCooldownConfirmed: scenario === "healthy" || scenario === "cbo_vs_abo",
     budget,
     previousSnapshot:
       scenario === "healthy" || scenario === "hold" || scenario === "cbo_vs_abo"

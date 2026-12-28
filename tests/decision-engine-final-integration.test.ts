@@ -1,9 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { evaluateDiagnosticReport } from "@/lib/diagnostico/engine";
+import { evaluateDiagnosticReport, computeAggregatedMetrics } from "@/lib/diagnostico/engine";
+import { evaluateCampaignIntelligence } from "@/lib/diagnostico/intelligence";
 import { loadDecisionLiveContextReadOnly } from "@/lib/diagnostico/decision/live-budget";
-import { DEFAULT_FINANCIAL_PROFILE } from "@/lib/diagnostico/profiles";
+import { buildBudgetSuggestion } from "@/lib/diagnostico/decision/budget-suggestion";
+import { evaluateCampaignDecision } from "@/lib/diagnostico/decision/decision-engine";
+import { computeComparisonRange } from "@/lib/diagnostico/decision/temporal-comparison";
+import { DEFAULT_FINANCIAL_PROFILE, computeProductEconomics } from "@/lib/diagnostico/profiles";
 import { DEFAULT_LOW_TICKET } from "@/lib/diagnostico/low-ticket";
 import { defaultDecisionSettings } from "@/lib/diagnostico/decision/decision-config";
 import type {
@@ -420,5 +424,198 @@ describe("final integration fixes (CBO/ABO isolation, 'all', attributed history,
 
     assert.equal(mismatchRes.budget, null);
     assert.match(mismatchRes.warning ?? "", /mesma conta/i);
+  });
+
+  it("blocks CBO campaign budget reduction/increase suggestion when analyzing an individual adset", () => {
+    // Direct buildBudgetSuggestion check: adset inside CBO campaign (R$ 100/day)
+    const direct = buildBudgetSuggestion({
+      budget: {
+        objectType: "adset",
+        objectId: ADSET_A,
+        objectName: "Conjunto A",
+        accountId: ACC_EXT,
+        currency: "BRL",
+        configuredStatus: "ACTIVE",
+        effectiveStatus: "ACTIVE",
+        parentCampaign: {
+          id: CAMP_ID,
+          name: "Campanha CBO",
+          dailyBudgetMinor: "10000", // R$ 100,00
+        },
+      },
+      action: "decrease",
+      adjustmentPct: 25, // must NEVER suggest R$ 75,00!
+      expectedCurrency: "BRL",
+    });
+
+    assert.equal(direct.available, false);
+    assert.equal(direct.strategy, "CBO");
+    assert.equal(direct.targetLevel, "campaign");
+    assert.equal(direct.currentBudgetMajor, 100);
+    assert.equal(direct.suggestedBudgetMajor, null);
+    assert.match(direct.reason, /campanha inteira/i);
+
+    // Integrated evaluateDiagnosticReport check
+    const profile = makeProfile();
+    const rows = [
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 15, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_B, adsetName: "Conjunto B", adId: AD_B, spend: 150, currency: "BRL" }),
+    ];
+    const report = evaluateDiagnosticReport({
+      since: "2026-12-18",
+      until: "2026-12-18",
+      preset: "custom",
+      dashboardId: "d1",
+      dashboardName: "Dash 1",
+      attributionView: "exact_utm",
+      profile,
+      metaRows: rows,
+      orders: [],
+      telemetryEvents: [],
+      experiments: [],
+      hotmartHealth: HEALTHY_HOTMART,
+      activeAdAccountsCount: 1,
+      commercialIntegrationHealthy: true,
+      selectedCampaignId: CAMP_ID,
+      selectedAdsetId: ADSET_A,
+      isPartialDay: false,
+      timezone: "America/Sao_Paulo",
+      decisionBudget: {
+        objectType: "adset",
+        objectId: ADSET_A,
+        objectName: "Conjunto A",
+        accountId: ACC_EXT,
+        currency: "BRL",
+        configuredStatus: "ACTIVE",
+        effectiveStatus: "ACTIVE",
+        parentCampaign: {
+          id: CAMP_ID,
+          name: "Campanha CBO",
+          dailyBudgetMinor: "10000",
+        },
+      },
+    });
+
+    assert.equal(report.decision?.level, "adset");
+    assert.equal(report.decision?.budgetSuggestion.available, false);
+    assert.equal(report.decision?.budgetSuggestion.suggestedBudgetMajor, null);
+  });
+
+  it("blocks conclusive financial recommendations when all currency fields are null or empty", () => {
+    const profile = makeProfile();
+    const row = makeAdRow({ date: "2026-12-18", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 25 });
+    row.currency = undefined;
+    const summary = computeAggregatedMetrics({ rows: [row], exactCheckouts: [], unattributedCheckouts: [] });
+    const economics = computeProductEconomics(profile, summary.spend, 0, 0, null, null);
+    const analysis = evaluateCampaignIntelligence({
+      summary,
+      rows: [row],
+      checkouts: [],
+      profile,
+      economics,
+      commercialConfirmed: true,
+      icTrackingConfigured: true,
+      historicalGap: false,
+      deliveryDays: 1,
+      partialDay: false,
+    });
+
+    const res = evaluateCampaignDecision({
+      campaignLinkedToOffer: true,
+      level: "campaign",
+      objectId: CAMP_ID,
+      analysis,
+      summary,
+      profile,
+      economics,
+      commercialConfirmed: true,
+      historicalGap: false,
+      mediaCurrencies: [],
+      deliveryDays: 1,
+      partialDay: false,
+      budget: null,
+    });
+
+    assert.equal(res.decision, "DADOS INSUFICIENTES");
+    assert.match(res.priorityRule, /moeda/i);
+  });
+
+  it("does not mark cooldown satisfied from an old internal RRBfy log alone, but enforces active cooldown on recent internal edits", () => {
+    const profile = makeProfile();
+    const rows = [
+      makeAdRow({ date: "2026-12-18", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 15, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-19", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 15, currency: "BRL" }),
+      makeAdRow({ date: "2026-12-20", adsetId: ADSET_A, adsetName: "Conjunto A", adId: AD_A, spend: 15, currency: "BRL" }),
+    ];
+    const summary = computeAggregatedMetrics({ rows, exactCheckouts: [], unattributedCheckouts: [] });
+    const economics = computeProductEconomics(profile, summary.spend, 0, 0, null, null);
+    const analysis = evaluateCampaignIntelligence({
+      summary,
+      rows,
+      checkouts: [],
+      profile,
+      economics,
+      commercialConfirmed: true,
+      icTrackingConfigured: true,
+      historicalGap: false,
+      deliveryDays: 3,
+      partialDay: false,
+    });
+
+    // Old internal edit (72h ago vs 48h cooldown) WITHOUT external Meta confirmation -> MUST be unknown!
+    const oldInternal = evaluateCampaignDecision({
+      campaignLinkedToOffer: true,
+      level: "campaign",
+      objectId: CAMP_ID,
+      analysis,
+      summary,
+      profile,
+      economics,
+      commercialConfirmed: true,
+      historicalGap: false,
+      mediaCurrencies: ["BRL"],
+      deliveryDays: 3,
+      partialDay: false,
+      nowIso: "2026-12-21T12:00:00Z",
+      lastBudgetChangeAt: "2026-12-18T12:00:00Z",
+      cooldownHistoryConfirmed: true,
+      externalCooldownConfirmed: false,
+    });
+    assert.equal(oldInternal.cooldownStatus, "unknown");
+    assert.match(oldInternal.cooldownReason, /Gerenciador de Anúncios/i);
+
+    // Recent internal edit (10h ago vs 48h cooldown) -> MUST still actively block!
+    const recentInternal = evaluateCampaignDecision({
+      campaignLinkedToOffer: true,
+      level: "campaign",
+      objectId: CAMP_ID,
+      analysis,
+      summary,
+      profile,
+      economics,
+      commercialConfirmed: true,
+      historicalGap: false,
+      mediaCurrencies: ["BRL"],
+      deliveryDays: 3,
+      partialDay: false,
+      nowIso: "2026-12-21T10:00:00Z",
+      lastBudgetChangeAt: "2026-12-21T00:00:00Z",
+      cooldownHistoryConfirmed: false,
+      externalCooldownConfirmed: false,
+    });
+    assert.equal(recentInternal.cooldownStatus, "active");
+  });
+
+  it("uses comparisonWindowDays to compute historical comparison range independently from selected duration", () => {
+    const r7 = computeComparisonRange("2026-12-18", "2026-12-20", 7);
+    assert.equal(r7.durationDays, 3);
+    assert.equal(r7.windowDays, 7);
+    assert.equal(r7.prevUntil, "2026-12-17");
+    assert.equal(r7.prevSince, "2026-12-11");
+
+    const r14 = computeComparisonRange("2026-12-18", "2026-12-20", 14);
+    assert.equal(r14.windowDays, 14);
+    assert.equal(r14.prevUntil, "2026-12-17");
+    assert.equal(r14.prevSince, "2026-12-04");
   });
 });

@@ -206,9 +206,9 @@ export async function loadDecisionLiveContextReadOnly(params: {
       },
       budgetOwnerObjectId,
       lastBudgetChangeAt,
-      // Only treat cooldown as confirmed-active when an internal record exists;
-      // absence of internal records never proves Meta Ads Manager had no edits.
-      cooldownHistoryConfirmed: Boolean(lastBudgetChangeAt),
+      // Internal RRBfy logs cannot detect external edits made directly in Meta Ads Manager.
+      // Returning lastBudgetChangeAt still lets recent internal edits trigger active cooldown.
+      cooldownHistoryConfirmed: false,
       externalHistoryNote,
       warning: null,
     };

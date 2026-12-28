@@ -70,6 +70,36 @@ function computeDelta(
   return { metric, current, previous, absDiff, pctDiff };
 }
 
+function shiftIsoDate(dateStr: string, deltaDays: number): string {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, (m ?? 1) - 1, (d ?? 1) + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+/**
+ * Computes the historical comparison window strictly driven by `comparisonWindowDays`
+ * (falling back to the selected period's calendar duration only if invalid).
+ */
+export function computeComparisonRange(
+  since: string,
+  until: string,
+  comparisonWindowDays: number | null | undefined,
+): { prevSince: string; prevUntil: string; windowDays: number; durationDays: number } {
+  const startMs = new Date(`${since}T00:00:00Z`).getTime();
+  const endMs = new Date(`${until}T00:00:00Z`).getTime();
+  const durationDays = Math.max(1, Math.round((endMs - startMs) / 86_400_000) + 1);
+  const windowDays =
+    typeof comparisonWindowDays === "number" && Number.isFinite(comparisonWindowDays) && comparisonWindowDays >= 1
+      ? Math.max(1, Math.floor(comparisonWindowDays))
+      : durationDays;
+  const prevUntil = shiftIsoDate(since, -1);
+  const prevSince = shiftIsoDate(prevUntil, -(windowDays - 1));
+  return { prevSince, prevUntil, windowDays, durationDays };
+}
+
 /**
  * Compares the current analysis window against an equivalent previous window.
  * Strictly blocks incompatible durations, timezones, currencies, objects, or
